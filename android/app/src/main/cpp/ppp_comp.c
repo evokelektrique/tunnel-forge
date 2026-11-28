@@ -283,6 +283,7 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
   int compressed = (flags & PPP_COMP_HDR_FLAG_COMPRESSED) != 0u;
   uint16_t pkt_ccount = ccount & MPPC_CCOUNT_MASK;
 
+  /* Stateless packets start fresh. Stateful gaps require a flush to recover without a reset request. */
   if (!s->stateful) {
     if (!flushed)
       return PPP_COMP_ERR;
@@ -305,6 +306,7 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
     }
   }
 
+  /* Raw bytes still fill the receive history for subsequent back-references. */
   if (!compressed) {
     if (in_len > cap)
       return PPP_COMP_ERR;
@@ -325,6 +327,7 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
 
   while (msb_reader_rem_bits(&r) > 0u) {
     size_t rem = msb_reader_rem_bits(&r);
+    /* A token needs at least eight bits. Only zero padding may follow the last token. */
     if (rem < 8u) {
       uint32_t pad = 0u;
       if (msb_reader_get(&r, (uint8_t)rem, &pad) != 0 || pad != 0u)
@@ -359,6 +362,7 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
       continue;
     }
 
+    /* After the two literal prefixes, the remaining prefix bits select a distance range. */
     uint32_t offset = 0u;
     uint32_t b2 = 0u;
     if (msb_reader_get(&r, 1u, &b2) != 0)
@@ -407,6 +411,7 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
     if (out_pos + match_len > cap)
       return PPP_COMP_ERR;
 
+    /* Copy bytewise so overlapping matches can reuse bytes emitted by the same match. */
     for (uint32_t k = 0u; k < match_len; k++) {
       uint8_t byte = m->rx_hist[(m->rx_pos - offset) & (MPPC_HIST_SIZE - 1u)];
       m->rx_hist[m->rx_pos & (MPPC_HIST_SIZE - 1u)] = byte;
@@ -805,9 +810,7 @@ static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_
         uint16_t max_l = (uint16_t)(plain_len - i);
         if (max_l > 258u)
           max_l = 258u;
-        if (max_l > dist) {
-          /* RFC 1951 allows self-overlapping copies from window, handled bytewise. */
-        }
+        /* RFC 1951 allows self-overlapping copies from window, handled bytewise. */
         uint16_t l = 0u;
         while (l < max_l) {
           uint8_t hbyte = (mpos + l < cur_pos) ? d->tx_hist[(mpos + l) & (DEFLATE_WIN_MAX - 1u)]
@@ -888,10 +891,12 @@ static int deflate_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t
   if (d == NULL || in_len < 3u)
     return PPP_COMP_ERR;
 
+  /* The sequence number protects the shared Deflate history across PPP packets. */
   uint16_t seq = util_read_be16(in);
   if (seq != s->rx_seq)
     return PPP_COMP_NEED_RESET;
 
+  /* PPP omits the trailing sync-flush length bytes. The reader supplies them. */
   lsb_reader_t r;
   lsb_reader_init(&r, in + 2u, in_len - 2u, 1);
   size_t out_pos = 0u;
@@ -906,6 +911,7 @@ static int deflate_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t
     if (btype == 3u)
       return PPP_COMP_NEED_RESET;
 
+    /* Stored blocks also feed the window so later compressed blocks can reference them. */
     if (btype == 0u) {
       uint8_t hdr4[4];
       if (lsb_reader_read_aligned_bytes(&r, hdr4, 4u) != 0)
@@ -970,6 +976,7 @@ static int deflate_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t
           d->rx_total = save_rx_total;
           return (out_pos + mlen > cap) ? PPP_COMP_ERR : PPP_COMP_NEED_RESET;
         }
+        /* Advance the window with each byte so a match can extend past its distance. */
         for (uint32_t k = 0u; k < mlen; k++) {
           uint8_t byte = d->rx_hist[(d->rx_total - dist) & (DEFLATE_WIN_MAX - 1u)];
           d->rx_hist[d->rx_total & (DEFLATE_WIN_MAX - 1u)] = byte;

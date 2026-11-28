@@ -540,6 +540,7 @@ static int tunnel_negotiate_pptp(const char *server, const char *user, const cha
 int tunnel_negotiate(const char *server, const char *user, const char *password, const char *psk, int tun_mtu,
                      int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode, int sw_compression_mode,
                      int multilink_mode) {
+  /* Release the active tunnel before replacing the shared session state. */
   if (g_state.ready) {
     tunnel_close_active_session("new negotiation", 1);
   }
@@ -588,6 +589,7 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
   g_state.ike.esp_fd = -1;
   memset(&g_state.esp, 0, sizeof(g_state.esp));
 
+  /* Take a snapshot so IKE can run without holding the configuration lock. */
   l2tp_root_config_t l2tp_cfg;
   pthread_mutex_lock(&g_l2tp_cfg_lock);
   l2tp_cfg = g_l2tp_cfg;
@@ -618,6 +620,7 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
 
   memset(&g_state.ppp, 0, sizeof(g_state.ppp));
   int effective_tun_mtu = tun_mtu;
+  /* The kernel XFRM limit accounts for encapsulation overhead before PPP negotiates its MTU. */
   if (g_state.ike.xfrm_max_tun_mtu > 0) {
     if (effective_tun_mtu <= 0) {
       effective_tun_mtu = (g_state.ike.xfrm_max_tun_mtu < 1380) ? g_state.ike.xfrm_max_tun_mtu : 1380;
@@ -645,6 +648,7 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
     return tunnel_map_ppp_error(ppp_rc);
   }
 
+  /* Publish the L2TP session only after IKE, L2TP, and PPP all succeed. */
   g_state.ready = 1;
   tunnel_log("tunnel negotiate ok (IKE+L2TP+PPP negotiated_mtu=%d)", tunnel_negotiated_mtu());
   return TUNNEL_EXIT_OK;

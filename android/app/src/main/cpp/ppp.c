@@ -882,6 +882,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
   cr_opts.include_mru = 1;
   cr_opts.include_accm = 1;
   cr_opts.include_auth = 0;
+  /* Offer framing extensions independently of Multilink policy. */
   if (lcp_ext_enabled) {
     cr_opts.magic = ppp_pick_nonzero_magic(0u, (uint32_t)(uintptr_t)ppp);
     cr_opts.include_magic = 1;
@@ -997,6 +998,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: received Code-Reject id=%u", (unsigned)rid);
       continue;
     }
+    /* Keep answering peer liveness probes while either Configure-Request is pending. */
     if (code == LCP_CODE_ECHO_REQUEST) {
       uint8_t erep[256];
       int el = ppp_build_lcp_echo_reply_frame_with_magic(erep, sizeof(erep), p + 2u, len - 2u,
@@ -1033,6 +1035,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
         cr_opts.auth = peer_auth;
         peer_saw_auth = 1;
       }
+      /* Reject prohibited options before suggesting replacements for supported ones. */
       {
         uint8_t rejbuf[256];
         size_t prefix = (size_t)(p - in);
@@ -1162,6 +1165,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
   }
   if (required_auth >= 0 && !peer_saw_auth)
     cr_opts.auth = (ppp_auth_kind_t)required_auth;
+  /* A single TUN MTU has to fit both negotiated receive limits and the configured cap. */
   uint16_t our_mru = cr_opts.include_mru ? cr_opts.mru : (auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u);
   uint16_t effective_mtu = our_mru < peer_mru ? our_mru : peer_mru;
   if (effective_mtu > mtu_cap)
@@ -1963,6 +1967,7 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
   uint8_t ccp_rid = ccp_msg[1];
   int peer_ac = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
 
+  /* Acknowledge an empty request when compression is disabled so the peer can finish CCP. */
   if (!c->enabled) {
     int has_mppe = 0;
     uint32_t peer_bits = 0u;
@@ -1995,6 +2000,7 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
     return 0;
   }
 
+  /* Negotiate MPPC in the shared MPPE option when local policy allows encryption. */
   if (c->allow_mppe) {
     int has_mppe = 0;
     uint32_t peer_bits = 0u;
@@ -2031,6 +2037,7 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
       }
       return 0;
     }
+    /* The peer's accepted options govern our transmit codec and its state across packets. */
     c->peer_required_ccp = 1;
     uint32_t want_mppc = c->sw_required ? MPPE_BIT_MPPC : (c->sw_allowed ? (peer_bits & MPPE_BIT_MPPC) : 0u);
     uint32_t expected = (peer_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128 | want_mppc;
@@ -2171,6 +2178,7 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
     c->tx_stateful = 1;
   } else {
     uint32_t bits = util_read_be32(opts + 2u);
+    /* Standalone MPPC uses the shared option without any encryption strength bits. */
     uint32_t expected = (bits & MPPE_BIT_STATELESS) | MPPE_BIT_MPPC;
     if (bits != expected) {
       uint8_t nakbuf[32];
@@ -2241,6 +2249,7 @@ static int ccp_handle_peer_ack(ppp_ccp_neg_t *c, const uint8_t *ccp_msg, uint16_
 
 static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg_t *c, uint8_t ccp_code,
                                          const uint8_t *ccp_msg, uint16_t ccp_len, int peer_ac) {
+  /* Match peer framing when sending the revised request. */
   c->out_include_ac = peer_ac;
   if (ccp_code == 4u) {
     if (ccp_len >= 4u) {
@@ -2263,6 +2272,7 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
         i += (size_t)ol;
       }
     }
+    /* Rejecting the shared MPPE option also removes MPPC from this negotiation path. */
     if (c->allow_mppe && !c->in_cr_mppe) {
       if (c->mppe_required) {
         tunnel_set_failure(0, 0, 0);
@@ -2305,6 +2315,7 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
       tunnel_set_failure(0, 0, 0);
       return PPP_NEGOTIATE_COMPRESSION_FAILED;
     }
+    /* Keep local strength and compression policy when adopting the peer's suggested mode. */
     c->our_mppe_bits = (nak_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128 | (c->sw_allowed ? (nak_bits & MPPE_BIT_MPPC) : 0u);
     c->cr_id++;
     c->plen = ccp_build_cr_from_state(c, c->pkt, sizeof(c->pkt));
@@ -2446,6 +2457,7 @@ static int ppp_ipcp_reply_peer_cr(ppp_transport_t *transport, ppp_session_t *ppp
 static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_t *ppp) {
   const long long resend_after_ms = 1500ll;
   uint8_t id = 1u;
+  /* Zero requests let the peer propose the local address and DNS servers in a Configure-Nak. */
   uint8_t req_ip[4] = {0, 0, 0, 0};
   uint8_t req_primary_dns[4] = {0, 0, 0, 0};
   uint8_t req_secondary_dns[4] = {0, 0, 0, 0};
@@ -2455,6 +2467,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
   int include_primary_dns_opt = 1;
   int include_secondary_dns_opt = 1;
 
+  /* IPCP negotiates VJ header compression independently for each direction. */
   int allow_vj = (transport == NULL || transport->sw_compression_mode != TUNNEL_PPP_POLICY_OFF) ? 1 : 0;
   int include_vj_opt = allow_vj;
   uint8_t rx_vj_max_slot = (uint8_t)PPP_VJ_DEFAULT_MAX_SLOT;
@@ -2464,6 +2477,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
   int tx_vj_comp_slot = 1;
   int vj_rx_ok = 0;
 
+  /* Run CCP alongside IPCP so peers can complete either handshake first. */
   ppp_ccp_neg_t ccp;
   ccp_init_neg(&ccp, transport, ppp);
   long long ipcp_acked_ms = 0ll;
@@ -2499,6 +2513,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
   int peer_cr_acked = 0;
 
   for (int round = 0; round < 40; round++) {
+    /* Wait for required CCP negotiation even if both IPCP requests have been acknowledged. */
     int ccp_done =
         (!ccp.peer_required_ccp || ccp.activated) &&
         (!ccp.mppe_required || (ppp != NULL && ppp->mppe.enabled)) &&
@@ -2530,6 +2545,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
     }
     if (n < 6) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipcp: recv short/timeout n=%d round=%d", n, round);
+      /* Give required compression a short grace period after our IPCP request is acknowledged. */
       if (got_ack && ccp.mppe_required && (ppp == NULL || !ppp->mppe.enabled) && ppp_now_ms() - ipcp_acked_ms >= 6000ll) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: timed out waiting for required MPPE-128");
         tunnel_set_failure(0, 0, 0);
@@ -2650,6 +2666,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
         }
       }
 
+      /* Install codecs only after both directions have agreed on their options. */
       if (ccp.enabled && ccp.peer_acked && ccp.we_acked_peer && !ccp.activated) {
         int arc = ccp_try_activate(&ccp, ppp);
         if (arc < 0)
@@ -2700,6 +2717,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
       continue;
     }
 
+    /* Match the current request ID so stale acknowledgments cannot set local options. */
     if (code == 2 && rid == id) {
       if (ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_IP_ADDRESS, ppp->local_ip) != 0) {
         memcpy(ppp->local_ip, req_ip, 4);
@@ -2769,6 +2787,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
     if (code == 3)
       continue;
 
+    /* Drop rejected options from the next request so negotiation can converge. */
     if (code == 4 && rid == id) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipcp: Configure-Reject id=%u", (unsigned)rid);
       ipcp_apply_conf_reject_opts(ipcp_msg, ipcplen, &include_ip_opt, &include_primary_dns_opt,
@@ -2784,6 +2803,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
     }
   }
 
+  /* Report unmet compression requirements before the generic IPCP timeout. */
   if ((ccp.peer_required_ccp || ccp.mppe_required) && ccp.allow_mppe && (ppp == NULL || !ppp->mppe.enabled)) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: MPPE negotiation did not complete");
     tunnel_set_failure(0, 0, 0);

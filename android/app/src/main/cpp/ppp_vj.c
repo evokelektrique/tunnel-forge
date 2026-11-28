@@ -137,6 +137,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
     return 0;
   }
 
+  /* VJ slots require an intact TCP header, so pass fragmented traffic through unchanged. */
   uint16_t frag = util_read_be16(ip_pkt + 6u);
   if ((frag & 0x3FFFu) != 0u || info.total_len < info.ihl + 20u) {
     memcpy(out, ip_pkt, ip_len);
@@ -178,6 +179,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
     }
   }
 
+  /* Seed a new flow with a full header carrying the slot ID in the IP protocol field. */
   if (found < 0) {
     uint8_t slot_id = s->tx_next_slot;
     s->tx_next_slot = (uint8_t)((slot_id >= s->tx_max_slot_id) ? 0u : (slot_id + 1u));
@@ -216,6 +218,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
   uint8_t delta_buf[32];
   size_t doff = 0u;
 
+  /* RFC 1144 sends the urgent pointer as an absolute value. */
   if ((tcp_flags & TCP_FLAG_URG) != 0u) {
     uint16_t urg = util_read_be16(tcp + 18u);
     if (urg == 0u)
@@ -263,6 +266,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
   uint32_t payload_len = (uint32_t)(info.total_len - hdr_len);
   uint32_t old_payload_len = (uint32_t)(util_read_be16(old_ip + 2u) - slot->hdr_len);
 
+  /* Reserved masks encode common sequence and ACK advances without explicit deltas. */
   switch (changes) {
   case 0u:
     if (payload_len != old_payload_len && old_payload_len == 0u) {
@@ -290,6 +294,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
     break;
   }
 
+  /* A one-step IP ID advance is implicit in the compressed header. */
   uint16_t new_id = util_read_be16(ip_pkt + 4u);
   uint16_t d_id = (uint16_t)(new_id - slot->ip_id);
   if (d_id != 1u) {
@@ -351,6 +356,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
   if (s == NULL || !s->rx_enabled || s->rx_slots == NULL || in == NULL || out == NULL || out_len == NULL)
     return -1;
 
+  /* A valid full header restores the receive slot after lost or invalid deltas. */
   if (proto == PPP_WIRE_PROTO_VJ_UNCOMP) {
     if (in_len < 40u || in_len > cap) {
       s->rx_toss = 1;
@@ -390,6 +396,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
   if (proto != PPP_WIRE_PROTO_VJ_COMP)
     return -1;
 
+  /* Every compressed frame carries a change mask and a two-byte TCP checksum. */
   if (s->rx_toss || in_len < 3u)
     return -1;
 
@@ -397,10 +404,6 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
   uint8_t changes = in[off++];
   uint8_t slot_id = s->rx_last_slot;
   if ((changes & VJ_FLAG_NEW_C) != 0u) {
-    if (off >= in_len) {
-      s->rx_toss = 1;
-      return -1;
-    }
     slot_id = in[off++];
     if (slot_id > s->rx_max_slot_id) {
       s->rx_toss = 1;
@@ -417,6 +420,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
     s->rx_toss = 1;
     return -1;
   }
+  /* With an explicit slot ID, the checksum requires one extra byte. */
   if (off + 2u > in_len) {
     s->rx_toss = 1;
     return -1;
@@ -441,6 +445,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
     tcp_hdr[13] &= (uint8_t)~TCP_FLAG_PSH;
   }
 
+  /* The reserved masks use the previous segment's data length as the implicit delta. */
   uint16_t old_data_len = (uint16_t)(util_read_be16(ip_hdr + 2u) - slot->hdr_len);
   uint8_t special = (uint8_t)(changes & (VJ_FLAG_NEW_S | VJ_FLAG_NEW_A | VJ_FLAG_NEW_W | VJ_FLAG_NEW_U));
   if (special == VJ_SPECIAL_I) {
@@ -510,6 +515,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
     s->rx_toss = 1;
     return -1;
   }
+  /* Recompute the IP checksum because the cached header now holds this packet's length and ID. */
   util_write_be16(ip_hdr + 2u, (uint16_t)total_len);
   vj_recompute_ipv4_checksum(ip_hdr, ihl);
 
