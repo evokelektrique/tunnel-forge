@@ -25,7 +25,8 @@ static void throw_io_exception(JNIEnv *env, const char *message) {
 void tunnel_loop_stop(void);
 
 static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring juser, jstring jpassword, jstring jpsk,
-                             jint tun_mtu, jint protocol, jint ppp_auth, jint mppe_mode, jintArray jout_client_ipv4,
+                             jint tun_mtu, jint protocol, jint ppp_auth, jint mppe_mode, jint lcp_extensions_mode,
+                             jint sw_compression_mode, jint multilink_mode, jintArray jout_client_ipv4,
                              jintArray jout_primary_dns_ipv4, jintArray jout_secondary_dns_ipv4, jintArray jout_mtu) {
   (void)clazz;
   jint out = (jint)TUNNEL_EXIT_BAD_ARGS;
@@ -37,7 +38,8 @@ static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: null string");
     goto cleanup;
   }
-  out = (jint)tunnel_negotiate(server, user, password, psk, (int)tun_mtu, (int)protocol, (int)ppp_auth, (int)mppe_mode);
+  out = (jint)tunnel_negotiate(server, user, password, psk, (int)tun_mtu, (int)protocol, (int)ppp_auth, (int)mppe_mode,
+                               (int)lcp_extensions_mode, (int)sw_compression_mode, (int)multilink_mode);
   if (out == (jint)TUNNEL_EXIT_OK && jout_client_ipv4 != NULL) {
     jsize alen = (*env)->GetArrayLength(env, jout_client_ipv4);
     if (alen >= 4) {
@@ -396,7 +398,7 @@ static jboolean native_probe_root_access(JNIEnv *env, jclass clazz, jint timeout
 static int register_vpn_bridge(JNIEnv *env) {
   static const JNINativeMethod methods[] = {
       {"nativeFailure", "()[I", (void *)native_failure},
-      {"nativeNegotiate", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIII[I[I[I[I)I",
+      {"nativeNegotiate", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIII[I[I[I[I)I",
        (void *)native_negotiate},
       {"nativeSetSocketProtectionEnabled", "(Z)V", (void *)native_set_socket_protection_enabled},
       {"nativeSetPptpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)native_set_pptp_runtime_config},

@@ -17,6 +17,10 @@ object VpnBridge {
     const val MPPE_ON = 1
     const val MPPE_OFF = 2
 
+    const val PPP_POLICY_AUTO = 0
+    const val PPP_POLICY_ON = 1
+    const val PPP_POLICY_OFF = 2
+
     const val EXIT_OK = 0
     const val EXIT_IKE_FAILED = 1
     const val EXIT_L2TP_FAILED = 2
@@ -35,6 +39,8 @@ object VpnBridge {
     const val EXIT_PEER_CLOSED = 15
     const val EXIT_MPPE_REQUIRED_BY_PEER = 16
     const val EXIT_PPP_AUTH_MISMATCH = 17
+    const val EXIT_COMPRESSION_FAILED = 18
+    const val EXIT_MULTILINK_FAILED = 19
 
     fun protocolCode(protocol: String): Int =
         if (protocol == VpnContract.PROTOCOL_PPTP) PROTOCOL_PPTP else PROTOCOL_L2TP
@@ -52,6 +58,16 @@ object VpnBridge {
             VpnContract.MPPE_ON -> MPPE_ON
             VpnContract.MPPE_OFF -> MPPE_OFF
             else -> MPPE_AUTO
+        }
+
+    fun lcpExtensionsPolicyCode(value: String): Int =
+        if (value == VpnContract.PPP_SETTING_OFF) PPP_POLICY_OFF else PPP_POLICY_AUTO
+
+    fun pppPolicyCode(value: String): Int =
+        when (value) {
+            VpnContract.PPP_SETTING_ON -> PPP_POLICY_ON
+            VpnContract.PPP_SETTING_OFF -> PPP_POLICY_OFF
+            else -> PPP_POLICY_AUTO
         }
 
     init {
@@ -72,6 +88,9 @@ object VpnBridge {
         protocol: Int,
         pppAuth: Int,
         mppeMode: Int,
+        lcpExtensionsMode: Int,
+        swCompressionMode: Int,
+        multilinkMode: Int,
         outClientIpv4: IntArray?,
         outPrimaryDnsIpv4: IntArray?,
         outSecondaryDnsIpv4: IntArray?,

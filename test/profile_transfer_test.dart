@@ -1070,5 +1070,117 @@ void main() {
         );
       },
     );
+
+    test(
+      'exports optional PPP settings in .tfp and tf:// and falls back to auto when absent',
+      () {
+        const withPpp = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tp,
+          lcpExtensions: LcpExtensionsMode.off,
+          swCompression: PppSettingMode.on,
+          multilink: PppSettingMode.off,
+          displayName: 'PPP Tuned',
+          server: 'l2tp.example.com',
+          user: 'alice',
+          password: 'pw',
+          psk: 'psk',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+
+        final uri = withPpp.toTfUri();
+        expect(uri, contains('lcpExtensions=off'));
+        expect(uri, contains('swCompression=on'));
+        expect(uri, contains('multilink=off'));
+        final decodedUri = ProfileTransferEnvelope.fromTfUri(uri);
+        expect(decodedUri.lcpExtensions, LcpExtensionsMode.off);
+        expect(decodedUri.swCompression, PppSettingMode.on);
+        expect(decodedUri.multilink, PppSettingMode.off);
+
+        final jsonMap = withPpp.toJson();
+        expect(jsonMap['lcpExtensions'], 'off');
+        expect(jsonMap['swCompression'], 'on');
+        expect(jsonMap['multilink'], 'off');
+        final decodedJson = ProfileTransferEnvelope.fromFileJson(
+          withPpp.toFileJson(),
+        );
+        expect(decodedJson.lcpExtensions, LcpExtensionsMode.off);
+        expect(decodedJson.swCompression, PppSettingMode.on);
+        expect(decodedJson.multilink, PppSettingMode.off);
+        final toProfile = decodedJson.toProfile('p1');
+        expect(toProfile.lcpExtensions, LcpExtensionsMode.off);
+        expect(toProfile.swCompression, PppSettingMode.on);
+        expect(toProfile.multilink, PppSettingMode.off);
+
+        // Omitted when set to Auto; missing falls back to Auto on import.
+        const defaults = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.pptp,
+          displayName: 'Default PPP',
+          server: 'pptp.example.com',
+          user: 'alice',
+          password: 'pw',
+          psk: '',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+        expect(defaults.toTfUri(), isNot(contains('lcpExtensions')));
+        expect(defaults.toTfUri(), isNot(contains('swCompression')));
+        expect(defaults.toTfUri(), isNot(contains('multilink')));
+        expect(defaults.toJson().containsKey('lcpExtensions'), isFalse);
+        expect(defaults.toJson().containsKey('swCompression'), isFalse);
+        expect(defaults.toJson().containsKey('multilink'), isFalse);
+
+        final decodedDefault = ProfileTransferEnvelope.fromTfUri(
+          defaults.toTfUri(),
+        );
+        expect(decodedDefault.lcpExtensions, LcpExtensionsMode.auto);
+        expect(decodedDefault.swCompression, PppSettingMode.auto);
+        expect(decodedDefault.multilink, PppSettingMode.auto);
+
+        expect(
+          () => ProfileTransferEnvelope.fromTfUri(
+            'tf://l2tp.example.com?lcpExtensions=on',
+          ),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.unsupportedLcpExtensions,
+            ),
+          ),
+        );
+        expect(
+          () => ProfileTransferEnvelope.fromTfUri(
+            'tf://l2tp.example.com?swCompression=deflate',
+          ),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.unsupportedSwCompression,
+            ),
+          ),
+        );
+        expect(
+          () => ProfileTransferEnvelope.fromJsonMap({
+            ...defaults.toJson(),
+            'multilink': 'force',
+          }),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.unsupportedMultilink,
+            ),
+          ),
+        );
+      },
+    );
   });
 }

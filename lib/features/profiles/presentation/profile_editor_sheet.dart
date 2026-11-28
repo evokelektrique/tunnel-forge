@@ -184,6 +184,48 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
     );
   }
 
+  Widget _pppSettingDropdown<T>({
+    required BuildContext context,
+    required Key dropdownKey,
+    required String label,
+    required String helperText,
+    required T value,
+    required List<T> items,
+    required String Function(T) labelOf,
+    required bool enabled,
+    required ValueChanged<T> onChanged,
+  }) {
+    return InputDecorator(
+      isEmpty: false,
+      decoration: _deco(context, label: label).copyWith(
+        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+        helperText: helperText,
+        helperMaxLines: 2,
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<T>(
+          key: dropdownKey,
+          value: value,
+          isExpanded: true,
+          borderRadius: BorderRadius.circular(12),
+          onChanged: enabled
+              ? (selected) {
+                  if (selected != null) onChanged(selected);
+                }
+              : null,
+          items: items
+              .map(
+                (item) => DropdownMenuItem<T>(
+                  value: item,
+                  child: Text(labelOf(item)),
+                ),
+              )
+              .toList(growable: false),
+        ),
+      ),
+    );
+  }
+
   Widget _dnsRow({
     required BuildContext context,
     required TextEditingController controller,
@@ -734,6 +776,88 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
                               ),
                             ),
                           ],
+                          const SizedBox(height: 12),
+                          Material(
+                            key: const Key('ppp_settings_card'),
+                            color: Colors.transparent,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: BorderSide(
+                                color: theme.colorScheme.outlineVariant,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: Padding(
+                              padding: const EdgeInsets.all(12),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  Text(
+                                    t.pppSettings,
+                                    style: theme.textTheme.titleSmall,
+                                  ),
+                                  const SizedBox(height: 12),
+                                  _pppSettingDropdown<LcpExtensionsMode>(
+                                    context: context,
+                                    dropdownKey: const Key(
+                                      'lcp_extensions_dropdown',
+                                    ),
+                                    label: t.lcpExtensionsTitle,
+                                    helperText: state.lcpExtensions
+                                        .localizedHelperText(t),
+                                    value: state.lcpExtensions,
+                                    items: LcpExtensionsMode.orderedValues,
+                                    labelOf: (v) => v.localizedDropdownLabel(t),
+                                    enabled: !(state.loading || state.saving),
+                                    onChanged: (value) =>
+                                        context.read<ProfileFormBloc>().add(
+                                          ProfileFormLcpExtensionsChanged(
+                                            value,
+                                          ),
+                                        ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  _pppSettingDropdown<PppSettingMode>(
+                                    context: context,
+                                    dropdownKey: const Key(
+                                      'sw_compression_dropdown',
+                                    ),
+                                    label: t.swCompressionTitle,
+                                    helperText: state.swCompression
+                                        .localizedSwCompressionHelperText(t),
+                                    value: state.swCompression,
+                                    items: PppSettingMode.orderedValues,
+                                    labelOf: (v) => v.localizedDropdownLabel(t),
+                                    enabled: !(state.loading || state.saving),
+                                    onChanged: (value) =>
+                                        context.read<ProfileFormBloc>().add(
+                                          ProfileFormSwCompressionChanged(
+                                            value,
+                                          ),
+                                        ),
+                                  ),
+                                  const SizedBox(height: 12),
+                                  _pppSettingDropdown<PppSettingMode>(
+                                    context: context,
+                                    dropdownKey: const Key(
+                                      'multilink_dropdown',
+                                    ),
+                                    label: t.multilinkTitle,
+                                    helperText: state.multilink
+                                        .localizedMultilinkHelperText(t),
+                                    value: state.multilink,
+                                    items: PppSettingMode.orderedValues,
+                                    labelOf: (v) => v.localizedDropdownLabel(t),
+                                    enabled: !(state.loading || state.saving),
+                                    onChanged: (value) =>
+                                        context.read<ProfileFormBloc>().add(
+                                          ProfileFormMultilinkChanged(value),
+                                        ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                         ],
                       ),
                     ),

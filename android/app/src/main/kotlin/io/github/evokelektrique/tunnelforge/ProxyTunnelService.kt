@@ -145,6 +145,9 @@ class ProxyTunnelService : Service() {
                     } else {
                         VpnContract.MPPE_AUTO
                     }
+                val lcpExtensions = TunnelLaunchConfig.normalizeLcpExtensions(intent.getStringExtra(EXTRA_LCP_EXTENSIONS))
+                val swCompression = TunnelLaunchConfig.normalizePppSetting(intent.getStringExtra(EXTRA_SW_COMPRESSION))
+                val multilink = TunnelLaunchConfig.normalizePppSetting(intent.getStringExtra(EXTRA_MULTILINK))
                 val forceUserspaceVpn =
                     protocol != VpnContract.PROTOCOL_PPTP &&
                         intent.getBooleanExtra(EXTRA_FORCE_USERSPACE_VPN, false)
@@ -163,7 +166,7 @@ class ProxyTunnelService : Service() {
                 VpnTunnelEvents.emitEngineLog(
                     Log.DEBUG,
                     TAG,
-                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol pppAuth=$pppAuth mppe=$mppe forceUserspace=$forceUserspaceVpn server=${server?.trim().orEmpty()} userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} http=$httpPort socks=$socksPort lan=${if (allowLanConnections) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
+                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=${server?.trim().orEmpty()} userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} http=$httpPort socks=$socksPort lan=${if (allowLanConnections) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
                 )
                 if (server.isNullOrBlank()) {
                     VpnTunnelEvents.emit(VpnContract.TUNNEL_FAILED, "Invalid proxy arguments from the app.", attemptId)
@@ -216,6 +219,9 @@ class ProxyTunnelService : Service() {
                             protocol = protocol,
                             pppAuth = pppAuth,
                             mppe = mppe,
+                            lcpExtensions = lcpExtensions,
+                            swCompression = swCompression,
+                            multilink = multilink,
                             forceUserspaceVpn = forceUserspaceVpn,
                             dnsAutomatic = dnsAutomatic,
                             dnsServers = dnsServers,
@@ -346,6 +352,9 @@ class ProxyTunnelService : Service() {
         protocol: String,
         pppAuth: String,
         mppe: String,
+        lcpExtensions: String,
+        swCompression: String,
+        multilink: String,
         forceUserspaceVpn: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
@@ -463,6 +472,9 @@ class ProxyTunnelService : Service() {
                         protocol = protocol,
                         pppAuth = pppAuth,
                         mppe = mppe,
+                        lcpExtensions = lcpExtensions,
+                        swCompression = swCompression,
+                        multilink = multilink,
                         forceUserspaceVpn = forceUserspaceVpn,
                         dnsAutomatic = dnsAutomatic,
                         dnsServers = dnsServers,
@@ -592,6 +604,9 @@ class ProxyTunnelService : Service() {
         protocol: String,
         pppAuth: String,
         mppe: String,
+        lcpExtensions: String,
+        swCompression: String,
+        multilink: String,
         forceUserspaceVpn: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
@@ -642,6 +657,9 @@ class ProxyTunnelService : Service() {
                     VpnBridge.protocolCode(protocol),
                     VpnBridge.pppAuthCode(pppAuth),
                     VpnBridge.mppeModeCode(mppe),
+                    VpnBridge.lcpExtensionsPolicyCode(lcpExtensions),
+                    VpnBridge.pppPolicyCode(swCompression),
+                    VpnBridge.pppPolicyCode(multilink),
                     negotiatedClientIp,
                     negotiatedPrimaryDns,
                     negotiatedSecondaryDns,
@@ -1314,6 +1332,8 @@ class ProxyTunnelService : Service() {
             15 -> "VPN server closed the connection."
             16 -> "PPTP server requires MPPE encryption, but MPPE is turned off in this profile."
             17 -> "The VPN server did not accept the selected PPP authentication method."
+            18 -> "Software compression negotiation failed."
+            19 -> "Multi-link PPP negotiation failed."
             else -> "Tunnel engine exited with code $code"
         }
 
@@ -1329,6 +1349,9 @@ class ProxyTunnelService : Service() {
         const val EXTRA_PROTOCOL = "protocol"
         const val EXTRA_PPP_AUTH = "pppAuth"
         const val EXTRA_MPPE = "mppe"
+        const val EXTRA_LCP_EXTENSIONS = "lcpExtensions"
+        const val EXTRA_SW_COMPRESSION = "swCompression"
+        const val EXTRA_MULTILINK = "multilink"
         const val EXTRA_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
         const val EXTRA_DNS_AUTOMATIC = "dnsAutomatic"
         const val EXTRA_DNS_SERVER_1_HOST = TunnelVpnService.EXTRA_DNS_SERVER_1_HOST

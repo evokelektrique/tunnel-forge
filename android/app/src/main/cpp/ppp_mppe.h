@@ -13,11 +13,14 @@
 #define MPPE_CCP_OPT_TYPE 18u
 #define MPPE_CCP_OPT_LEN 6u
 #define MPPE_BIT_STATELESS 0x01000000u
+#define MPPE_BIT_MPPC 0x00000001u
 #define MPPE_BIT_128 0x00000040u
 #define MPPE_BIT_56 0x00000080u
 #define MPPE_BIT_40 0x00000020u
 
 #define MPPE_HDR_FLAG_FLUSHED 0x80u
+#define MPPE_HDR_FLAG_RESTARTED 0x40u
+#define MPPE_HDR_FLAG_COMPRESSED 0x20u
 #define MPPE_HDR_FLAG_ENCRYPTED 0x10u
 
 #define PPP_MPPE_DECRYPT_OK 0
@@ -36,6 +39,7 @@ typedef struct {
   uint16_t tx_ccount;
   uint16_t rx_ccount;
   int tx_reset_pending;
+  int tx_packets_seen;
   int rx_packets_seen;
   uint8_t ccp_reset_id;
 } ppp_mppe_state_t;
@@ -61,11 +65,29 @@ int ppp_mppe_init_client(ppp_mppe_state_t *s, const uint8_t password_hash_hash[1
 void ppp_mppe_note_tx_reset(ppp_mppe_state_t *s);
 
 /**
+ * Encrypt @p plain (starting at 2-byte PPP protocol or MPPC body) into MPPE payload
+ * [2-byte MPPE header][RC4 ciphertext] written to @p out, merging @p extra_flags
+ * (FLUSHED|RESTARTED|COMPRESSED).
+ * @return bytes written (2 + plain_len) on success, -1 on error.
+ */
+int ppp_mppe_encrypt_with_flags(ppp_mppe_state_t *s, uint8_t extra_flags, const uint8_t *plain, size_t plain_len,
+                                uint8_t *out, size_t cap, uint8_t *final_flags_out, uint16_t *ccount_out);
+
+/**
  * Encrypt @p plain (starting at 2-byte PPP protocol, e.g. 0x00 0x21 + IPv4) into MPPE payload
  * [2-byte MPPE header][RC4 ciphertext] written to @p out.
  * @return bytes written (2 + plain_len) on success, -1 on error.
  */
 int ppp_mppe_encrypt(ppp_mppe_state_t *s, const uint8_t *plain, size_t plain_len, uint8_t *out, size_t cap);
+
+/**
+ * Decrypt MPPE payload @p in ([2-byte MPPE header][ciphertext]) into @p out and optionally return
+ * wire @p flags_out and 12-bit @p ccount_out.
+ * @return PPP_MPPE_DECRYPT_OK (setting *out_len), PPP_MPPE_DECRYPT_NEED_RESET (stateful packet loss),
+ *         or PPP_MPPE_DECRYPT_ERR on malformed input.
+ */
+int ppp_mppe_decrypt_with_flags(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap,
+                                size_t *out_len, uint8_t *flags_out, uint16_t *ccount_out);
 
 /**
  * Decrypt MPPE payload @p in ([2-byte MPPE header][ciphertext]) into @p out.

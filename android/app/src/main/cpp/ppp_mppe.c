@@ -157,15 +157,18 @@ void ppp_mppe_note_tx_reset(ppp_mppe_state_t *s) {
     s->tx_reset_pending = 1;
 }
 
-int ppp_mppe_encrypt(ppp_mppe_state_t *s, const uint8_t *plain, size_t plain_len, uint8_t *out, size_t cap) {
+int ppp_mppe_encrypt_with_flags(ppp_mppe_state_t *s, uint8_t extra_flags, const uint8_t *plain, size_t plain_len,
+                                uint8_t *out, size_t cap, uint8_t *final_flags_out, uint16_t *ccount_out) {
   if (s == NULL || !s->enabled || plain == NULL || out == NULL || plain_len == 0u || 2u + plain_len > cap)
     return -1;
 
   uint16_t ccount = s->tx_ccount;
-  uint8_t flags = MPPE_HDR_FLAG_ENCRYPTED;
+  uint8_t flags = (uint8_t)(MPPE_HDR_FLAG_ENCRYPTED |
+                            (extra_flags & (MPPE_HDR_FLAG_FLUSHED | MPPE_HDR_FLAG_RESTARTED | MPPE_HDR_FLAG_COMPRESSED)));
 
   if (s->stateful) {
-    if (s->tx_reset_pending || (ccount & 0xffu) == 0xffu) {
+    int caller_flushed = (extra_flags & MPPE_HDR_FLAG_FLUSHED) != 0u && (ccount != 0u || s->tx_packets_seen);
+    if (s->tx_reset_pending || (ccount & 0xffu) == 0xffu || caller_flushed) {
       if (mppe_rekey_dir(s->tx_start_key, s->tx_session_key, &s->tx_rc4, 0) != 0)
         return -1;
       flags = (uint8_t)(flags | MPPE_HDR_FLAG_FLUSHED);
@@ -183,10 +186,20 @@ int ppp_mppe_encrypt(ppp_mppe_state_t *s, const uint8_t *plain, size_t plain_len
     return -1;
 
   s->tx_ccount = (uint16_t)((ccount + 1u) & MPPE_CCOUNT_MASK);
+  s->tx_packets_seen = 1;
+  if (final_flags_out != NULL)
+    *final_flags_out = flags;
+  if (ccount_out != NULL)
+    *ccount_out = ccount;
   return (int)(2u + plain_len);
 }
 
-int ppp_mppe_decrypt(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap, size_t *out_len) {
+int ppp_mppe_encrypt(ppp_mppe_state_t *s, const uint8_t *plain, size_t plain_len, uint8_t *out, size_t cap) {
+  return ppp_mppe_encrypt_with_flags(s, 0u, plain, plain_len, out, cap, NULL, NULL);
+}
+
+int ppp_mppe_decrypt_with_flags(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap,
+                                size_t *out_len, uint8_t *flags_out, uint16_t *ccount_out) {
   if (s == NULL || !s->enabled || in == NULL || out == NULL || out_len == NULL || in_len < 3u)
     return PPP_MPPE_DECRYPT_ERR;
   size_t payload_len = in_len - 2u;
@@ -217,6 +230,10 @@ int ppp_mppe_decrypt(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint
     s->rx_ccount = (uint16_t)((pkt_ccount + 1u) & MPPE_CCOUNT_MASK);
     s->rx_packets_seen = 1;
     *out_len = payload_len;
+    if (flags_out != NULL)
+      *flags_out = flags;
+    if (ccount_out != NULL)
+      *ccount_out = pkt_ccount;
     return PPP_MPPE_DECRYPT_OK;
   }
 
@@ -249,5 +266,13 @@ int ppp_mppe_decrypt(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint
   s->rx_ccount = (uint16_t)((pkt_ccount + 1u) & MPPE_CCOUNT_MASK);
   s->rx_packets_seen = 1;
   *out_len = payload_len;
+  if (flags_out != NULL)
+    *flags_out = flags;
+  if (ccount_out != NULL)
+    *ccount_out = pkt_ccount;
   return PPP_MPPE_DECRYPT_OK;
+}
+
+int ppp_mppe_decrypt(ppp_mppe_state_t *s, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap, size_t *out_len) {
+  return ppp_mppe_decrypt_with_flags(s, in, in_len, out, cap, out_len, NULL, NULL);
 }

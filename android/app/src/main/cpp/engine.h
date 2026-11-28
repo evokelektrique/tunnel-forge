@@ -36,6 +36,11 @@
 #define TUNNEL_MPPE_ON 1
 #define TUNNEL_MPPE_OFF 2
 
+/** Generic PPP negotiation policy passed from Kotlin/JNI (LCP extensions, compression, multilink). */
+#define TUNNEL_PPP_POLICY_AUTO 0
+#define TUNNEL_PPP_POLICY_ON 1
+#define TUNNEL_PPP_POLICY_OFF 2
+
 /** RFC 3948 four-byte prefix value before ISAKMP on UDP 4500 (zero = non-ESP / IKE). */
 #define ESP_UDP_NON_ESP_MARKER 0u
 
@@ -58,6 +63,8 @@
 #define TUNNEL_EXIT_PEER_CLOSED 15
 #define TUNNEL_EXIT_MPPE_REQUIRED_BY_PEER 16
 #define TUNNEL_EXIT_PPP_AUTH_MISMATCH 17
+#define TUNNEL_EXIT_COMPRESSION_FAILED 18
+#define TUNNEL_EXIT_MULTILINK_FAILED 19
 
 /** Structured failure namespaces for tunnel_set_failure(). */
 #define TUNNEL_FAILURE_MSCHAP 1
@@ -77,11 +84,13 @@ void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_if
 int engine_probe_root_access(int timeout_ms);
 
 int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,
-                    int tun_mtu, int protocol, int ppp_auth, int mppe_mode);
+                    int tun_mtu, int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode,
+                    int sw_compression_mode, int multilink_mode);
 
 /** Phase 1: L2TP (IKE+L2TP+PPP) or PPTP (TCP 1723+GRE+PPP/MPPE) negotiation (no TUN fd needed). */
 int tunnel_negotiate(const char *server, const char *user, const char *password, const char *psk, int tun_mtu,
-                     int protocol, int ppp_auth, int mppe_mode);
+                     int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode, int sw_compression_mode,
+                     int multilink_mode);
 
 /* Worker-local failure: kind 1=MS-CHAP, 2=StopCCN, 3=CDN, 4=CHAP, 5=PAP.
  * No peer-provided text or credentials cross this diagnostic boundary. */

@@ -359,4 +359,64 @@ class QuickSettingsConfigStoreTest {
         store.save(l2tpInput.copy(protocol = VpnContract.PROTOCOL_PPTP))
         assertFalse(store.load()!!.forceUserspaceVpn)
     }
+
+    @Test
+    fun persistsAndNormalizesPppSettingsWithAutoFallback() {
+        val backing = InMemoryKeyValueStore()
+        val store = QuickSettingsConfigStore(backing, XorTestCipher())
+        val custom =
+            TunnelLaunchConfig(
+                profileId = "p-ppp",
+                profileName = "PPP Settings",
+                server = "vpn.example",
+                user = "alice",
+                password = "pw",
+                psk = "psk",
+                secretsMissing = false,
+                dnsAutomatic = true,
+                dnsServers = emptyList(),
+                mtu = null,
+                connectionMode = VpnContract.MODE_VPN_TUNNEL,
+                splitTunnelEnabled = false,
+                splitTunnelMode = VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE,
+                inclusivePackages = emptyList(),
+                exclusivePackages = emptyList(),
+                proxyHttpPort = ProxyTunnelService.DEFAULT_HTTP_PORT,
+                proxySocksPort = ProxyTunnelService.DEFAULT_SOCKS_PORT,
+                proxyAllowLan = false,
+                lcpExtensions = VpnContract.PPP_SETTING_OFF,
+                swCompression = VpnContract.PPP_SETTING_ON,
+                multilink = VpnContract.PPP_SETTING_OFF,
+            )
+
+        store.save(custom)
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(VpnContract.PPP_SETTING_OFF, loaded!!.lcpExtensions)
+        assertEquals(VpnContract.PPP_SETTING_ON, loaded.swCompression)
+        assertEquals(VpnContract.PPP_SETTING_OFF, loaded.multilink)
+
+        backing.values.remove("lcp_extensions")
+        backing.values.remove("sw_compression")
+        backing.values.remove("multilink")
+        val fallback = store.load()
+        assertNotNull(fallback)
+        assertEquals(VpnContract.PPP_SETTING_AUTO, fallback!!.lcpExtensions)
+        assertEquals(VpnContract.PPP_SETTING_AUTO, fallback.swCompression)
+        assertEquals(VpnContract.PPP_SETTING_AUTO, fallback.multilink)
+
+        val parsed =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "vpn.example",
+                    VpnContract.ARG_LCP_EXTENSIONS to "on",
+                    VpnContract.ARG_SW_COMPRESSION to "off",
+                    VpnContract.ARG_MULTILINK to "on",
+                ),
+            )
+        assertNotNull(parsed)
+        assertEquals(VpnContract.PPP_SETTING_AUTO, parsed!!.lcpExtensions)
+        assertEquals(VpnContract.PPP_SETTING_OFF, parsed.swCompression)
+        assertEquals(VpnContract.PPP_SETTING_ON, parsed.multilink)
+    }
 }

@@ -985,5 +985,48 @@
         "type": "String"
       }
     }
-  }
+  },
+  "pppSettings": "PPP settings",
+  "pppSettingAuto": "Auto",
+  "pppSettingOn": "On",
+  "pppSettingOff": "Off",
+  "lcpExtensionsTitle": "Enable LCP extensions",
+  "lcpExtensionsAutoHelp": "Accept server-initiated LCP extensions (RFC 1570 / 1661) without forcing them.",
+  "lcpExtensionsOffHelp": "Disable LCP extensions such as Magic-Number, PFC, ACFC, and RFC 1570 codes.",
+  "swCompressionTitle": "Enable software compression",
+  "swCompressionAutoHelp": "Negotiate MPPC, Deflate, BSD-Compress, and Van Jacobson header compression if offered.",
+  "swCompressionOnHelp": "Require PPP payload compression (CCP) and fail if the server rejects it.",
+  "swCompressionOffHelp": "Reject all software compression and header compression protocols.",
+  "multilinkTitle": "Negotiate multi-link for single-link connections",
+  "multilinkAutoHelp": "Accept RFC 1990 multi-link PPP options if requested by the server.",
+  "multilinkOnHelp": "Proactively negotiate RFC 1990 multi-link framing and fail if the server rejects it.",
+  "multilinkOffHelp": "Reject multi-link LCP options and use single-link framing only.",
+  "profileTransferUnsupportedLcpExtensions": "Unsupported LCP extensions mode: {lcpExtensions}",
+  "@profileTransferUnsupportedLcpExtensions": {
+    "placeholders": {
+      "lcpExtensions": {
+        "type": "String"
+      }
+    }
+  },
+  "profileTransferUnsupportedSwCompression": "Unsupported software compression mode: {swCompression}",
+  "@profileTransferUnsupportedSwCompression": {
+    "placeholders": {
+      "swCompression": {
+        "type": "String"
+      }
+    }
+  },
+  "profileTransferUnsupportedMultilink": "Unsupported multi-link mode: {multilink}",
+  "@profileTransferUnsupportedMultilink": {
+    "placeholders": {
+      "multilink": {
+        "type": "String"
+      }
+    }
+  },
+  "tunnelFailureEngine18Title": "Software compression rejected",
+  "tunnelFailureEngine18Explanation": "Software compression is set to On in this profile, but the server rejected PPP compression (CCP). Switch Enable software compression to Auto or Off and try again.",
+  "tunnelFailureEngine19Title": "Multi-link PPP rejected",
+  "tunnelFailureEngine19Explanation": "Multi-link negotiation is set to On in this profile, but the server rejected RFC 1990 multi-link PPP. Switch Negotiate multi-link to Auto or Off and try again."
 }

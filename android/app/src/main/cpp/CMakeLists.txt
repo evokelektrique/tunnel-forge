@@ -42,6 +42,9 @@ add_library(
   root_detect.c
   ppp_mschap.c
   ppp_mppe.c
+  ppp_comp.c
+  ppp_vj.c
+  ppp_mp.c
   ppp_wire.c
   ppp.c
 )

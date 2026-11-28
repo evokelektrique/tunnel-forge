@@ -23,6 +23,9 @@ internal data class TunnelLaunchConfig(
     val protocol: String = VpnContract.PROTOCOL_L2TP,
     val pppAuth: String = VpnContract.PPP_AUTH_AUTO,
     val mppe: String = VpnContract.MPPE_AUTO,
+    val lcpExtensions: String = VpnContract.PPP_SETTING_AUTO,
+    val swCompression: String = VpnContract.PPP_SETTING_AUTO,
+    val multilink: String = VpnContract.PPP_SETTING_AUTO,
     val forceUserspaceVpn: Boolean = false,
     val proxyAuthEnabled: Boolean = false,
     val proxyAuthUsername: String = "",
@@ -89,6 +92,9 @@ internal data class TunnelLaunchConfig(
                 } else {
                     VpnContract.MPPE_AUTO
                 }
+            val lcpExtensions = normalizeLcpExtensions(args[VpnContract.ARG_LCP_EXTENSIONS] as? String)
+            val swCompression = normalizePppSetting(args[VpnContract.ARG_SW_COMPRESSION] as? String)
+            val multilink = normalizePppSetting(args[VpnContract.ARG_MULTILINK] as? String)
             val forceUserspaceVpn =
                 protocol != VpnContract.PROTOCOL_PPTP &&
                     (args[VpnContract.ARG_FORCE_USERSPACE_VPN] as? Boolean ?: false)
@@ -120,6 +126,9 @@ internal data class TunnelLaunchConfig(
                 protocol = protocol,
                 pppAuth = pppAuth,
                 mppe = mppe,
+                lcpExtensions = lcpExtensions,
+                swCompression = swCompression,
+                multilink = multilink,
                 forceUserspaceVpn = forceUserspaceVpn,
                 proxyAuthEnabled = proxyAuthEnabled,
                 proxyAuthUsername = proxyAuthUsername,
@@ -140,6 +149,19 @@ internal data class TunnelLaunchConfig(
                 VpnContract.MPPE_ON -> VpnContract.MPPE_ON
                 VpnContract.MPPE_OFF -> VpnContract.MPPE_OFF
                 else -> VpnContract.MPPE_AUTO
+            }
+
+        fun normalizeLcpExtensions(raw: String?): String =
+            when (raw?.trim()?.lowercase()) {
+                VpnContract.PPP_SETTING_OFF -> VpnContract.PPP_SETTING_OFF
+                else -> VpnContract.PPP_SETTING_AUTO
+            }
+
+        fun normalizePppSetting(raw: String?): String =
+            when (raw?.trim()?.lowercase()) {
+                VpnContract.PPP_SETTING_ON -> VpnContract.PPP_SETTING_ON
+                VpnContract.PPP_SETTING_OFF -> VpnContract.PPP_SETTING_OFF
+                else -> VpnContract.PPP_SETTING_AUTO
             }
 
         private fun parsePackageList(raw: Any?): List<String> {

@@ -64,6 +64,23 @@ static int test_nak_updates_dns(void) {
   return 0;
 }
 
+static int test_cr_vj_option_and_parse(void) {
+  uint8_t buf[40];
+  uint8_t ip[4] = {0, 0, 0, 0};
+  uint8_t dns[4] = {0, 0, 0, 0};
+  int n = ppp_ipcp_build_cr_ex(buf, sizeof(buf), 7u, ip, 1, 1, dns, 1, dns, 1, 1, 15u, 1);
+  if (n != 32) return 1;
+  uint8_t max_slot = 0u;
+  int comp_slot = 0;
+  if (ppp_ipcp_parse_vj(buf + 4u, (uint16_t)(n - 4), &max_slot, &comp_slot) != 0) return 2;
+  if (max_slot != 15u || comp_slot != 1) return 3;
+
+  const uint8_t short_vj[] = {0x01, 0x02, 0x00, 0x08, IPCP_OPT_VJ_COMP, 0x04, 0x00, 0x2d};
+  if (ppp_ipcp_parse_vj(short_vj, sizeof(short_vj), &max_slot, &comp_slot) != 0) return 4;
+  if (max_slot != 15u || comp_slot != 0) return 5;
+  return 0;
+}
+
 int main(void) {
   int rc = test_cr_contains_ip3();
   if (rc != 0) {
@@ -83,6 +100,11 @@ int main(void) {
   rc = test_nak_updates_dns();
   if (rc != 0) {
     fprintf(stderr, "test_nak_updates_dns failed: %d\n", rc);
+    return 1;
+  }
+  rc = test_cr_vj_option_and_parse();
+  if (rc != 0) {
+    fprintf(stderr, "test_cr_vj_option_and_parse failed: %d\n", rc);
     return 1;
   }
   puts("test_ppp_ipcp: ok");

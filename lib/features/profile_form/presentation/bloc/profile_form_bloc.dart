@@ -153,6 +153,33 @@ final class ProfileFormMppeModeChanged extends ProfileFormEvent {
   List<Object?> get props => [value];
 }
 
+final class ProfileFormLcpExtensionsChanged extends ProfileFormEvent {
+  const ProfileFormLcpExtensionsChanged(this.value);
+
+  final LcpExtensionsMode value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
+final class ProfileFormSwCompressionChanged extends ProfileFormEvent {
+  const ProfileFormSwCompressionChanged(this.value);
+
+  final PppSettingMode value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
+final class ProfileFormMultilinkChanged extends ProfileFormEvent {
+  const ProfileFormMultilinkChanged(this.value);
+
+  final PppSettingMode value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
 final class ProfileFormForceUserspaceVpnChanged extends ProfileFormEvent {
   const ProfileFormForceUserspaceVpnChanged(this.value);
 
@@ -199,6 +226,9 @@ class ProfileFormState extends Equatable {
     this.mtu = '',
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
+    this.lcpExtensions = LcpExtensionsMode.auto,
+    this.swCompression = PppSettingMode.auto,
+    this.multilink = PppSettingMode.auto,
     this.rootDetected = false,
     this.forceUserspaceVpn = false,
     this.favorite = false,
@@ -227,6 +257,9 @@ class ProfileFormState extends Equatable {
   final String mtu;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
+  final LcpExtensionsMode lcpExtensions;
+  final PppSettingMode swCompression;
+  final PppSettingMode multilink;
   final bool rootDetected;
   final bool forceUserspaceVpn;
   final bool favorite;
@@ -269,6 +302,9 @@ class ProfileFormState extends Equatable {
     String? mtu,
     PppAuthMethod? pppAuth,
     MppeMode? mppeMode,
+    LcpExtensionsMode? lcpExtensions,
+    PppSettingMode? swCompression,
+    PppSettingMode? multilink,
     bool? rootDetected,
     bool? forceUserspaceVpn,
     bool? favorite,
@@ -299,6 +335,9 @@ class ProfileFormState extends Equatable {
       mtu: mtu ?? this.mtu,
       pppAuth: pppAuth ?? this.pppAuth,
       mppeMode: mppeMode ?? this.mppeMode,
+      lcpExtensions: lcpExtensions ?? this.lcpExtensions,
+      swCompression: swCompression ?? this.swCompression,
+      multilink: multilink ?? this.multilink,
       rootDetected: rootDetected ?? this.rootDetected,
       forceUserspaceVpn: forceUserspaceVpn ?? this.forceUserspaceVpn,
       favorite: favorite ?? this.favorite,
@@ -333,6 +372,9 @@ class ProfileFormState extends Equatable {
     mtu,
     pppAuth,
     mppeMode,
+    lcpExtensions,
+    swCompression,
+    multilink,
     rootDetected,
     forceUserspaceVpn,
     favorite,
@@ -454,6 +496,18 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       (event, emit) =>
           emit(state.copyWith(mppeMode: event.value, saved: false)),
     );
+    on<ProfileFormLcpExtensionsChanged>(
+      (event, emit) =>
+          emit(state.copyWith(lcpExtensions: event.value, saved: false)),
+    );
+    on<ProfileFormSwCompressionChanged>(
+      (event, emit) =>
+          emit(state.copyWith(swCompression: event.value, saved: false)),
+    );
+    on<ProfileFormMultilinkChanged>(
+      (event, emit) =>
+          emit(state.copyWith(multilink: event.value, saved: false)),
+    );
     on<ProfileFormForceUserspaceVpnChanged>(
       (event, emit) =>
           emit(state.copyWith(forceUserspaceVpn: event.value, saved: false)),
@@ -487,6 +541,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       'protocol=${profile.protocol.jsonValue} '
       'pppAuth=${profile.pppAuth.jsonValue} '
       'mppe=${profile.mppeMode.jsonValue} '
+      'lcpExt=${profile.lcpExtensions.jsonValue} '
+      'swComp=${profile.swCompression.jsonValue} '
+      'multilink=${profile.multilink.jsonValue} '
       'forceUserspace=${profile.forceUserspaceVpn} '
       'name=${quoteLogValue(profile.displayName)} server=${profile.server} '
       'dnsAuto=${profile.dnsAutomatic} mtu=${profile.mtu?.toString() ?? 'auto'}',
@@ -531,6 +588,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           mtu: '',
           pppAuth: PppAuthMethod.auto,
           mppeMode: MppeMode.auto,
+          lcpExtensions: LcpExtensionsMode.auto,
+          swCompression: PppSettingMode.auto,
+          multilink: PppSettingMode.auto,
           rootDetected: false,
           forceUserspaceVpn: false,
           favorite: false,
@@ -572,6 +632,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         mtu: profile.mtu?.toString() ?? '',
         pppAuth: profile.pppAuth,
         mppeMode: profile.mppeMode,
+        lcpExtensions: profile.lcpExtensions,
+        swCompression: profile.swCompression,
+        multilink: profile.multilink,
         rootDetected: false,
         forceUserspaceVpn:
             !profile.protocol.isPptp && profile.forceUserspaceVpn,
@@ -682,6 +745,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       protocol: state.protocol,
       pppAuth: state.pppAuth,
       mppeMode: state.protocol.isPptp ? state.mppeMode : MppeMode.auto,
+      lcpExtensions: state.lcpExtensions,
+      swCompression: state.swCompression,
+      multilink: state.multilink,
       dnsAutomatic: state.dnsAutomatic,
       dns1Host: Profile.normalizeDnsServerForProtocol(
         state.dns1,

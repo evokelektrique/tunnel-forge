@@ -51,6 +51,9 @@ static struct {
   l2tp_session_t l2tp;
   pptp_session_t pptp;
   ppp_session_t ppp;
+  int lcp_ext_mode;
+  int sw_compression_mode;
+  int multilink_mode;
   int ready;
 } g_state;
 
@@ -447,6 +450,18 @@ static const char *tunnel_mppe_mode_name(int mppe_mode) {
   }
 }
 
+static const char *tunnel_ppp_policy_name(int mode) {
+  switch (mode) {
+  case TUNNEL_PPP_POLICY_ON:
+    return "on";
+  case TUNNEL_PPP_POLICY_OFF:
+    return "off";
+  case TUNNEL_PPP_POLICY_AUTO:
+  default:
+    return "auto";
+  }
+}
+
 static int tunnel_map_ppp_error(int ppp_rc) {
   if (ppp_rc == PPP_NEGOTIATE_MPPE_FAILED)
     return TUNNEL_EXIT_MPPE_FAILED;
@@ -454,11 +469,15 @@ static int tunnel_map_ppp_error(int ppp_rc) {
     return TUNNEL_EXIT_MPPE_REQUIRED_BY_PEER;
   if (ppp_rc == PPP_NEGOTIATE_AUTH_MISMATCH)
     return TUNNEL_EXIT_PPP_AUTH_MISMATCH;
+  if (ppp_rc == PPP_NEGOTIATE_COMPRESSION_FAILED)
+    return TUNNEL_EXIT_COMPRESSION_FAILED;
+  if (ppp_rc == PPP_NEGOTIATE_MULTILINK_FAILED)
+    return TUNNEL_EXIT_MULTILINK_FAILED;
   return TUNNEL_EXIT_PPP_FAILED;
 }
 
 static int tunnel_negotiate_pptp(const char *server, const char *user, const char *password, int tun_mtu, int ppp_auth,
-                                 int mppe_mode) {
+                                 int mppe_mode, int lcp_extensions_mode, int sw_compression_mode, int multilink_mode) {
   pptp_session_init(&g_state.pptp);
   g_state.protocol = TUNNEL_PROTOCOL_PPTP;
 
@@ -493,6 +512,9 @@ static int tunnel_negotiate_pptp(const char *server, const char *user, const cha
   pptp_transport.enable_mppe = 1;
   pptp_transport.auth_policy = ppp_auth;
   pptp_transport.mppe_mode = mppe_mode;
+  pptp_transport.lcp_ext_mode = lcp_extensions_mode;
+  pptp_transport.sw_compression_mode = sw_compression_mode;
+  pptp_transport.multilink_mode = multilink_mode;
 
   memset(&g_state.ppp, 0, sizeof(g_state.ppp));
   int ppp_rc = ppp_negotiate_over_transport(&pptp_transport, user, password, tun_mtu, &g_state.ppp);
@@ -509,13 +531,15 @@ static int tunnel_negotiate_pptp(const char *server, const char *user, const cha
 
   (void)pptp_flush_gre_ack(&g_state.pptp);
   g_state.ready = 1;
-  tunnel_log("tunnel negotiate ok (PPTP+GRE+PPP mppe=%d negotiated_mtu=%d)", g_state.ppp.mppe.enabled ? 1 : 0,
-             tunnel_negotiated_mtu());
+  tunnel_log("tunnel negotiate ok (PPTP+GRE+PPP mppe=%d comp=%d ml=%d negotiated_mtu=%d)",
+             g_state.ppp.mppe.enabled ? 1 : 0, g_state.ppp.ccp_algo,
+             (g_state.ppp.mp.tx_enabled || g_state.ppp.mp.rx_enabled) ? 1 : 0, tunnel_negotiated_mtu());
   return TUNNEL_EXIT_OK;
 }
 
 int tunnel_negotiate(const char *server, const char *user, const char *password, const char *psk, int tun_mtu,
-                     int protocol, int ppp_auth, int mppe_mode) {
+                     int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode, int sw_compression_mode,
+                     int multilink_mode) {
   if (g_state.ready) {
     tunnel_close_active_session("new negotiation", 1);
   }
@@ -527,20 +551,33 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
     return TUNNEL_EXIT_BAD_ARGS;
   if (mppe_mode < TUNNEL_MPPE_AUTO || mppe_mode > TUNNEL_MPPE_OFF)
     return TUNNEL_EXIT_BAD_ARGS;
+  if (lcp_extensions_mode < TUNNEL_PPP_POLICY_AUTO || lcp_extensions_mode > TUNNEL_PPP_POLICY_OFF)
+    return TUNNEL_EXIT_BAD_ARGS;
+  if (lcp_extensions_mode == TUNNEL_PPP_POLICY_ON)
+    lcp_extensions_mode = TUNNEL_PPP_POLICY_AUTO;
+  if (sw_compression_mode < TUNNEL_PPP_POLICY_AUTO || sw_compression_mode > TUNNEL_PPP_POLICY_OFF)
+    return TUNNEL_EXIT_BAD_ARGS;
+  if (multilink_mode < TUNNEL_PPP_POLICY_AUTO || multilink_mode > TUNNEL_PPP_POLICY_OFF)
+    return TUNNEL_EXIT_BAD_ARGS;
   if (protocol == TUNNEL_PROTOCOL_PPTP && mppe_mode == TUNNEL_MPPE_ON &&
       (ppp_auth == TUNNEL_PPP_AUTH_PAP || ppp_auth == TUNNEL_PPP_AUTH_CHAP_MD5)) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "invalid PPTP policy: MPPE On incompatible with ppp_auth=%s",
                       tunnel_ppp_auth_name(ppp_auth));
     return TUNNEL_EXIT_BAD_ARGS;
   }
+  g_state.lcp_ext_mode = lcp_extensions_mode;
+  g_state.sw_compression_mode = sw_compression_mode;
+  g_state.multilink_mode = multilink_mode;
   char mtu_label[16];
   tunnel_format_mtu_label(tun_mtu, mtu_label, sizeof(mtu_label));
-  tunnel_log("tunnel negotiate protocol=%s server=%s tun_mtu=%s ppp_auth=%s mppe=%s",
+  tunnel_log("tunnel negotiate protocol=%s server=%s tun_mtu=%s ppp_auth=%s mppe=%s lcp_ext=%s sw_comp=%s ml=%s",
              protocol == TUNNEL_PROTOCOL_PPTP ? "pptp" : "l2tp", server, mtu_label, tunnel_ppp_auth_name(ppp_auth),
-             tunnel_mppe_mode_name(mppe_mode));
+             tunnel_mppe_mode_name(mppe_mode), tunnel_ppp_policy_name(lcp_extensions_mode),
+             tunnel_ppp_policy_name(sw_compression_mode), tunnel_ppp_policy_name(multilink_mode));
 
   if (protocol == TUNNEL_PROTOCOL_PPTP) {
-    return tunnel_negotiate_pptp(server, user, password, tun_mtu, ppp_auth, mppe_mode);
+    return tunnel_negotiate_pptp(server, user, password, tun_mtu, ppp_auth, mppe_mode, lcp_extensions_mode,
+                                 sw_compression_mode, multilink_mode);
   }
   if (protocol != TUNNEL_PROTOCOL_L2TP) {
     return TUNNEL_EXIT_BAD_ARGS;
@@ -593,9 +630,10 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
       effective_tun_mtu = g_state.ike.xfrm_max_tun_mtu;
     }
   }
-  int ppp_rc =
-      ppp_negotiate(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer, g_state.ike.peer_len,
-                    &g_state.l2tp, user, password, effective_tun_mtu, ppp_auth, &g_state.ppp);
+  int ppp_rc = ppp_negotiate_with_policies(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer,
+                                           g_state.ike.peer_len, &g_state.l2tp, user, password, effective_tun_mtu,
+                                           ppp_auth, lcp_extensions_mode, sw_compression_mode, multilink_mode,
+                                           &g_state.ppp);
   if (ppp_rc != 0) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during PPP");
@@ -761,6 +799,9 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
     pptp_transport.recv_frame = pptp_ppp_recv_cb;
     pptp_transport.lcp_opened = 1;
     pptp_transport.enable_mppe = 1;
+    pptp_transport.lcp_ext_mode = g_state.lcp_ext_mode;
+    pptp_transport.sw_compression_mode = g_state.sw_compression_mode;
+    pptp_transport.multilink_mode = g_state.multilink_mode;
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                       "tunnel poll loop (pptp): endpoint=%s fd=%d gre_fd=%d ctrl_fd=%d mppe=%d",
                       endpoint != NULL && endpoint->name != NULL ? endpoint->name : "unknown", endpoint_fd,
@@ -1170,13 +1211,15 @@ int tunnel_run_proxy_loop(void) {
 }
 
 int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,
-                    int tun_mtu, int protocol, int ppp_auth, int mppe_mode) {
+                    int tun_mtu, int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode,
+                    int sw_compression_mode, int multilink_mode) {
   atomic_store(&g_stop, 0);
   char mtu_label[16];
   tunnel_format_mtu_label(tunnel_sanitize_mtu(tun_mtu), mtu_label, sizeof(mtu_label));
   tunnel_log("tunnel start protocol=%s server=%s tun_mtu=%s", protocol == TUNNEL_PROTOCOL_PPTP ? "pptp" : "l2tp",
              server, mtu_label);
-  int rc = tunnel_negotiate(server, user, password, psk, tun_mtu, protocol, ppp_auth, mppe_mode);
+  int rc = tunnel_negotiate(server, user, password, psk, tun_mtu, protocol, ppp_auth, mppe_mode, lcp_extensions_mode,
+                            sw_compression_mode, multilink_mode);
   if (rc != TUNNEL_EXIT_OK)
     return rc;
   return tunnel_run_loop(tun_fd);

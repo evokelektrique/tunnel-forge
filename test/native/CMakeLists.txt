@@ -11,6 +11,9 @@ add_library(tf_native_common STATIC
   ../../android/app/src/main/cpp/ipv4_dataplane.c
   ../../android/app/src/main/cpp/nat_t_keepalive.c
   ../../android/app/src/main/cpp/ppp_wire.c
+  ../../android/app/src/main/cpp/ppp_comp.c
+  ../../android/app/src/main/cpp/ppp_vj.c
+  ../../android/app/src/main/cpp/ppp_mp.c
   ../../android/app/src/main/cpp/l2tp_avps.c
 )
 target_include_directories(tf_native_common PUBLIC ../../android/app/src/main/cpp)
@@ -117,7 +120,19 @@ if(TUNNEL_FORGE_NATIVE_PROTOCOL_TESTS OR TUNNEL_FORGE_MBEDTLS_INCLUDE_DIR)
   add_executable(test_ppp_mppe test_ppp_mppe.c)
   target_link_libraries(test_ppp_mppe PRIVATE tf_native_ppp_crypto mbedcrypto)
   add_test(NAME ppp_mppe COMMAND test_ppp_mppe)
+
+  add_executable(test_ppp_comp test_ppp_comp.c)
+  target_link_libraries(test_ppp_comp PRIVATE tf_native_ppp_crypto mbedcrypto)
+  add_test(NAME ppp_comp COMMAND test_ppp_comp)
 endif()
+
+add_executable(test_ppp_vj test_ppp_vj.c)
+target_link_libraries(test_ppp_vj PRIVATE tf_native_common)
+add_test(NAME ppp_vj COMMAND test_ppp_vj)
+
+add_executable(test_ppp_mp test_ppp_mp.c)
+target_link_libraries(test_ppp_mp PRIVATE tf_native_common)
+add_test(NAME ppp_mp COMMAND test_ppp_mp)
 
 add_executable(test_l2tp_root test_l2tp_root.c ../../android/app/src/main/cpp/l2tp_xfrm.c)
 target_link_libraries(test_l2tp_root PRIVATE tf_native_common)

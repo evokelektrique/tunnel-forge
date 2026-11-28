@@ -97,6 +97,9 @@ class TunnelConnectRequest extends Equatable {
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
+    this.lcpExtensions = LcpExtensionsMode.auto,
+    this.swCompression = PppSettingMode.auto,
+    this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     required this.dnsAutomatic,
     required this.dnsServers,
@@ -116,6 +119,9 @@ class TunnelConnectRequest extends Equatable {
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
+  final LcpExtensionsMode lcpExtensions;
+  final PppSettingMode swCompression;
+  final PppSettingMode multilink;
   final bool forceUserspaceVpn;
   final bool dnsAutomatic;
   final List<DnsServerConfig> dnsServers;
@@ -136,6 +142,9 @@ class TunnelConnectRequest extends Equatable {
     protocol,
     pppAuth,
     mppeMode,
+    lcpExtensions,
+    swCompression,
+    multilink,
     forceUserspaceVpn,
     dnsAutomatic,
     dnsServers,
@@ -157,6 +166,9 @@ class QuickSettingsProfileConfig extends Equatable {
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
+    this.lcpExtensions = LcpExtensionsMode.auto,
+    this.swCompression = PppSettingMode.auto,
+    this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     required this.secretsMissing,
     required this.dnsAutomatic,
@@ -176,6 +188,9 @@ class QuickSettingsProfileConfig extends Equatable {
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
+  final LcpExtensionsMode lcpExtensions;
+  final PppSettingMode swCompression;
+  final PppSettingMode multilink;
   final bool forceUserspaceVpn;
   final bool secretsMissing;
   final bool dnsAutomatic;
@@ -196,6 +211,9 @@ class QuickSettingsProfileConfig extends Equatable {
     protocol,
     pppAuth,
     mppeMode,
+    lcpExtensions,
+    swCompression,
+    multilink,
     forceUserspaceVpn,
     secretsMissing,
     dnsAutomatic,

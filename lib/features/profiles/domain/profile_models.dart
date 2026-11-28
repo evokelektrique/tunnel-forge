@@ -142,6 +142,103 @@ enum MppeMode {
   }
 }
 
+/// Enable LCP extensions (Magic-Number, PFC, ACFC, RFC 1570 codes).
+enum LcpExtensionsMode {
+  auto('auto'),
+  off('off');
+
+  const LcpExtensionsMode(this.jsonValue);
+
+  final String jsonValue;
+
+  static const List<LcpExtensionsMode> orderedValues = <LcpExtensionsMode>[
+    LcpExtensionsMode.auto,
+    LcpExtensionsMode.off,
+  ];
+
+  String localizedDropdownLabel(AppLocalizations t) {
+    return switch (this) {
+      LcpExtensionsMode.auto => t.pppSettingAuto,
+      LcpExtensionsMode.off => t.pppSettingOff,
+    };
+  }
+
+  String localizedHelperText(AppLocalizations t) {
+    return switch (this) {
+      LcpExtensionsMode.auto => t.lcpExtensionsAutoHelp,
+      LcpExtensionsMode.off => t.lcpExtensionsOffHelp,
+    };
+  }
+
+  static LcpExtensionsMode fromJson(Object? raw) {
+    return tryParseWire(raw) ?? LcpExtensionsMode.auto;
+  }
+
+  static LcpExtensionsMode? tryParseWire(Object? raw) {
+    if (raw is! String) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'auto' => LcpExtensionsMode.auto,
+      'off' => LcpExtensionsMode.off,
+      _ => null,
+    };
+  }
+}
+
+/// Three-state policy shared by PPP software compression and multi-link options.
+enum PppSettingMode {
+  auto('auto'),
+  on('on'),
+  off('off');
+
+  const PppSettingMode(this.jsonValue);
+
+  final String jsonValue;
+
+  static const List<PppSettingMode> orderedValues = <PppSettingMode>[
+    PppSettingMode.auto,
+    PppSettingMode.on,
+    PppSettingMode.off,
+  ];
+
+  String localizedDropdownLabel(AppLocalizations t) {
+    return switch (this) {
+      PppSettingMode.auto => t.pppSettingAuto,
+      PppSettingMode.on => t.pppSettingOn,
+      PppSettingMode.off => t.pppSettingOff,
+    };
+  }
+
+  String localizedSwCompressionHelperText(AppLocalizations t) {
+    return switch (this) {
+      PppSettingMode.auto => t.swCompressionAutoHelp,
+      PppSettingMode.on => t.swCompressionOnHelp,
+      PppSettingMode.off => t.swCompressionOffHelp,
+    };
+  }
+
+  String localizedMultilinkHelperText(AppLocalizations t) {
+    return switch (this) {
+      PppSettingMode.auto => t.multilinkAutoHelp,
+      PppSettingMode.on => t.multilinkOnHelp,
+      PppSettingMode.off => t.multilinkOffHelp,
+    };
+  }
+
+  static PppSettingMode fromJson(Object? raw) {
+    return tryParseWire(raw) ?? PppSettingMode.auto;
+  }
+
+  static PppSettingMode? tryParseWire(Object? raw) {
+    if (raw is! String) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'auto' => PppSettingMode.auto,
+      'on' => PppSettingMode.on,
+      'off' => PppSettingMode.off,
+      _ => null,
+    };
+  }
+}
+
 /// Connection surface: Android VPN/TUN vs. local proxy listeners only.
 enum ConnectionMode {
   vpnTunnel('vpnTunnel'),
@@ -621,6 +718,9 @@ class Profile {
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
+    this.lcpExtensions = LcpExtensionsMode.auto,
+    this.swCompression = PppSettingMode.auto,
+    this.multilink = PppSettingMode.auto,
     this.dnsAutomatic = true,
     this.dns1Host = '',
     this.dns1Protocol = DnsProtocol.dnsOverUdp,
@@ -657,6 +757,9 @@ class Profile {
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
+  final LcpExtensionsMode lcpExtensions;
+  final PppSettingMode swCompression;
+  final PppSettingMode multilink;
   final bool dnsAutomatic;
   final String dns1Host;
   final DnsProtocol dns1Protocol;
@@ -688,6 +791,9 @@ class Profile {
     TunnelProtocol? protocol,
     PppAuthMethod? pppAuth,
     MppeMode? mppeMode,
+    LcpExtensionsMode? lcpExtensions,
+    PppSettingMode? swCompression,
+    PppSettingMode? multilink,
     String? subscriptionId,
     bool clearSubscriptionId = false,
     bool? forceUserspaceVpn,
@@ -703,6 +809,9 @@ class Profile {
       mppeMode: nextProtocol.isPptp
           ? (mppeMode ?? this.mppeMode)
           : MppeMode.auto,
+      lcpExtensions: lcpExtensions ?? this.lcpExtensions,
+      swCompression: swCompression ?? this.swCompression,
+      multilink: multilink ?? this.multilink,
       dnsAutomatic: dnsAutomatic,
       dns1Host: dns1Host,
       dns1Protocol: dns1Protocol,
@@ -902,6 +1011,9 @@ class Profile {
     'protocol': protocol.jsonValue,
     'pppAuth': pppAuth.jsonValue,
     if (protocol.isPptp) 'mppe': mppeMode.jsonValue,
+    'lcpExtensions': lcpExtensions.jsonValue,
+    'swCompression': swCompression.jsonValue,
+    'multilink': multilink.jsonValue,
     'dnsAutomatic': dnsAutomatic,
     'dns1Host': normalizeDnsServerForProtocol(dns1Host, dns1Protocol),
     'dns1Protocol': dns1Protocol.jsonValue,
@@ -955,6 +1067,9 @@ class Profile {
     final mppeMode = protocol.isPptp
         ? MppeMode.fromJson(m['mppe'])
         : MppeMode.auto;
+    final lcpExtensions = LcpExtensionsMode.fromJson(m['lcpExtensions']);
+    final swCompression = PppSettingMode.fromJson(m['swCompression']);
+    final multilink = PppSettingMode.fromJson(m['multilink']);
     final rawSubId = m['subscriptionId'];
     final subscriptionId = rawSubId is String && rawSubId.trim().isNotEmpty
         ? rawSubId.trim()
@@ -971,6 +1086,9 @@ class Profile {
       protocol: protocol,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
+      lcpExtensions: lcpExtensions,
+      swCompression: swCompression,
+      multilink: multilink,
       dnsAutomatic: dnsAutomatic,
       dns1Host: normalizeDnsServerForProtocol(dns1Host, parsedDns1Protocol),
       dns1Protocol: parsedDns1Protocol,
@@ -993,6 +1111,9 @@ class Profile {
         protocol == other.protocol &&
         pppAuth == other.pppAuth &&
         mppeMode == other.mppeMode &&
+        lcpExtensions == other.lcpExtensions &&
+        swCompression == other.swCompression &&
+        multilink == other.multilink &&
         dnsAutomatic == other.dnsAutomatic &&
         dns1Host == other.dns1Host &&
         dns1Protocol == other.dns1Protocol &&
@@ -1013,6 +1134,9 @@ class Profile {
     protocol,
     pppAuth,
     mppeMode,
+    lcpExtensions,
+    swCompression,
+    multilink,
     dnsAutomatic,
     dns1Host,
     dns1Protocol,

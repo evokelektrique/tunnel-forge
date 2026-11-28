@@ -891,6 +891,44 @@ void main() {
     });
 
     test(
+      'persists, defaults to auto, and compares lcpExtensions, swCompression, and multilink',
+      () {
+        const defaults = Profile(
+          id: 'p1',
+          displayName: 'Default',
+          server: 'vpn.example',
+          user: 'alice',
+        );
+        expect(defaults.lcpExtensions, LcpExtensionsMode.auto);
+        expect(defaults.swCompression, PppSettingMode.auto);
+        expect(defaults.multilink, PppSettingMode.auto);
+
+        final configured = defaults.copyWith(
+          lcpExtensions: LcpExtensionsMode.off,
+          swCompression: PppSettingMode.on,
+          multilink: PppSettingMode.off,
+        );
+        expect(configured, isNot(equals(defaults)));
+        expect(configured.toJson()['lcpExtensions'], 'off');
+        expect(configured.toJson()['swCompression'], 'on');
+        expect(configured.toJson()['multilink'], 'off');
+
+        final roundTripped = Profile.tryFromJson(configured.toJson());
+        expect(roundTripped, equals(configured));
+        expect(roundTripped.hashCode, equals(configured.hashCode));
+
+        final legacyJson = Map<String, dynamic>.from(defaults.toJson())
+          ..remove('lcpExtensions')
+          ..remove('swCompression')
+          ..remove('multilink');
+        final legacyParsed = Profile.tryFromJson(legacyJson);
+        expect(legacyParsed?.lcpExtensions, LcpExtensionsMode.auto);
+        expect(legacyParsed?.swCompression, PppSettingMode.auto);
+        expect(legacyParsed?.multilink, PppSettingMode.auto);
+      },
+    );
+
+    test(
       'upsertProfile with selectAsLastProfile=false keeps lastProfileId unchanged',
       () async {
         await store.upsertProfile(

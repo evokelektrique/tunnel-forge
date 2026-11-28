@@ -749,6 +749,9 @@ class ProfileStore {
         a.protocol == b.protocol &&
         a.pppAuth == b.pppAuth &&
         a.mppeMode == b.mppeMode &&
+        a.lcpExtensions == b.lcpExtensions &&
+        a.swCompression == b.swCompression &&
+        a.multilink == b.multilink &&
         a.dnsAutomatic == b.dnsAutomatic &&
         a.dns1Host == b.dns1Host &&
         a.dns1Protocol == b.dns1Protocol &&

@@ -46,6 +46,8 @@ internal object TunnelReconnectPolicy {
             exitCode == VpnBridge.EXIT_MPPE_FAILED ||
             exitCode == VpnBridge.EXIT_MPPE_REQUIRED_BY_PEER ||
             exitCode == VpnBridge.EXIT_PPP_AUTH_MISMATCH ||
+            exitCode == VpnBridge.EXIT_COMPRESSION_FAILED ||
+            exitCode == VpnBridge.EXIT_MULTILINK_FAILED ||
             exitCode == VpnBridge.EXIT_BAD_ARGS ||
             exitCode == VpnBridge.EXIT_PROXY_NOT_IMPLEMENTED ||
             exitCode == VpnBridge.EXIT_STOPPED ||

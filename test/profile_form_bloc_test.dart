@@ -188,4 +188,36 @@ void main() {
       expect(storedPptp.forceUserspaceVpn, isFalse);
     },
   );
+
+  test(
+    'persists lcpExtensions, swCompression, and multilink policies across protocols',
+    () async {
+      await dispatch(
+        const ProfileFormStarted(null),
+        (state) => !state.loading && state.profileId.isNotEmpty,
+      );
+      expect(bloc.state.lcpExtensions, LcpExtensionsMode.auto);
+      expect(bloc.state.swCompression, PppSettingMode.auto);
+      expect(bloc.state.multilink, PppSettingMode.auto);
+
+      await dispatch(
+        const ProfileFormLcpExtensionsChanged(LcpExtensionsMode.off),
+        (state) => state.lcpExtensions == LcpExtensionsMode.off,
+      );
+      await dispatch(
+        const ProfileFormSwCompressionChanged(PppSettingMode.on),
+        (state) => state.swCompression == PppSettingMode.on,
+      );
+      await dispatch(
+        const ProfileFormMultilinkChanged(PppSettingMode.off),
+        (state) => state.multilink == PppSettingMode.off,
+      );
+      await dispatch(const ProfileFormSaveRequested(), (state) => state.saved);
+
+      final stored = (await store.loadProfiles()).single;
+      expect(stored.lcpExtensions, LcpExtensionsMode.off);
+      expect(stored.swCompression, PppSettingMode.on);
+      expect(stored.multilink, PppSettingMode.off);
+    },
+  );
 }

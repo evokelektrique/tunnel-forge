@@ -151,6 +151,9 @@ void main() {
       expect(args.containsKey(VpnContract.argMtu), isFalse);
       expect(args[VpnContract.argPppAuth], VpnContract.pppAuthAuto);
       expect(args[VpnContract.argMppe], VpnContract.mppeAuto);
+      expect(args[VpnContract.argLcpExtensions], VpnContract.pppSettingAuto);
+      expect(args[VpnContract.argSwCompression], VpnContract.pppSettingAuto);
+      expect(args[VpnContract.argMultilink], VpnContract.pppSettingAuto);
       expect(
         args[VpnContract.argConnectionMode],
         ConnectionMode.vpnTunnel.jsonValue,
@@ -641,6 +644,9 @@ void main() {
           psk: 'ignored',
           pppAuth: PppAuthMethod.mschapV2,
           mppeMode: MppeMode.off,
+          lcpExtensions: LcpExtensionsMode.off,
+          swCompression: PppSettingMode.on,
+          multilink: PppSettingMode.off,
           forceUserspaceVpn: true,
         );
         var args = Map<Object?, Object?>.from(calls.last.arguments as Map);
@@ -648,6 +654,9 @@ void main() {
         expect(args[VpnContract.argPsk], isEmpty);
         expect(args[VpnContract.argPppAuth], VpnContract.pppAuthMschapV2);
         expect(args[VpnContract.argMppe], VpnContract.mppeOff);
+        expect(args[VpnContract.argLcpExtensions], VpnContract.pppSettingOff);
+        expect(args[VpnContract.argSwCompression], VpnContract.pppSettingOn);
+        expect(args[VpnContract.argMultilink], VpnContract.pppSettingOff);
         expect(args[VpnContract.argForceUserspaceVpn], isFalse);
 
         await VpnClient().connect(
@@ -655,11 +664,17 @@ void main() {
           protocol: TunnelProtocol.l2tp,
           pppAuth: PppAuthMethod.pap,
           mppeMode: MppeMode.on,
+          lcpExtensions: LcpExtensionsMode.off,
+          swCompression: PppSettingMode.off,
+          multilink: PppSettingMode.on,
           forceUserspaceVpn: true,
         );
         args = Map<Object?, Object?>.from(calls.last.arguments as Map);
         expect(args[VpnContract.argPppAuth], VpnContract.pppAuthPap);
         expect(args[VpnContract.argMppe], VpnContract.mppeAuto);
+        expect(args[VpnContract.argLcpExtensions], VpnContract.pppSettingOff);
+        expect(args[VpnContract.argSwCompression], VpnContract.pppSettingOff);
+        expect(args[VpnContract.argMultilink], VpnContract.pppSettingOn);
         expect(args[VpnContract.argForceUserspaceVpn], isTrue);
       },
     );

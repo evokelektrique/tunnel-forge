@@ -393,6 +393,8 @@ void main() {
         TunnelFailure(namespace: 'engine', code: '9'),
         TunnelFailure(namespace: 'engine', code: '16'),
         TunnelFailure(namespace: 'engine', code: '17'),
+        TunnelFailure(namespace: 'engine', code: '18'),
+        TunnelFailure(namespace: 'engine', code: '19'),
         TunnelFailure(namespace: 'android', code: '2'),
         TunnelFailure(namespace: 'app', code: 'UNKNOWN', detail: 'raw detail'),
       ];

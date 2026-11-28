@@ -3,7 +3,10 @@
 
 #include "esp_udp.h"
 #include "packet_endpoint.h"
+#include "ppp_comp.h"
+#include "ppp_mp.h"
 #include "ppp_mppe.h"
+#include "ppp_vj.h"
 
 #include <stddef.h>
 #include <stdint.h>
@@ -34,6 +37,8 @@ typedef struct {
   int have_secondary_dns;
   /** Effective inner IPv4 link MTU after PPP LCP MRU negotiation. */
   uint16_t link_mtu;
+  /** Peer link MRU advertised via peer LCP Configure-Request (used for Multilink fragmentation). */
+  uint16_t peer_mru;
   /** Non-zero when the caller provided an explicit manual MTU rather than auto negotiation. */
   int link_mtu_manual;
   /** TCP MSS clamp derived from [link_mtu] for outbound IPv4 SYN packets. */
@@ -42,12 +47,30 @@ typedef struct {
   int lcp_acfc;
   /** LCP option 7 (PFC) accepted via peer Configure-Request: if set, compress low-byte PPP protocol fields. */
   int lcp_pfc;
+  /** Active LCP extensions policy persisted onto session for dataplane Code-Reject decisions. */
+  int lcp_ext_mode;
+  /** Negotiated LCP Magic-Number (option 5) and Self-Describing-Padding (option 10) flags. */
+  uint32_t local_magic;
+  uint32_t peer_magic;
+  int lcp_magic_negotiated;
+  int lcp_sdp_negotiated;
   int tcp_mss_clamp_logged;
   /** MS-CHAPv2 key derivation inputs for PPTP MPPE (zeroed when session closes). */
   int mppe_keys_ready;
   uint8_t mschapv2_hash_hash[16];
   uint8_t mschapv2_nt_response[24];
   ppp_mppe_state_t mppe;
+  /** CCP software compression state (`ppp_comp_algo_t`), standalone or paired with MPPE (MPPC). */
+  int ccp_algo;
+  int ccp_rx_algo;
+  int mppe_with_mppc;
+  int comp_rx_separate;
+  ppp_comp_state_t comp;
+  ppp_comp_state_t comp_rx;
+  /** IPCP Van Jacobson TCP/IP header compression state. */
+  ppp_vj_state_t vj;
+  /** RFC 1990 PPP Multilink Protocol fragmentation and reassembly state. */
+  ppp_mp_state_t mp;
 } ppp_session_t;
 
 #define L2TP_DISPATCH_ERROR (-1)

@@ -156,6 +156,14 @@ class TunnelFailure extends Equatable {
       'PPP authentication rejected',
       'The VPN server did not accept the PPP authentication method selected in this profile. Set PPP authentication to Auto or a method the server supports.',
     ),
+    '18': (
+      'Software compression rejected',
+      'Software compression is set to On in this profile, but the server rejected PPP compression (CCP). Switch Enable software compression to Auto or Off and try again.',
+    ),
+    '19': (
+      'Multi-link PPP rejected',
+      'Multi-link negotiation is set to On in this profile, but the server rejected RFC 1990 multi-link PPP. Switch Negotiate multi-link to Auto or Off and try again.',
+    ),
   };
   static const _android = <String, (String, String)>{
     '1': (
@@ -299,6 +307,8 @@ class TunnelFailure extends Equatable {
         '15' => t.tunnelFailureEngine15Title,
         '16' => t.tunnelFailureEngine16Title,
         '17' => t.tunnelFailureEngine17Title,
+        '18' => t.tunnelFailureEngine18Title,
+        '19' => t.tunnelFailureEngine19Title,
         _ => t.tunnelFailureEngineUnknownTitle,
       },
       'android' => switch (code) {
@@ -364,6 +374,8 @@ class TunnelFailure extends Equatable {
         '15' => t.tunnelFailureEngine15Explanation,
         '16' => t.tunnelFailureEngine16Explanation,
         '17' => t.tunnelFailureEngine17Explanation,
+        '18' => t.tunnelFailureEngine18Explanation,
+        '19' => t.tunnelFailureEngine19Explanation,
         _ => t.tunnelFailureEngineUnknownExplanation,
       },
       'l2tp-stopccn' || 'l2tp-cdn' => () {

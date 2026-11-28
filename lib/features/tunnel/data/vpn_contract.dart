@@ -38,6 +38,9 @@ abstract final class VpnContract {
   static const String argProtocol = 'protocol';
   static const String argPppAuth = 'pppAuth';
   static const String argMppe = 'mppe';
+  static const String argLcpExtensions = 'lcpExtensions';
+  static const String argSwCompression = 'swCompression';
+  static const String argMultilink = 'multilink';
   static const String argForceUserspaceVpn = 'forceUserspaceVpn';
   static const String argDnsAutomatic = 'dnsAutomatic';
   static const String argDnsServers = 'dnsServers';
@@ -78,6 +81,9 @@ abstract final class VpnContract {
   static const String mppeAuto = 'auto';
   static const String mppeOn = 'on';
   static const String mppeOff = 'off';
+  static const String pppSettingAuto = 'auto';
+  static const String pppSettingOn = 'on';
+  static const String pppSettingOff = 'off';
   static const String splitTunnelModeInclusive = 'inclusive';
   static const String splitTunnelModeExclusive = 'exclusive';
 

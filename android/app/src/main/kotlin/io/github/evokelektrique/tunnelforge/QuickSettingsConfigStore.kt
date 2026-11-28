@@ -185,6 +185,9 @@ internal class QuickSettingsConfigStore(
             putString(KEY_PROTOCOL, config.protocol)
             putString(KEY_PPP_AUTH, config.pppAuth)
             putString(KEY_MPPE, config.mppe)
+            putString(KEY_LCP_EXTENSIONS, config.lcpExtensions)
+            putString(KEY_SW_COMPRESSION, config.swCompression)
+            putString(KEY_MULTILINK, config.multilink)
             putBoolean(
                 KEY_FORCE_USERSPACE_VPN,
                 config.protocol != VpnContract.PROTOCOL_PPTP && config.forceUserspaceVpn,
@@ -240,6 +243,9 @@ internal class QuickSettingsConfigStore(
             } else {
                 VpnContract.MPPE_AUTO
             }
+        val lcpExtensions = TunnelLaunchConfig.normalizeLcpExtensions(store.getString(KEY_LCP_EXTENSIONS))
+        val swCompression = TunnelLaunchConfig.normalizePppSetting(store.getString(KEY_SW_COMPRESSION))
+        val multilink = TunnelLaunchConfig.normalizePppSetting(store.getString(KEY_MULTILINK))
         val forceUserspaceVpn =
             protocol != VpnContract.PROTOCOL_PPTP &&
                 store.getBoolean(KEY_FORCE_USERSPACE_VPN, false)
@@ -290,6 +296,9 @@ internal class QuickSettingsConfigStore(
             protocol = protocol,
             pppAuth = pppAuth,
             mppe = mppe,
+            lcpExtensions = lcpExtensions,
+            swCompression = swCompression,
+            multilink = multilink,
             forceUserspaceVpn = forceUserspaceVpn,
             proxyAuthEnabled = store.getBoolean(KEY_PROXY_AUTH_ENABLED, false),
             proxyAuthUsername = store.getString(KEY_PROXY_AUTH_USERNAME).orEmpty(),
@@ -369,6 +378,9 @@ internal class QuickSettingsConfigStore(
         private const val KEY_PROTOCOL = "protocol"
         private const val KEY_PPP_AUTH = "ppp_auth"
         private const val KEY_MPPE = "mppe"
+        private const val KEY_LCP_EXTENSIONS = "lcp_extensions"
+        private const val KEY_SW_COMPRESSION = "sw_compression"
+        private const val KEY_MULTILINK = "multilink"
         private const val KEY_FORCE_USERSPACE_VPN = "force_userspace_vpn"
         private const val KEY_CONNECTION_MODE = "connection_mode"
         private const val KEY_SPLIT_TUNNEL_ENABLED = "split_tunnel_enabled"

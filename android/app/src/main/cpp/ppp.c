@@ -9,8 +9,11 @@
 #include "esp_udp.h"
 #include "ipv4_dataplane.h"
 #include "nat_t_keepalive.h"
+#include "ppp_comp.h"
+#include "ppp_mp.h"
 #include "ppp_mppe.h"
 #include "ppp_mschap.h"
+#include "ppp_vj.h"
 #include "ppp_wire.h"
 
 #include <android/log.h>
@@ -27,6 +30,9 @@
 
 #define LOG_TAG "tunnel_engine"
 #define PROTO_IP PPP_WIRE_PROTO_IP
+#define PROTO_VJ_COMP PPP_WIRE_PROTO_VJ_COMP
+#define PROTO_VJ_UNCOMP PPP_WIRE_PROTO_VJ_UNCOMP
+#define PROTO_MP PPP_WIRE_PROTO_MP
 #define PROTO_LCP PPP_WIRE_PROTO_LCP
 #define PROTO_PAP PPP_WIRE_PROTO_PAP
 #define PROTO_CHAP PPP_WIRE_PROTO_CHAP
@@ -35,9 +41,12 @@
 #define PROTO_MPPE_DATA PPP_PROTO_MPPE_DATA
 /** IPv6CP (IANA / RFC 5072); gateway may offer after IPv4 IPCP - we send LCP Protocol-Reject. */
 #define PROTO_IPV6CP 0x8057u
+#define LCP_CODE_CODE_REJECT PPP_LCP_CODE_CODE_REJECT
 #define LCP_CODE_PROTOCOL_REJECT 8u
 #define LCP_CODE_ECHO_REQUEST PPP_LCP_CODE_ECHO_REQUEST
 #define LCP_CODE_ECHO_REPLY PPP_LCP_CODE_ECHO_REPLY
+#define LCP_CODE_IDENTIFICATION PPP_LCP_CODE_IDENTIFICATION
+#define LCP_CODE_TIME_REMAINING PPP_LCP_CODE_TIME_REMAINING
 #define CCP_CODE_RESET_REQUEST 14u
 #define CCP_CODE_RESET_ACK 15u
 
@@ -80,14 +89,14 @@ static void ppp_log_rx_summary(const uint8_t *p, size_t len, const char *stage) 
                     (unsigned)proto, (unsigned)code, (unsigned)id, len);
 }
 
-static int lcp_build_reject_for_unsupported(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
-                                            uint8_t *out, size_t cap);
+static int lcp_build_reject_for_policy(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
+                                       int lcp_ext_mode, int multilink_mode, uint8_t *out, size_t cap);
 static int lcp_build_nak_for_disallowed_auth(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
                                              int required_auth, uint8_t *out, size_t cap);
 static int ppp_lcp_apply_peer_nak_or_reject(ppp_transport_t *transport, uint8_t code, const uint8_t *p, size_t len,
-                                            uint8_t *id, ppp_auth_kind_t *auth, uint16_t *cr_mru, int include_ac,
-                                            int *accm_in_cr, int *auth_in_cr, int *mru_in_cr, int required_auth,
-                                            uint8_t *pkt_out, size_t pkt_cap, int *plen_out, int *got_ack_opt);
+                                            ppp_lcp_cr_opts_t *cr_opts, uint8_t *id, int required_auth,
+                                            uint8_t *pkt_out, size_t pkt_cap, int *plen_out, int *got_ack_opt,
+                                            int *mrru_rejected_out);
 
 static int ppp_effective_required_auth(const ppp_transport_t *transport) {
   if (transport == NULL)
@@ -275,7 +284,7 @@ static int ppp_l2tp_transport_recv(void *ctx, uint8_t *out, size_t cap, int time
 
 static void ppp_init_l2tp_transport(ppp_transport_t *transport, ppp_l2tp_ctx_t *ctx, int esp_fd, esp_keys_t *esp,
                                     const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *l2tp,
-                                    int auth_policy) {
+                                    int auth_policy, int lcp_ext_mode, int sw_compression_mode, int multilink_mode) {
   ctx->esp_fd = esp_fd;
   ctx->esp = esp;
   ctx->peer = peer;
@@ -289,6 +298,52 @@ static void ppp_init_l2tp_transport(ppp_transport_t *transport, ppp_l2tp_ctx_t *
   transport->enable_mppe = 0;
   transport->auth_policy = auth_policy;
   transport->mppe_mode = TUNNEL_MPPE_OFF;
+  transport->lcp_ext_mode = lcp_ext_mode;
+  transport->sw_compression_mode = sw_compression_mode;
+  transport->multilink_mode = multilink_mode;
+}
+
+static void ppp_lcp_cr_opts_from_transport(const ppp_transport_t *transport, ppp_lcp_cr_opts_t *opts) {
+  memset(opts, 0, sizeof(*opts));
+  opts->auth = (ppp_auth_kind_t)transport->lcp_active_auth;
+  opts->mru = transport->lcp_cr_mru;
+  opts->magic = transport->lcp_local_magic;
+  opts->mrru = transport->lcp_cr_mrru ? transport->lcp_cr_mrru : PPP_MP_DEFAULT_MRRU;
+  opts->ep_class = transport->lcp_ep_class;
+  opts->ep_len = transport->lcp_ep_len;
+  if (opts->ep_len > 0u && opts->ep_len <= 20u)
+    memcpy(opts->ep_addr, transport->lcp_ep_addr, opts->ep_len);
+  opts->include_address_control = transport->lcp_out_include_ac;
+  opts->include_mru = transport->lcp_mru_in_cr;
+  opts->include_accm = transport->lcp_accm_in_cr;
+  opts->include_auth = transport->lcp_auth_in_cr;
+  opts->include_magic = transport->lcp_magic_in_cr;
+  opts->include_pfc = transport->lcp_pfc_in_cr;
+  opts->include_acfc = transport->lcp_acfc_in_cr;
+  opts->include_mrru = transport->lcp_mrru_in_cr;
+  opts->include_short_seq = transport->lcp_short_seq_in_cr;
+  opts->include_endpoint_disc = transport->lcp_ep_in_cr;
+}
+
+static void ppp_lcp_cr_opts_to_transport(ppp_transport_t *transport, const ppp_lcp_cr_opts_t *opts) {
+  transport->lcp_active_auth = (int)opts->auth;
+  transport->lcp_cr_mru = opts->mru;
+  transport->lcp_local_magic = opts->magic;
+  transport->lcp_cr_mrru = opts->mrru;
+  transport->lcp_ep_class = opts->ep_class;
+  transport->lcp_ep_len = opts->ep_len;
+  if (opts->ep_len > 0u && opts->ep_len <= 20u)
+    memcpy(transport->lcp_ep_addr, opts->ep_addr, opts->ep_len);
+  transport->lcp_out_include_ac = opts->include_address_control;
+  transport->lcp_mru_in_cr = opts->include_mru;
+  transport->lcp_accm_in_cr = opts->include_accm;
+  transport->lcp_auth_in_cr = opts->include_auth;
+  transport->lcp_magic_in_cr = opts->include_magic;
+  transport->lcp_pfc_in_cr = opts->include_pfc;
+  transport->lcp_acfc_in_cr = opts->include_acfc;
+  transport->lcp_mrru_in_cr = opts->include_mrru;
+  transport->lcp_short_seq_in_cr = opts->include_short_seq;
+  transport->lcp_ep_in_cr = opts->include_endpoint_disc;
 }
 
 static int ppp_transport_send(ppp_transport_t *transport, const uint8_t *ppp, size_t len) {
@@ -312,26 +367,31 @@ static int ppp_transport_recv(ppp_transport_t *transport, uint8_t *out, size_t c
       size_t pre = 0u;
       if (ll >= 2u && lb[0] == 0xff && lb[1] == 0x03)
         pre = 2u;
-      if (ll >= pre + 6u && util_read_be16(lb + pre) == PROTO_LCP) {
-        uint8_t code = lb[pre + 2u];
-        uint8_t rid = lb[pre + 3u];
-        if (code == 1u) {
+      uint16_t lproto = 0u;
+      size_t lproto_len = 0u;
+      if (ppp_read_protocol(lb + pre, ll - pre, &lproto, &lproto_len) == 0 && lproto == PROTO_LCP &&
+          ll >= pre + lproto_len + 4u) {
+        size_t lcp_off = pre + lproto_len;
+        uint8_t code = lb[lcp_off + 0u];
+        uint8_t rid = lb[lcp_off + 1u];
+        if (code == 1u && lproto_len == 2u) {
           uint8_t rsp[256];
-          int rl = lcp_build_reject_for_unsupported(lb, pre, lb + pre, ll - pre, rsp, sizeof(rsp));
+          int rl = lcp_build_reject_for_policy(lb, pre, lb + pre, ll - pre, transport->lcp_ext_mode,
+                                               transport->multilink_mode, rsp, sizeof(rsp));
           if (rl == 0) {
             rl = lcp_build_nak_for_disallowed_auth(lb, pre, lb + pre, ll - pre, ppp_effective_required_auth(transport),
                                                    rsp, sizeof(rsp));
           }
           if (rl == 0 && ll <= sizeof(rsp)) {
             memcpy(rsp, lb, ll);
-            rsp[pre + 2u] = 2u; /* Configure-Ack */
+            rsp[lcp_off + 0u] = 2u; /* Configure-Ack */
             rl = (int)ll;
           }
           if (rl > 0) {
             (void)ppp_transport_send(transport, rsp, (size_t)rl);
             tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp: answered late LCP Configure-Request id=%u (%s)",
                               (unsigned)rid,
-                              rsp[pre + 2u] == 2u ? "ack" : (rsp[pre + 2u] == 3u ? "nak auth" : "reject"));
+                              rsp[lcp_off + 0u] == 2u ? "ack" : (rsp[lcp_off + 0u] == 3u ? "nak auth" : "reject"));
           }
           continue;
         }
@@ -339,21 +399,51 @@ static int ppp_transport_recv(ppp_transport_t *transport, uint8_t *out, size_t c
           tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp: absorbed late LCP Configure-Ack id=%u", (unsigned)rid);
           continue;
         }
-        if ((code == 3u || code == 4u) && transport->lcp_cr_id != 0u) {
-          uint8_t cr_pkt[64];
+        if ((code == 3u || code == 4u) && transport->lcp_cr_id != 0u && lproto_len == 2u) {
+          uint8_t cr_pkt[128];
           int cr_plen = 0;
-          ppp_auth_kind_t active_auth = (ppp_auth_kind_t)transport->lcp_active_auth;
-          if (ppp_lcp_apply_peer_nak_or_reject(transport, code, lb + pre, ll - pre, &transport->lcp_cr_id, &active_auth,
-                                               &transport->lcp_cr_mru, transport->lcp_out_include_ac,
-                                               &transport->lcp_accm_in_cr, &transport->lcp_auth_in_cr,
-                                               &transport->lcp_mru_in_cr, ppp_effective_required_auth(transport),
-                                               cr_pkt, sizeof(cr_pkt), &cr_plen, NULL) < 0) {
+          int mrru_rejected = 0;
+          ppp_lcp_cr_opts_t cr_opts;
+          ppp_lcp_cr_opts_from_transport(transport, &cr_opts);
+          if (ppp_lcp_apply_peer_nak_or_reject(transport, code, lb + pre, ll - pre, &cr_opts, &transport->lcp_cr_id,
+                                               ppp_effective_required_auth(transport), cr_pkt, sizeof(cr_pkt),
+                                               &cr_plen, NULL, &mrru_rejected) < 0) {
             return -1;
           }
-          transport->lcp_active_auth = (int)active_auth;
+          ppp_lcp_cr_opts_to_transport(transport, &cr_opts);
+          if (mrru_rejected && transport->multilink_mode == TUNNEL_PPP_POLICY_ON)
+            return PPP_NEGOTIATE_MULTILINK_FAILED;
           tunnel_engine_log(
               ANDROID_LOG_INFO, LOG_TAG, "ppp: handled late LCP %s id=%u post-LCP, sent Configure-Request id=%u",
               code == 4u ? "Configure-Reject" : "Configure-Nak", (unsigned)rid, (unsigned)transport->lcp_cr_id);
+          continue;
+        }
+        if (code == LCP_CODE_ECHO_REQUEST) {
+          uint8_t erep[256];
+          uint32_t magic = transport->lcp_magic_in_cr ? transport->lcp_local_magic : 0u;
+          int er_len = ppp_build_lcp_echo_reply_frame_with_magic(erep, sizeof(erep), lb + lcp_off, ll - lcp_off, magic,
+                                                                 transport->lcp_out_acfc, transport->lcp_out_pfc);
+          if (er_len > 0)
+            (void)ppp_transport_send(transport, erep, (size_t)er_len);
+          continue;
+        }
+        if (code == LCP_CODE_IDENTIFICATION || code == LCP_CODE_TIME_REMAINING) {
+          if (transport->lcp_ext_mode == TUNNEL_PPP_POLICY_OFF) {
+            static uint8_t s_late_crej_id;
+            uint8_t crej[256];
+            uint8_t cid = ++s_late_crej_id;
+            int cl = ppp_lcp_build_code_reject_frame(crej, sizeof(crej), cid, lb + lcp_off, ll - lcp_off,
+                                                     transport->lcp_out_acfc, transport->lcp_out_pfc);
+            if (cl > 0)
+              (void)ppp_transport_send(transport, crej, (size_t)cl);
+          } else {
+            tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: accepted RFC 1570 code=%u id=%u", (unsigned)code,
+                              (unsigned)rid);
+          }
+          continue;
+        }
+        if (code == LCP_CODE_CODE_REJECT) {
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: received Code-Reject id=%u", (unsigned)rid);
           continue;
         }
       }
@@ -378,6 +468,34 @@ static int urandom_bytes(uint8_t *b, size_t n) {
   ssize_t r = read(fd, b, n);
   close(fd);
   return r == (ssize_t)n ? 0 : -1;
+}
+
+static void ppp_noncrypto_random_bytes(uint8_t *b, size_t n, uint32_t seed_salt) {
+  if (b == NULL || n == 0u)
+    return;
+  if (urandom_bytes(b, n) == 0)
+    return;
+  static uint32_t s_prng_nonce;
+  uint32_t x = (uint32_t)ppp_now_ms() ^ seed_salt ^ (++s_prng_nonce * 0x9e3779b1u);
+  if (x == 0u)
+    x = 0x12345678u;
+  for (size_t i = 0u; i < n; i++) {
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    b[i] = (uint8_t)(x & 0xffu);
+  }
+}
+
+static uint32_t ppp_pick_nonzero_magic(uint32_t avoid, uint32_t salt) {
+  uint8_t raw[4];
+  for (int tries = 0; tries < 8; tries++) {
+    ppp_noncrypto_random_bytes(raw, sizeof(raw), salt ^ (uint32_t)tries);
+    uint32_t m = util_read_be32(raw);
+    if (m != 0u && m != avoid)
+      return m;
+  }
+  return avoid == 0x54464d31u ? 0x54464d32u : 0x54464d31u;
 }
 
 /** Authentication-Protocol option (type 3, [opt] = type byte) this client implements: PAP, CHAP-MD5, MS-CHAPv2. */
@@ -487,35 +605,51 @@ static void lcp_peer_cr_note_pfc(const uint8_t *lcp, size_t lcp_len, int *lcp_pf
 }
 
 /**
- * Build an LCP Configure-Reject for peer Configure-Request options this client does not implement:
- * Callback (13), Multilink MRRU (17) and Multilink Short Sequence Number Header (18). Acking MRRU would
- * enable Multilink PPP on the server (mpd5 on pfSense proposes it), after which it may wrap data in MP headers.
- * @param frame full PPP frame as received (optional ff 03 + 2-byte protocol + LCP), @param body points at protocol.
+ * Build an LCP Configure-Reject for peer Configure-Request options disallowed by policy or tunnel type:
+ * - FCS-Alternatives (9), Numbered-Mode (11), Callback (13) are always rejected over IP tunnels.
+ * - Magic-Number (5), PFC (7), ACFC (8), Self-Describing-Padding (10) are rejected when LCP extensions are Off.
+ * - Multilink MRRU (17), SSNHF (18), Endpoint Discriminator (19) are rejected when Multilink is Off.
  * @return reject frame length (>0) when something must be rejected, 0 when the request can be acked, -1 on error.
  */
-static int lcp_build_reject_for_unsupported(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
-                                            uint8_t *out, size_t cap) {
+static int lcp_build_reject_for_policy(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
+                                       int lcp_ext_mode, int multilink_mode, uint8_t *out, size_t cap) {
   if (body_len < 6u)
     return -1;
   uint16_t lcp_len = util_read_be16(body + 4);
   if (lcp_len < 4u || 2u + (size_t)lcp_len > body_len || prefix + 6u > cap)
     return -1;
+  int lcp_ext_off = (lcp_ext_mode == TUNNEL_PPP_POLICY_OFF);
+  int ml_off = (multilink_mode == TUNNEL_PPP_POLICY_OFF);
   memcpy(out, frame, prefix + 2u); /* address/control (if any) + protocol */
   size_t o = prefix + 2u;
-  out[o++] = 4; /* Configure-Reject */
+  out[o++] = 4u; /* Configure-Reject */
   out[o++] = body[3];
   size_t len_pos = o;
   o += 2u;
   const uint8_t *opts = body + 6u;
   size_t rem = (size_t)lcp_len - 4u;
-  size_t i = 0;
+  size_t i = 0u;
   int rejected = 0;
   while (i + 2u <= rem) {
     uint8_t t = opts[i];
     uint8_t ol = opts[i + 1u];
     if (ol < 2u || i + (size_t)ol > rem)
       return -1;
-    if (t == 13u || t == 17u || t == 18u) {
+    int reject_opt = 0;
+    if (t == PPP_LCP_OPT_FCS_ALT || t == PPP_LCP_OPT_NUMBERED_MODE || t == PPP_LCP_OPT_CALLBACK) {
+      reject_opt = 1;
+    } else if (t == PPP_LCP_OPT_MAGIC) {
+      reject_opt = lcp_ext_off || (ol != 6u);
+    } else if (t == PPP_LCP_OPT_PFC || t == PPP_LCP_OPT_ACFC || t == PPP_LCP_OPT_SDP) {
+      reject_opt = lcp_ext_off;
+    } else if (t == PPP_LCP_OPT_MRRU) {
+      reject_opt = ml_off || (ol != 4u) || (util_read_be16(opts + i + 2u) < 64u);
+    } else if (t == PPP_LCP_OPT_SHORT_SEQ) {
+      reject_opt = ml_off;
+    } else if (t == PPP_LCP_OPT_ENDPOINT_DISC) {
+      reject_opt = ml_off || (ol < 3u);
+    }
+    if (reject_opt) {
       if (o + ol > cap)
         return -1;
       memcpy(out + o, opts + i, ol);
@@ -530,11 +664,28 @@ static int lcp_build_reject_for_unsupported(const uint8_t *frame, size_t prefix,
   return (int)o;
 }
 
+static int lcp_build_magic_loopback_nak(const uint8_t *frame, size_t prefix, const uint8_t *body, uint32_t new_magic,
+                                        uint8_t *out, size_t cap) {
+  if (frame == NULL || body == NULL || prefix + 12u > cap)
+    return -1;
+  memcpy(out, frame, prefix + 2u);
+  size_t o = prefix + 2u;
+  out[o++] = 3u; /* Configure-Nak */
+  out[o++] = body[3];
+  util_write_be16(out + o, 10u);
+  o += 2u;
+  out[o++] = PPP_LCP_OPT_MAGIC;
+  out[o++] = 6u;
+  util_write_be32(out + o, new_magic);
+  o += 4u;
+  return (int)o;
+}
+
 /**
  * Build an LCP Configure-Nak suggesting MS-CHAPv2 when the peer Configure-Request asks us to authenticate with a
  * protocol this client does not implement. pppd without require-* options (plain `auth`) proposes
  * EAP first and falls back on a Nak; acking EAP leaves the server's EAP Identity requests unanswered.
- * Same framing contract as lcp_build_reject_for_unsupported(); call it only when nothing needs rejecting (RFC 1661).
+ * Same framing contract as lcp_build_reject_for_policy(); call it only when nothing needs rejecting (RFC 1661).
  * @return nak frame length (>0) when the auth option must be refused, 0 when the request can be acked, -1 on error.
  */
 static int lcp_build_nak_for_disallowed_auth(const uint8_t *frame, size_t prefix, const uint8_t *body, size_t body_len,
@@ -612,9 +763,11 @@ static uint16_t ppp_tcp_mss_for_link_mtu(uint16_t link_mtu) {
 
 /** Update LCP option state from a peer Configure-Nak (3) or Configure-Reject (4) and send our next CR. */
 static int ppp_lcp_apply_peer_nak_or_reject(ppp_transport_t *transport, uint8_t code, const uint8_t *p, size_t len,
-                                            uint8_t *id, ppp_auth_kind_t *auth, uint16_t *cr_mru, int include_ac,
-                                            int *accm_in_cr, int *auth_in_cr, int *mru_in_cr, int required_auth,
-                                            uint8_t *pkt_out, size_t pkt_cap, int *plen_out, int *got_ack_opt) {
+                                            ppp_lcp_cr_opts_t *cr_opts, uint8_t *id, int required_auth,
+                                            uint8_t *pkt_out, size_t pkt_cap, int *plen_out, int *got_ack_opt,
+                                            int *mrru_rejected_out) {
+  if (mrru_rejected_out != NULL)
+    *mrru_rejected_out = 0;
   uint8_t rid = p[3];
   uint16_t lcp_len = util_read_be16(p + 4);
   if (code == 4u) {
@@ -625,97 +778,132 @@ static int ppp_lcp_apply_peer_nak_or_reject(ppp_transport_t *transport, uint8_t 
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp lcp: Configure-Reject id=%u len=%zu hex_prefix=%s", (unsigned)rid,
                       len, hx);
     if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len) {
+      int had_mrru = cr_opts->include_mrru;
       int removed_accm = 0;
       int removed_auth = 0;
-      ppp_lcp_apply_conf_reject(p + 2u, (size_t)lcp_len, accm_in_cr, auth_in_cr, &removed_accm, &removed_auth,
-                                mru_in_cr);
+      ppp_lcp_apply_conf_reject_ex(p + 2u, (size_t)lcp_len, cr_opts, &removed_accm, &removed_auth);
+      if (had_mrru && !cr_opts->include_mrru && mrru_rejected_out != NULL)
+        *mrru_rejected_out = 1;
       if (removed_accm || removed_auth) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                           "ppp lcp: Configure-Reject removed opts accm=%d auth=%d (next CR accm=%d auth=%d mru=%d)",
-                          removed_accm, removed_auth, *accm_in_cr, *auth_in_cr, *mru_in_cr);
+                          removed_accm, removed_auth, cr_opts->include_accm, cr_opts->include_auth,
+                          cr_opts->include_mru);
       }
     }
   } else if (code == 3u) {
     int has_mru_nak = 0;
     int has_auth_nak = 0;
+    int has_ext_nak = 0;
     if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len) {
       uint16_t nak_mru = 0u;
       if (ppp_lcp_parse_mru(p + 2u, (size_t)lcp_len, &nak_mru) == 0) {
-        *cr_mru = ppp_clamp_mtu(nak_mru);
+        cr_opts->mru = ppp_clamp_mtu(nak_mru);
         has_mru_nak = 1;
         tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp lcp: Configure-Nak suggested mru=%u (adopted=%u)",
-                          (unsigned)nak_mru, (unsigned)*cr_mru);
+                          (unsigned)nak_mru, (unsigned)cr_opts->mru);
+      }
+      uint32_t nak_magic = 0u;
+      if (cr_opts->include_magic &&
+          ppp_lcp_parse_u32_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MAGIC, &nak_magic) == 0) {
+        cr_opts->magic = ppp_pick_nonzero_magic(nak_magic, 0x3c3c55aau);
+        has_ext_nak = 1;
+      }
+      uint16_t nak_mrru = 0u;
+      if (cr_opts->include_mrru &&
+          ppp_lcp_parse_u16_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MRRU, &nak_mrru) == 0) {
+        if (nak_mrru < PPP_MP_MIN_MRRU)
+          nak_mrru = PPP_MP_MIN_MRRU;
+        if (nak_mrru > PPP_MP_MAX_MRRU)
+          nak_mrru = PPP_MP_MAX_MRRU;
+        cr_opts->mrru = nak_mrru;
+        has_ext_nak = 1;
       }
       has_auth_nak = ppp_lcp_has_option(p + 2u, (size_t)lcp_len, 3u);
       if (has_auth_nak)
-        *auth_in_cr = 0; /* auth is decided by the server's CR, never by ours */
+        cr_opts->include_auth = 0; /* auth is decided by the server's CR, never by ours */
     }
-    if (required_auth < 0 && (!has_mru_nak || has_auth_nak)) {
+    if (required_auth < 0 && has_auth_nak) {
       if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len && lcp_nak_wants_pap(p + 6, (size_t)lcp_len - 4u)) {
-        *auth = PPP_AUTH_PAP;
+        cr_opts->auth = PPP_AUTH_PAP;
       } else {
-        *auth = PPP_AUTH_CHAP_MD5;
+        cr_opts->auth = PPP_AUTH_CHAP_MD5;
+      }
+    } else if (required_auth < 0 && !has_mru_nak && !has_ext_nak) {
+      if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len && lcp_nak_wants_pap(p + 6, (size_t)lcp_len - 4u)) {
+        cr_opts->auth = PPP_AUTH_PAP;
+      } else {
+        cr_opts->auth = PPP_AUTH_CHAP_MD5;
       }
     }
   }
   if (got_ack_opt != NULL)
     *got_ack_opt = 0;
+  if (mrru_rejected_out != NULL && *mrru_rejected_out && transport != NULL &&
+      transport->multilink_mode == TUNNEL_PPP_POLICY_ON) {
+    return 0;
+  }
   (*id)++;
-  int plen = ppp_lcp_build_cr(pkt_out, pkt_cap, *id, *auth, *cr_mru, include_ac, *accm_in_cr, *auth_in_cr, *mru_in_cr);
+  int plen = ppp_lcp_build_cr_ex(pkt_out, pkt_cap, *id, cr_opts);
   if (plen < 0)
     return -1;
   *plen_out = plen;
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: resend after %s id=%u auth=%s mru=%u bytes=%d",
-                    code == 4u ? "Configure-Reject" : "NAK", (unsigned)*id, ppp_auth_name(*auth), (unsigned)*cr_mru,
-                    plen);
+                    code == 4u ? "Configure-Reject" : "NAK", (unsigned)*id, ppp_auth_name(cr_opts->auth),
+                    (unsigned)cr_opts->mru, plen);
   return ppp_transport_send(transport, pkt_out, (size_t)plen) < 0 ? -1 : 0;
 }
 
 /**
- * Negotiate LCP open state for the PPP link on the current L2TP session.
+ * Negotiate LCP open state for the PPP link on the current transport session.
  *
- * The routine drives only the LCP Configure-Request handshake phase:
- * - send local Configure-Request,
- * - process peer Configure-Request / Configure-Ack / Configure-Nak / Configure-Reject,
- * - adapt future Configure-Requests until our request id is acknowledged or retries are exhausted.
- *
- * Runtime LCP data-plane messages such as Echo-Request replies and Protocol-Reject generation are handled later in
- * ppp_dispatch_ppp_frame(), not in this handshake helper.
- *
- * @param esp_fd     ESP UDP socket fd used for PPP-over-L2TP transport.
- * @param esp        Active ESP keys/state for send/receive helpers.
- * @param peer       Remote UDP endpoint.
- * @param peer_len   Length of @p peer.
- * @param l2tp       Active L2TP session descriptor.
- * @param auth_out   Negotiated authentication kind on success.
- * @param ppp        PPP session state (for negotiated framing hints and MTU selection).
- *
- * @return 0 when LCP reaches open/acknowledged state, -1 on timeout, parse, or send/receive failure.
+ * Drives LCP Configure-Request/Ack/Nak/Reject exchange according to authentication policy,
+ * LCP extensions policy (`Auto` / `Off`), and Multilink policy (`Auto` / `On` / `Off`).
  */
 static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind_t *auth_out, ppp_session_t *ppp) {
-  /* Local state for our Configure-Request sequence and adaptive option set. */
-  uint8_t id = 1;
+  uint8_t id = 1u;
   int required_auth = ppp_effective_required_auth(transport);
-  ppp_auth_kind_t auth = required_auth >= 0 ? (ppp_auth_kind_t)required_auth : PPP_AUTH_MSCHAPV2;
-  uint8_t pkt[64];
+  int lcp_ext_mode = transport != NULL ? transport->lcp_ext_mode : TUNNEL_PPP_POLICY_AUTO;
+  int lcp_ext_enabled = (lcp_ext_mode != TUNNEL_PPP_POLICY_OFF);
+  int ml_mode = transport != NULL ? transport->multilink_mode : TUNNEL_PPP_POLICY_AUTO;
+
+  uint8_t pkt[128];
   uint16_t mtu_cap =
       (ppp != NULL && ppp->link_mtu >= 576u && ppp->link_mtu <= 1500u) ? ppp->link_mtu : PPP_DEFAULT_LINK_MTU;
   const int auto_mtu = (ppp == NULL || !ppp->link_mtu_manual);
-  uint16_t cr_mru = mtu_cap;
   uint16_t peer_mru = auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u;
-  int lcp_out_include_ac = 1;
   int lcp_peer_framing_seen = 0;
-  int lcp_mru_in_cr = 1;
-  int lcp_accm_in_cr = 1;
-  /* Client side must not ask the server to authenticate itself: the auth protocol is chosen by the server's own
-   * Configure-Request (pppd on EdgeOS/USG Naks or ignores a client-proposed MS-CHAPv2). */
-  int lcp_auth_in_cr = 0;
+
+  ppp_lcp_cr_opts_t cr_opts;
+  memset(&cr_opts, 0, sizeof(cr_opts));
+  cr_opts.auth = required_auth >= 0 ? (ppp_auth_kind_t)required_auth : PPP_AUTH_MSCHAPV2;
+  cr_opts.mru = mtu_cap;
+  cr_opts.include_address_control = 1;
+  cr_opts.include_mru = 1;
+  cr_opts.include_accm = 1;
+  cr_opts.include_auth = 0;
+  if (lcp_ext_enabled) {
+    cr_opts.magic = ppp_pick_nonzero_magic(0u, (uint32_t)(uintptr_t)ppp);
+    cr_opts.include_magic = 1;
+    cr_opts.include_pfc = 1;
+    cr_opts.include_acfc = 1;
+  }
+  if (ml_mode == TUNNEL_PPP_POLICY_ON) {
+    cr_opts.mrru = PPP_MP_DEFAULT_MRRU;
+    cr_opts.include_mrru = 1;
+    cr_opts.include_short_seq = 1;
+    cr_opts.ep_class = PPP_MP_EP_CLASS_LOCAL;
+    cr_opts.ep_len = 8u;
+    ppp_noncrypto_random_bytes(cr_opts.ep_addr, cr_opts.ep_len, cr_opts.magic ^ 0x4d503139u);
+    cr_opts.include_endpoint_disc = 1;
+  }
+
   /* Phase 1: send initial Configure-Request. */
-  int plen = ppp_lcp_build_cr(pkt, sizeof(pkt), id, auth, cr_mru, 1, lcp_accm_in_cr, lcp_auth_in_cr, lcp_mru_in_cr);
+  int plen = ppp_lcp_build_cr_ex(pkt, sizeof(pkt), id, &cr_opts);
   if (plen < 0)
     return -1;
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: send Configure-Request id=%u auth=%s mru=%u", (unsigned)id,
-                    ppp_auth_name(auth), (unsigned)cr_mru);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: send Configure-Request id=%u auth=%s mru=%u ext=%d ml=%d",
+                    (unsigned)id, ppp_auth_name(cr_opts.auth), (unsigned)cr_opts.mru, lcp_ext_enabled, ml_mode);
   if (ppp_transport_send(transport, pkt, (size_t)plen) < 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp lcp: send Configure-Request failed id=%u", (unsigned)id);
     return -1;
@@ -729,10 +917,17 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
   int saw_peer_cr = 0;
   int peer_saw_auth = 0;
   int auth_nak_count = 0;
+  int mrru_rejected = 0;
+  int peer_mp_offered = 0;
+  uint16_t peer_mrru_val = 0u;
+  int peer_short_seq_val = 0;
+  int peer_acfc_val = 0;
+  int peer_pfc_val = 0;
+  int peer_sdp_val = 0;
+  uint32_t peer_magic_val = 0u;
   transport->lcp_opened = 0;
-  /* Phase 2: bounded receive/process loop until BOTH our Configure-Request is acked and we have acked the peer's
-   * (RFC 1661 Opened state). Stopping after our own Ack drops the server's CR (e.g. mpd5 on pfSense) and the
-   * server then tears the call down after its LCP retries while we already wait for CHAP. */
+
+  /* Phase 2: bounded receive/process loop until BOTH Configure-Requests reach Opened state. */
   for (int round = 0; round < 24 && !(got_ack && peer_cr_acked); round++) {
     int n = ppp_transport_recv(transport, in, sizeof(in), 3000);
     if (tunnel_should_stop())
@@ -741,6 +936,10 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       if (required_auth >= 0 && auth_nak_count > 0) {
         tunnel_set_failure(0, 0, 0);
         return ppp_auth_mismatch_rc(transport);
+      }
+      if (ml_mode == TUNNEL_PPP_POLICY_ON && (mrru_rejected || !got_ack)) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MULTILINK_FAILED;
       }
       return -1;
     }
@@ -766,7 +965,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
     ppp_log_rx_summary(p, len, "lcp");
     uint8_t code = p[2];
     uint8_t rid = p[3];
-    if (code == 5) {
+    if (code == 5u) {
       if (required_auth >= 0 && auth_nak_count > 0) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                           "ppp lcp: peer sent Terminate-Request after auth Configure-Nak (required=%s)",
@@ -774,16 +973,45 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
         tunnel_set_failure(0, 0, 0);
         return ppp_auth_mismatch_rc(transport);
       }
+      if (ml_mode == TUNNEL_PPP_POLICY_ON && (mrru_rejected || !got_ack)) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                          "ppp lcp: peer sent Terminate-Request while Multilink is required");
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MULTILINK_FAILED;
+      }
       return -1;
     }
-    if (code == 1) {
+    if (code == LCP_CODE_IDENTIFICATION || code == LCP_CODE_TIME_REMAINING) {
+      if (!lcp_ext_enabled) {
+        uint8_t crej[256];
+        int cl = ppp_lcp_build_code_reject_frame(crej, sizeof(crej), rid, p + 2u, len - 2u, 0, 0);
+        if (cl > 0 && ppp_transport_send(transport, crej, (size_t)cl) < 0)
+          return -1;
+      } else {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: accepted RFC 1570 code=%u id=%u", (unsigned)code,
+                          (unsigned)rid);
+      }
+      continue;
+    }
+    if (code == LCP_CODE_CODE_REJECT) {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: received Code-Reject id=%u", (unsigned)rid);
+      continue;
+    }
+    if (code == LCP_CODE_ECHO_REQUEST) {
+      uint8_t erep[256];
+      int el = ppp_build_lcp_echo_reply_frame_with_magic(erep, sizeof(erep), p + 2u, len - 2u,
+                                                         lcp_ext_enabled ? cr_opts.magic : 0u, 0, 0);
+      if (el > 0 && ppp_transport_send(transport, erep, (size_t)el) < 0)
+        return -1;
+      continue;
+    }
+    if (code == 1u) {
       peer_cr_acked = 0;
-      /* Peer Configure-Request: observe framing/options, send Configure-Ack, optionally realign auth request. */
       if (!lcp_peer_framing_seen) {
         lcp_peer_framing_seen = 1;
-        lcp_out_include_ac = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
+        cr_opts.include_address_control = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp peer raw addr_ctl=%d in0=%02x in1=%02x",
-                          lcp_out_include_ac, in[0], in[1]);
+                          cr_opts.include_address_control, in[0], in[1]);
       }
       if (!peer_cr_hex_done) {
         peer_cr_hex_done = 1;
@@ -797,31 +1025,41 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       uint16_t lcp_len = util_read_be16(p + 4);
       if (lcp_len < 4u || 2u + (size_t)lcp_len > len)
         continue;
-      if (ppp != NULL) {
-        lcp_peer_cr_note_acfc(p + 2u, (size_t)lcp_len, &ppp->lcp_acfc);
-        lcp_peer_cr_note_pfc(p + 2u, (size_t)lcp_len, &ppp->lcp_pfc);
-      }
+
       /* The peer's request selects how we authenticate; our request is unchanged. */
-      ppp_auth_kind_t peer_auth = auth;
+      ppp_auth_kind_t peer_auth = cr_opts.auth;
       int saw_auth_opt = 0;
       if (lcp_parse_peer_auth_for_policy(p + 2u, (size_t)lcp_len, required_auth, &peer_auth, &saw_auth_opt) == 0) {
-        auth = peer_auth;
+        cr_opts.auth = peer_auth;
         peer_saw_auth = 1;
       }
       {
         uint8_t rejbuf[256];
-        int rl = lcp_build_reject_for_unsupported(in, (size_t)(p - in), p, len, rejbuf, sizeof(rejbuf));
+        size_t prefix = (size_t)(p - in);
+        int rl = lcp_build_reject_for_policy(in, prefix, p, len, lcp_ext_mode, ml_mode, rejbuf, sizeof(rejbuf));
         if (rl < 0)
           continue;
         if (rl > 0) {
           if (ppp_transport_send(transport, rejbuf, (size_t)rl) < 0)
             return -1;
-          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
-                            "ppp lcp: rejected unsupported options (Multilink/Callback) in peer CR id=%u",
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp lcp: rejected disallowed options in peer CR id=%u",
                             (unsigned)rid);
           continue;
         }
-        rl = lcp_build_nak_for_disallowed_auth(in, (size_t)(p - in), p, len, required_auth, rejbuf, sizeof(rejbuf));
+        if (lcp_ext_enabled && cr_opts.include_magic) {
+          uint32_t pmagic = 0u;
+          if (ppp_lcp_parse_u32_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MAGIC, &pmagic) == 0 && pmagic != 0u &&
+              pmagic == cr_opts.magic) {
+            uint32_t fresh = ppp_pick_nonzero_magic(pmagic, 0x11223344u);
+            int nl = lcp_build_magic_loopback_nak(in, prefix, p, fresh, rejbuf, sizeof(rejbuf));
+            if (nl > 0 && ppp_transport_send(transport, rejbuf, (size_t)nl) < 0)
+              return -1;
+            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp lcp: detected Magic-Number loopback, sent Nak id=%u",
+                              (unsigned)rid);
+            continue;
+          }
+        }
+        rl = lcp_build_nak_for_disallowed_auth(in, prefix, p, len, required_auth, rejbuf, sizeof(rejbuf));
         if (rl < 0)
           continue;
         if (rl > 0) {
@@ -840,6 +1078,27 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
           continue;
         }
       }
+
+      /* Record extensions and Multilink options being ACKed in this peer CR. */
+      peer_acfc_val = 0;
+      peer_pfc_val = 0;
+      peer_sdp_val = 0;
+      peer_magic_val = 0u;
+      peer_mp_offered = 0;
+      peer_mrru_val = 0u;
+      peer_short_seq_val = 0;
+      if (lcp_ext_enabled) {
+        lcp_peer_cr_note_acfc(p + 2u, (size_t)lcp_len, &peer_acfc_val);
+        lcp_peer_cr_note_pfc(p + 2u, (size_t)lcp_len, &peer_pfc_val);
+        peer_sdp_val = ppp_lcp_has_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_SDP);
+        (void)ppp_lcp_parse_u32_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MAGIC, &peer_magic_val);
+      }
+      if (ml_mode != TUNNEL_PPP_POLICY_OFF &&
+          ppp_lcp_parse_u16_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MRRU, &peer_mrru_val) == 0) {
+        peer_mp_offered = 1;
+        peer_short_seq_val = ppp_lcp_has_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_SHORT_SEQ);
+      }
+
       size_t ack_ppp_len = 2u + (size_t)lcp_len;
       size_t prefix = (size_t)(p - in);
       size_t total_ack = prefix + ack_ppp_len;
@@ -848,7 +1107,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       memcpy(ackbuf, in, total_ack);
       if (util_read_be16(ackbuf + prefix) != PROTO_LCP)
         continue;
-      ackbuf[prefix + 2u] = 2;
+      ackbuf[prefix + 2u] = 2u;
       if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
         return -1;
       uint16_t parsed_peer_mru = 0u;
@@ -858,9 +1117,6 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
         peer_mru = auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u;
       }
       peer_cr_acked = 1;
-      /* Do not resend immediately on the initial simultaneous-open CR: that creates a duplicate CR id=1 race that
-       * forces MikroTik/pppd back out of Opened state after CR id=2 is acked. Resend only on actual peer retransmit
-       * or after the 1s cooldown. */
       if (!got_ack && (saw_peer_cr || ppp_now_ms() - last_cr_send_ms >= 1000ll)) {
         if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
           return -1;
@@ -874,53 +1130,81 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       saw_peer_cr = 1;
       continue;
     }
-    if (code == 2 && rid == id) {
-      /* Our current Configure-Request is acknowledged; loop ends once the peer's CR is acked too. */
+    if (code == 2u && rid == id) {
       got_ack = 1;
       continue;
     }
-    if ((code == 3 || code == 4) && rid == id) {
-      if (ppp_lcp_apply_peer_nak_or_reject(transport, code, p, len, &id, &auth, &cr_mru, lcp_out_include_ac,
-                                           &lcp_accm_in_cr, &lcp_auth_in_cr, &lcp_mru_in_cr, required_auth, pkt,
-                                           sizeof(pkt), &plen, &got_ack) < 0) {
+    if ((code == 3u || code == 4u) && rid == id) {
+      if (ppp_lcp_apply_peer_nak_or_reject(transport, code, p, len, &cr_opts, &id, required_auth, pkt, sizeof(pkt),
+                                           &plen, &got_ack, &mrru_rejected) < 0) {
         return -1;
+      }
+      if (mrru_rejected && ml_mode == TUNNEL_PPP_POLICY_ON) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                          "ppp lcp: peer Configure-Reject for Multilink MRRU while Multilink is On");
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MULTILINK_FAILED;
       }
       last_cr_send_ms = ppp_now_ms();
     }
   }
   if (!(got_ack && peer_cr_acked)) {
-    /* Round budget exhausted without Configure-Ack for our request id. */
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp: LCP timeout");
     if (required_auth >= 0 && auth_nak_count > 0) {
       tunnel_set_failure(0, 0, 0);
       return ppp_auth_mismatch_rc(transport);
     }
+    if (ml_mode == TUNNEL_PPP_POLICY_ON && (mrru_rejected || !got_ack)) {
+      tunnel_set_failure(0, 0, 0);
+      return PPP_NEGOTIATE_MULTILINK_FAILED;
+    }
     return -1;
   }
   if (required_auth >= 0 && !peer_saw_auth)
-    auth = (ppp_auth_kind_t)required_auth;
-  uint16_t our_mru = lcp_mru_in_cr ? cr_mru : (auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u);
+    cr_opts.auth = (ppp_auth_kind_t)required_auth;
+  uint16_t our_mru = cr_opts.include_mru ? cr_opts.mru : (auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u);
   uint16_t effective_mtu = our_mru < peer_mru ? our_mru : peer_mru;
   if (effective_mtu > mtu_cap)
     effective_mtu = mtu_cap;
   effective_mtu = ppp_clamp_mtu(effective_mtu);
+
+  int mp_tx = (ml_mode != TUNNEL_PPP_POLICY_OFF && peer_mp_offered) ? 1 : 0;
+  int mp_rx = (ml_mode != TUNNEL_PPP_POLICY_OFF && (cr_opts.include_mrru || peer_mp_offered)) ? 1 : 0;
+  if (ml_mode == TUNNEL_PPP_POLICY_ON && !mp_tx && !mp_rx) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp lcp: Multilink required but MRRU was not negotiated");
+    tunnel_set_failure(0, 0, 0);
+    return PPP_NEGOTIATE_MULTILINK_FAILED;
+  }
+
   if (ppp != NULL) {
     ppp->link_mtu = effective_mtu;
+    ppp->peer_mru = peer_mru;
     ppp->tcp_mss = ppp_tcp_mss_for_link_mtu(effective_mtu);
+    ppp->lcp_ext_mode = lcp_ext_mode;
+    ppp->lcp_acfc = lcp_ext_enabled ? peer_acfc_val : 0;
+    ppp->lcp_pfc = lcp_ext_enabled ? peer_pfc_val : 0;
+    ppp->lcp_sdp_negotiated = lcp_ext_enabled ? peer_sdp_val : 0;
+    ppp->peer_magic = lcp_ext_enabled ? peer_magic_val : 0u;
+    ppp->local_magic = (lcp_ext_enabled && cr_opts.include_magic) ? cr_opts.magic : 0u;
+    ppp->lcp_magic_negotiated = (ppp->local_magic != 0u);
+    if (mp_tx || mp_rx) {
+      uint16_t tx_mrru = peer_mrru_val ? peer_mrru_val : PPP_MP_DEFAULT_MRRU;
+      uint16_t rx_mrru = cr_opts.include_mrru ? cr_opts.mrru : PPP_MP_DEFAULT_MRRU;
+      if (ppp_mp_init(&ppp->mp, mp_tx, mp_rx, peer_short_seq_val, cr_opts.include_short_seq, tx_mrru, rx_mrru) != 0)
+        return -1;
+    }
   }
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                    "ppp lcp: acked final auth=%s acfc=%d pfc=%d our_mru=%u peer_mru=%u link_mtu=%u tcp_mss=%u",
-                    ppp_auth_name(auth), ppp != NULL ? ppp->lcp_acfc : -1, ppp != NULL ? ppp->lcp_pfc : -1,
-                    (unsigned)our_mru, (unsigned)peer_mru, (unsigned)effective_mtu,
-                    (unsigned)ppp_tcp_mss_for_link_mtu(effective_mtu));
-  *auth_out = auth;
+                    "ppp lcp: acked final auth=%s acfc=%d pfc=%d magic=%d mp_tx=%d mp_rx=%d our_mru=%u peer_mru=%u "
+                    "link_mtu=%u tcp_mss=%u",
+                    ppp_auth_name(cr_opts.auth), ppp != NULL ? ppp->lcp_acfc : -1, ppp != NULL ? ppp->lcp_pfc : -1,
+                    ppp != NULL ? ppp->lcp_magic_negotiated : 0, mp_tx, mp_rx, (unsigned)our_mru, (unsigned)peer_mru,
+                    (unsigned)effective_mtu, (unsigned)ppp_tcp_mss_for_link_mtu(effective_mtu));
+  *auth_out = cr_opts.auth;
   transport->lcp_cr_id = id;
-  transport->lcp_cr_mru = cr_mru;
-  transport->lcp_out_include_ac = lcp_out_include_ac;
-  transport->lcp_accm_in_cr = lcp_accm_in_cr;
-  transport->lcp_auth_in_cr = lcp_auth_in_cr;
-  transport->lcp_mru_in_cr = lcp_mru_in_cr;
-  transport->lcp_active_auth = (int)auth;
+  ppp_lcp_cr_opts_to_transport(transport, &cr_opts);
+  transport->lcp_out_acfc = ppp != NULL ? ppp->lcp_acfc : 0;
+  transport->lcp_out_pfc = ppp != NULL ? ppp->lcp_pfc : 0;
   transport->lcp_opened = 1;
   return 0;
 }
@@ -1328,7 +1612,8 @@ static int ipcp_ipv4_is_zero(const uint8_t ip[4]) { return ip[0] == 0 && ip[1] =
 
 /** [ipcp] starts at IPCP Code byte; [ipcplen] is RFC 1661 Length field (Code+Id+Len+Options). */
 static void ipcp_apply_conf_reject_opts(const uint8_t *ipcp, uint16_t ipcplen, int *include_ip_opt,
-                                        int *include_primary_dns_opt, int *include_secondary_dns_opt) {
+                                        int *include_primary_dns_opt, int *include_secondary_dns_opt,
+                                        int *include_vj_opt) {
   if (ipcplen < 4u)
     return;
   const uint8_t *opts = ipcp + 4u;
@@ -1339,6 +1624,8 @@ static void ipcp_apply_conf_reject_opts(const uint8_t *ipcp, uint16_t ipcplen, i
     uint8_t ol = opts[i + 1u];
     if (ol < 2u || i + (size_t)ol > rem)
       break;
+    if (t == IPCP_OPT_VJ_COMP && include_vj_opt != NULL)
+      *include_vj_opt = 0;
     if (t == IPCP_OPT_IP_ADDRESS && include_ip_opt != NULL)
       *include_ip_opt = 0;
     if (t == IPCP_OPT_PRIMARY_DNS && include_primary_dns_opt != NULL)
@@ -1349,22 +1636,72 @@ static void ipcp_apply_conf_reject_opts(const uint8_t *ipcp, uint16_t ipcplen, i
   }
 }
 
-/**
- * Negotiate IPCP parameters (IPv4 address and optional DNS servers) after LCP/auth complete.
- *
- * The local side starts with zero-valued requests ("please assign") and iteratively adapts based on peer
- * Configure-Nak / Configure-Reject responses. While awaiting final Configure-Ack for our id, non-IPCP traffic
- * (including LCP chatter) is skipped rather than treated as fatal.
- *
- * Retry behavior:
- * - Resend the current Configure-Request when recv times out/returns short.
- * - Also resend after servicing a peer Configure-Request when resend_after_ms elapsed.
- *
- * On successful Configure-Ack, requested values are committed into @p ppp. If the negotiated local IPv4 remains
- * zero/missing, the code applies a compatibility fallback of 10.0.0.2.
- *
- * @return 0 on success, -1 on timeout or transport/build errors.
- */
+typedef struct {
+  int enabled;
+  int allow_mppe;
+  int mppe_required;
+  int mppe_forbidden;
+  int sw_allowed;
+  int sw_required;
+  uint8_t cr_id;
+  int out_include_ac;
+  int in_cr_mppe;
+  uint32_t our_mppe_bits;
+  int in_cr_deflate;
+  uint8_t our_deflate_wbits;
+  int in_cr_mppc;
+  uint32_t our_mppc_bits;
+  int in_cr_bsd;
+  uint8_t our_bsd_bits;
+  int peer_acked;
+  int we_acked_peer;
+  int peer_required_ccp;
+  int peer_requested_mppe;
+  int rejected;
+  int activated;
+  int unsupported_naks;
+  int mppe_reject_count;
+  int tx_mppe;
+  int rx_mppe;
+  int tx_algo;
+  uint8_t tx_param;
+  int tx_stateful;
+  int rx_algo;
+  uint8_t rx_param;
+  int rx_stateful;
+  uint8_t pkt[64];
+  int plen;
+  long long last_send_ms;
+} ppp_ccp_neg_t;
+
+static void ccp_init_neg(ppp_ccp_neg_t *c, const ppp_transport_t *transport, const ppp_session_t *ppp) {
+  memset(c, 0, sizeof(*c));
+  int sw_mode = transport != NULL ? transport->sw_compression_mode : TUNNEL_PPP_POLICY_AUTO;
+  int mppe_mode = (transport != NULL && transport->enable_mppe) ? transport->mppe_mode : TUNNEL_MPPE_OFF;
+  c->mppe_required = (transport != NULL && transport->enable_mppe && mppe_mode == TUNNEL_MPPE_ON) ? 1 : 0;
+  c->mppe_forbidden = (transport != NULL && transport->enable_mppe && mppe_mode == TUNNEL_MPPE_OFF) ? 1 : 0;
+  c->allow_mppe = (transport != NULL && transport->enable_mppe && mppe_mode != TUNNEL_MPPE_OFF && ppp != NULL &&
+                   ppp->mppe_keys_ready)
+                      ? 1
+                      : 0;
+  c->sw_allowed = (sw_mode != TUNNEL_PPP_POLICY_OFF) ? 1 : 0;
+  c->sw_required = (sw_mode == TUNNEL_PPP_POLICY_ON) ? 1 : 0;
+  c->enabled = (c->allow_mppe || c->sw_allowed) ? 1 : 0;
+  c->cr_id = 1u;
+  c->out_include_ac = 1;
+  if (c->allow_mppe) {
+    c->in_cr_mppe = 1;
+    c->our_mppe_bits = MPPE_BIT_STATELESS | MPPE_BIT_128 | (c->sw_allowed ? MPPE_BIT_MPPC : 0u);
+  } else if (c->sw_allowed) {
+    c->in_cr_deflate = 1;
+    c->our_deflate_wbits = 15u;
+    c->in_cr_mppc = 1;
+    c->our_mppc_bits = MPPE_BIT_STATELESS | MPPE_BIT_MPPC;
+    c->in_cr_bsd = 1;
+    c->our_bsd_bits = 15u;
+  }
+}
+
 static int ccp_build_mppe_cr(uint8_t *out, size_t cap, uint8_t id, uint32_t mppe_bits, int include_address_control) {
   size_t o = 0u;
   if (include_address_control) {
@@ -1380,7 +1717,7 @@ static int ccp_build_mppe_cr(uint8_t *out, size_t cap, uint8_t id, uint32_t mppe
   o += 2u;
   out[o++] = 1u; /* Configure-Request */
   out[o++] = id;
-  util_write_be16(out + o, 10u); /* 4B CCP hdr + 6B MPPE opt */
+  util_write_be16(out + o, 10u); /* 4B CCP hdr + 6B MPPE/MPPC opt */
   o += 2u;
   out[o++] = MPPE_CCP_OPT_TYPE;
   out[o++] = MPPE_CCP_OPT_LEN;
@@ -1389,11 +1726,119 @@ static int ccp_build_mppe_cr(uint8_t *out, size_t cap, uint8_t id, uint32_t mppe
   return (int)o;
 }
 
+static int ccp_build_cr_from_state(const ppp_ccp_neg_t *c, uint8_t *out, size_t cap) {
+  size_t o = 0u;
+  if (c->out_include_ac) {
+    if (cap < 8u)
+      return -1;
+    out[o++] = 0xffu;
+    out[o++] = 0x03u;
+  } else {
+    if (cap < 6u)
+      return -1;
+  }
+  util_write_be16(out + o, PROTO_CCP);
+  o += 2u;
+  size_t code_off = o;
+  out[o++] = 1u;
+  out[o++] = c->cr_id;
+  size_t len_mark = o;
+  o += 2u;
+  int has_opt = 0;
+  if (c->allow_mppe && c->in_cr_mppe) {
+    if (o + 6u > cap)
+      return -1;
+    out[o++] = MPPE_CCP_OPT_TYPE;
+    out[o++] = MPPE_CCP_OPT_LEN;
+    util_write_be32(out + o, c->our_mppe_bits);
+    o += 4u;
+    has_opt = 1;
+  } else if (!c->allow_mppe) {
+    if (c->in_cr_deflate) {
+      if (o + 4u > cap)
+        return -1;
+      out[o++] = PPP_COMP_OPT_DEFLATE;
+      out[o++] = 4u;
+      out[o++] = (uint8_t)(((c->our_deflate_wbits - 8u) << 4u) | 8u);
+      out[o++] = 0u;
+      has_opt = 1;
+    }
+    if (c->in_cr_mppc) {
+      if (o + 6u > cap)
+        return -1;
+      out[o++] = PPP_COMP_OPT_MPPE_MPPC;
+      out[o++] = 6u;
+      util_write_be32(out + o, c->our_mppc_bits);
+      o += 4u;
+      has_opt = 1;
+    }
+    if (c->in_cr_bsd) {
+      if (o + 3u > cap)
+        return -1;
+      out[o++] = PPP_COMP_OPT_BSD;
+      out[o++] = 3u;
+      out[o++] = (uint8_t)((1u << 5u) | (c->our_bsd_bits & 0x1fu));
+      has_opt = 1;
+    }
+  }
+  if (!has_opt)
+    return 0;
+  util_write_be16(out + len_mark, (uint16_t)(o - code_off));
+  return (int)o;
+}
+
 static int ccp_build_mppe_nak(uint8_t *out, size_t cap, uint8_t id, uint32_t mppe_bits, int include_address_control) {
   int n = ccp_build_mppe_cr(out, cap, id, mppe_bits, include_address_control);
   if (n > 0)
     out[(include_address_control ? 2u : 0u) + 2u] = 3u; /* Configure-Nak */
   return n;
+}
+
+static int ccp_build_deflate_nak(uint8_t *out, size_t cap, uint8_t id, uint8_t wbits, int include_address_control) {
+  size_t o = 0u;
+  if (include_address_control) {
+    if (cap < 12u)
+      return -1;
+    out[o++] = 0xffu;
+    out[o++] = 0x03u;
+  } else {
+    if (cap < 10u)
+      return -1;
+  }
+  util_write_be16(out + o, PROTO_CCP);
+  o += 2u;
+  out[o++] = 3u;
+  out[o++] = id;
+  util_write_be16(out + o, 8u);
+  o += 2u;
+  out[o++] = PPP_COMP_OPT_DEFLATE;
+  out[o++] = 4u;
+  out[o++] = (uint8_t)(((wbits - 8u) << 4u) | 8u);
+  out[o++] = 0u;
+  return (int)o;
+}
+
+static int ccp_build_bsd_nak(uint8_t *out, size_t cap, uint8_t id, uint8_t bits, int include_address_control) {
+  size_t o = 0u;
+  if (include_address_control) {
+    if (cap < 11u)
+      return -1;
+    out[o++] = 0xffu;
+    out[o++] = 0x03u;
+  } else {
+    if (cap < 9u)
+      return -1;
+  }
+  util_write_be16(out + o, PROTO_CCP);
+  o += 2u;
+  out[o++] = 3u;
+  out[o++] = id;
+  util_write_be16(out + o, 7u);
+  o += 2u;
+  out[o++] = PPP_COMP_OPT_BSD;
+  out[o++] = 3u;
+  out[o++] = (uint8_t)((1u << 5u) | (bits & 0x1fu));
+  return (int)o;
 }
 
 static int ccp_parse_mppe_bits(const uint8_t *ccp_msg, uint16_t ccp_len, int *has_mppe_out, uint32_t *bits_out,
@@ -1428,8 +1873,8 @@ static int ccp_parse_mppe_bits(const uint8_t *ccp_msg, uint16_t ccp_len, int *ha
   return 0;
 }
 
-static int ccp_build_reject_non_mppe(const uint8_t *frame, size_t prefix, const uint8_t *ccp_msg, uint16_t ccp_len,
-                                     int reject_all, uint8_t *out, size_t cap) {
+static int ccp_build_reject_except(const uint8_t *frame, size_t prefix, const uint8_t *ccp_msg, uint16_t ccp_len,
+                                   uint8_t keep_type, uint8_t *out, size_t cap) {
   if (ccp_len < 4u || prefix + 6u > cap)
     return -1;
   memcpy(out, frame, prefix + 2u);
@@ -1442,12 +1887,18 @@ static int ccp_build_reject_non_mppe(const uint8_t *frame, size_t prefix, const 
   size_t rem = (size_t)ccp_len - 4u;
   size_t i = 0u;
   int rejected = 0;
+  int kept_once = 0;
   while (i + 2u <= rem) {
     uint8_t t = opts[i];
     uint8_t ol = opts[i + 1u];
     if (ol < 2u || i + (size_t)ol > rem)
       return -1;
-    if (reject_all || t != MPPE_CCP_OPT_TYPE || ol != MPPE_CCP_OPT_LEN) {
+    int keep = 0;
+    if (keep_type != 0u && t == keep_type && !kept_once) {
+      keep = 1;
+      kept_once = 1;
+    }
+    if (!keep) {
       if (o + (size_t)ol > cap)
         return -1;
       memcpy(out + o, opts + i, (size_t)ol);
@@ -1462,14 +1913,449 @@ static int ccp_build_reject_non_mppe(const uint8_t *frame, size_t prefix, const 
   return (int)o;
 }
 
+static int ccp_sw_active(const ppp_ccp_neg_t *c, const ppp_session_t *ppp) {
+  (void)c;
+  return ppp != NULL && (ppp->ccp_algo != PPP_COMP_ALGO_NONE || ppp->ccp_rx_algo != PPP_COMP_ALGO_NONE);
+}
+
+static int ccp_try_activate(ppp_ccp_neg_t *c, ppp_session_t *ppp) {
+  if (ppp == NULL || !c->enabled || !c->peer_acked || !c->we_acked_peer || c->activated)
+    return 0;
+  int any_mppe = (c->allow_mppe && (c->tx_mppe || c->rx_mppe)) ? 1 : 0;
+  if (any_mppe) {
+    int mppe_stateful = (c->tx_stateful || c->rx_stateful) ? 1 : 0;
+    if (ppp_mppe_init_client(&ppp->mppe, ppp->mschapv2_hash_hash, ppp->mschapv2_nt_response, mppe_stateful) != 0)
+      return PPP_NEGOTIATE_MPPE_FAILED;
+    if (c->tx_algo == PPP_COMP_ALGO_MPPC && c->rx_algo == PPP_COMP_ALGO_MPPC) {
+      if (ppp_comp_init(&ppp->comp, PPP_COMP_ALGO_MPPC, mppe_stateful, 0u) != 0)
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      ppp->ccp_algo = PPP_COMP_ALGO_MPPC;
+      ppp->ccp_rx_algo = PPP_COMP_ALGO_MPPC;
+      ppp->mppe_with_mppc = 1;
+    }
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: MPPE-128 active mode=%s mppc=%d",
+                      mppe_stateful ? "stateful" : "stateless", ppp->mppe_with_mppc);
+  } else {
+    if (c->tx_algo != PPP_COMP_ALGO_NONE) {
+      if (ppp_comp_init(&ppp->comp, (ppp_comp_algo_t)c->tx_algo, c->tx_stateful, c->tx_param) != 0)
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      ppp->ccp_algo = c->tx_algo;
+    }
+    if (c->rx_algo != PPP_COMP_ALGO_NONE) {
+      if (c->tx_algo == c->rx_algo && c->tx_stateful == c->rx_stateful && c->tx_param == c->rx_param) {
+        ppp->ccp_rx_algo = c->rx_algo;
+      } else {
+        if (ppp_comp_init(&ppp->comp_rx, (ppp_comp_algo_t)c->rx_algo, c->rx_stateful, c->rx_param) != 0)
+          return PPP_NEGOTIATE_COMPRESSION_FAILED;
+        ppp->comp_rx_separate = 1;
+        ppp->ccp_rx_algo = c->rx_algo;
+      }
+    }
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: SW compression active tx_algo=%d rx_algo=%d",
+                      ppp->ccp_algo, ppp->ccp_rx_algo);
+  }
+  c->activated = 1;
+  return 0;
+}
+
+static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, const uint8_t *in, size_t n, size_t prefix,
+                              const uint8_t *ccp_msg, uint16_t ccp_len) {
+  uint8_t ccp_rid = ccp_msg[1];
+  int peer_ac = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
+
+  if (!c->enabled) {
+    int has_mppe = 0;
+    uint32_t peer_bits = 0u;
+    int has_other = 0;
+    if (ccp_parse_mppe_bits(ccp_msg, ccp_len, &has_mppe, &peer_bits, &has_other) != 0)
+      return 0;
+    if (has_mppe || has_other) {
+      if (has_mppe && c->mppe_forbidden)
+        c->peer_requested_mppe = 1;
+      uint8_t rejbuf[256];
+      int rlen = ccp_build_reject_except(in, prefix, ccp_msg, ccp_len, 0u, rejbuf, sizeof(rejbuf));
+      if (rlen > 0 && ppp_transport_send(transport, rejbuf, (size_t)rlen) < 0)
+        return -1;
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: rejected peer CCP CR id=%u (%s)", (unsigned)ccp_rid,
+                        c->mppe_forbidden ? "MPPE disabled" : "CCP disabled");
+      if (has_mppe && c->mppe_forbidden && ++c->mppe_reject_count > 5) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
+      }
+    } else {
+      uint8_t ackbuf[64];
+      size_t total_ack = prefix + 2u + (size_t)ccp_len;
+      if (total_ack <= sizeof(ackbuf) && total_ack <= n) {
+        memcpy(ackbuf, in, total_ack);
+        ackbuf[prefix + 2u] = 2u;
+        if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
+          return -1;
+      }
+    }
+    return 0;
+  }
+
+  if (c->allow_mppe) {
+    int has_mppe = 0;
+    uint32_t peer_bits = 0u;
+    int has_other = 0;
+    if (ccp_parse_mppe_bits(ccp_msg, ccp_len, &has_mppe, &peer_bits, &has_other) != 0)
+      return 0;
+    if (has_other) {
+      uint8_t rejbuf[256];
+      int rlen = ccp_build_reject_except(in, prefix, ccp_msg, ccp_len, MPPE_CCP_OPT_TYPE, rejbuf, sizeof(rejbuf));
+      if (rlen > 0 && ppp_transport_send(transport, rejbuf, (size_t)rlen) < 0)
+        return -1;
+      return 0;
+    }
+    if (!has_mppe) {
+      if (c->mppe_required || c->sw_required) {
+        if (++c->unsupported_naks > 3) {
+          tunnel_set_failure(0, 0, 0);
+          return c->mppe_required ? PPP_NEGOTIATE_MPPE_FAILED : PPP_NEGOTIATE_COMPRESSION_FAILED;
+        }
+        uint8_t nakbuf[32];
+        uint32_t want = MPPE_BIT_STATELESS | MPPE_BIT_128 | (c->sw_allowed ? MPPE_BIT_MPPC : 0u);
+        int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, want, peer_ac);
+        if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+          return -1;
+        return 0;
+      }
+      uint8_t ackbuf[64];
+      size_t total_ack = prefix + 2u + (size_t)ccp_len;
+      if (total_ack <= sizeof(ackbuf) && total_ack <= n) {
+        memcpy(ackbuf, in, total_ack);
+        ackbuf[prefix + 2u] = 2u;
+        if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
+          return -1;
+      }
+      return 0;
+    }
+    c->peer_required_ccp = 1;
+    uint32_t want_mppc = c->sw_required ? MPPE_BIT_MPPC : (c->sw_allowed ? (peer_bits & MPPE_BIT_MPPC) : 0u);
+    uint32_t expected = (peer_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128 | want_mppc;
+    if (peer_bits == expected && (peer_bits & MPPE_BIT_128) != 0u) {
+      uint8_t ackbuf[64];
+      size_t total_ack = prefix + 2u + (size_t)ccp_len;
+      if (total_ack <= sizeof(ackbuf) && total_ack <= n) {
+        memcpy(ackbuf, in, total_ack);
+        ackbuf[prefix + 2u] = 2u;
+        if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
+          return -1;
+        c->we_acked_peer = 1;
+        c->tx_mppe = 1;
+        c->tx_stateful = (peer_bits & MPPE_BIT_STATELESS) == 0u ? 1 : 0;
+        c->tx_algo = (peer_bits & MPPE_BIT_MPPC) != 0u ? PPP_COMP_ALGO_MPPC : PPP_COMP_ALGO_NONE;
+      }
+      return 0;
+    }
+    if ((peer_bits & MPPE_BIT_128) == 0u) {
+      if (++c->unsupported_naks > 3) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MPPE_FAILED;
+      }
+      expected = MPPE_BIT_STATELESS | MPPE_BIT_128 | (c->sw_allowed ? MPPE_BIT_MPPC : 0u);
+    } else if (c->sw_required && (peer_bits & MPPE_BIT_MPPC) == 0u && ++c->unsupported_naks > 3) {
+      tunnel_set_failure(0, 0, 0);
+      return PPP_NEGOTIATE_COMPRESSION_FAILED;
+    }
+    uint8_t nakbuf[32];
+    int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, expected, peer_ac);
+    if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+      return -1;
+    return 0;
+  }
+
+  /* Standalone software compression (MPPE not active). Preference: Deflate (26) > MPPC (18) > BSD (21). */
+  const uint8_t *opts = ccp_msg + 4u;
+  size_t rem = (size_t)ccp_len - 4u;
+  size_t i = 0u;
+  uint8_t best_type = 0u;
+  int has_unsupported = 0;
+  int supported_count = 0;
+  int saw_enc_bits = 0;
+  while (i + 2u <= rem) {
+    uint8_t t = opts[i];
+    uint8_t ol = opts[i + 1u];
+    if (ol < 2u || i + (size_t)ol > rem)
+      return 0;
+    int ok = 0;
+    if (t == PPP_COMP_OPT_DEFLATE && ol == 4u) {
+      ok = 1;
+    } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
+      ok = 1;
+    } else if (t == PPP_COMP_OPT_MPPE_MPPC && ol == 6u) {
+      uint32_t bits = util_read_be32(opts + i + 2u);
+      if ((bits & (MPPE_BIT_40 | MPPE_BIT_56 | MPPE_BIT_128)) != 0u) {
+        saw_enc_bits = 1;
+        c->peer_requested_mppe = 1;
+      } else {
+        ok = 1;
+      }
+    }
+    if (ok) {
+      supported_count++;
+      if (best_type == 0u || t == PPP_COMP_OPT_DEFLATE ||
+          (t == PPP_COMP_OPT_MPPE_MPPC && best_type != PPP_COMP_OPT_DEFLATE)) {
+        best_type = t;
+      }
+    } else {
+      has_unsupported = 1;
+    }
+    i += (size_t)ol;
+  }
+  if (has_unsupported || supported_count > 1) {
+    uint8_t rejbuf[256];
+    int rlen = ccp_build_reject_except(in, prefix, ccp_msg, ccp_len, best_type, rejbuf, sizeof(rejbuf));
+    if (rlen > 0 && ppp_transport_send(transport, rejbuf, (size_t)rlen) < 0)
+      return -1;
+    if (saw_enc_bits && c->mppe_forbidden && ++c->mppe_reject_count > 5) {
+      tunnel_set_failure(0, 0, 0);
+      return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
+    }
+    return 0;
+  }
+  if (supported_count == 0) {
+    if (c->sw_required) {
+      if (++c->unsupported_naks > 3) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      }
+      uint8_t nakbuf[32];
+      int nlen = ccp_build_deflate_nak(nakbuf, sizeof(nakbuf), ccp_rid, 15u, peer_ac);
+      if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+        return -1;
+      return 0;
+    }
+    uint8_t ackbuf[64];
+    size_t total_ack = prefix + 2u + (size_t)ccp_len;
+    if (total_ack <= sizeof(ackbuf) && total_ack <= n) {
+      memcpy(ackbuf, in, total_ack);
+      ackbuf[prefix + 2u] = 2u;
+      if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
+        return -1;
+    }
+    return 0;
+  }
+
+  /* Exactly one supported option in peer CR: validate parameters, Nak if out-of-range, else Ack. */
+  c->peer_required_ccp = 1;
+  if (best_type == PPP_COMP_OPT_DEFLATE) {
+    uint8_t wbits = (uint8_t)(((opts[2] >> 4u) & 0x0fu) + 8u);
+    uint8_t method = (uint8_t)(opts[2] & 0x0fu);
+    uint8_t chk = opts[3];
+    if (method != 8u || chk != 0u || wbits < 9u || wbits > 15u) {
+      uint8_t clamped = wbits < 9u ? 9u : (wbits > 15u ? 15u : wbits);
+      uint8_t nakbuf[32];
+      int nlen = ccp_build_deflate_nak(nakbuf, sizeof(nakbuf), ccp_rid, clamped, peer_ac);
+      if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+        return -1;
+      return 0;
+    }
+    c->tx_algo = PPP_COMP_ALGO_DEFLATE;
+    c->tx_param = wbits;
+    c->tx_stateful = 1;
+  } else if (best_type == PPP_COMP_OPT_BSD) {
+    uint8_t vers = (uint8_t)(opts[2] >> 5u);
+    uint8_t bits = (uint8_t)(opts[2] & 0x1fu);
+    if (vers != 1u || bits < 9u || bits > 15u) {
+      uint8_t clamped = bits < 9u ? 9u : (bits > 15u ? 15u : bits);
+      uint8_t nakbuf[32];
+      int nlen = ccp_build_bsd_nak(nakbuf, sizeof(nakbuf), ccp_rid, clamped, peer_ac);
+      if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+        return -1;
+      return 0;
+    }
+    c->tx_algo = PPP_COMP_ALGO_BSD;
+    c->tx_param = bits;
+    c->tx_stateful = 1;
+  } else {
+    uint32_t bits = util_read_be32(opts + 2u);
+    uint32_t expected = (bits & MPPE_BIT_STATELESS) | MPPE_BIT_MPPC;
+    if (bits != expected) {
+      uint8_t nakbuf[32];
+      int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, expected, peer_ac);
+      if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
+        return -1;
+      return 0;
+    }
+    c->tx_algo = PPP_COMP_ALGO_MPPC;
+    c->tx_param = 0u;
+    c->tx_stateful = (bits & MPPE_BIT_STATELESS) == 0u ? 1 : 0;
+  }
+  uint8_t ackbuf[64];
+  size_t total_ack = prefix + 2u + (size_t)ccp_len;
+  if (total_ack <= sizeof(ackbuf) && total_ack <= n) {
+    memcpy(ackbuf, in, total_ack);
+    ackbuf[prefix + 2u] = 2u;
+    if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
+      return -1;
+    c->we_acked_peer = 1;
+  }
+  return 0;
+}
+
+static int ccp_handle_peer_ack(ppp_ccp_neg_t *c, const uint8_t *ccp_msg, uint16_t ccp_len) {
+  c->peer_acked = 1;
+  c->peer_required_ccp = 1;
+  if (ccp_len < 4u)
+    return 0;
+  const uint8_t *opts = ccp_msg + 4u;
+  size_t rem = (size_t)ccp_len - 4u;
+  size_t i = 0u;
+  while (i + 2u <= rem) {
+    uint8_t t = opts[i];
+    uint8_t ol = opts[i + 1u];
+    if (ol < 2u || i + (size_t)ol > rem)
+      break;
+    if (t == MPPE_CCP_OPT_TYPE && ol == MPPE_CCP_OPT_LEN) {
+      uint32_t bits = util_read_be32(opts + i + 2u);
+      c->rx_mppe = c->allow_mppe ? 1 : 0;
+      c->rx_stateful = (bits & MPPE_BIT_STATELESS) == 0u ? 1 : 0;
+      if ((bits & MPPE_BIT_MPPC) != 0u) {
+        c->rx_algo = PPP_COMP_ALGO_MPPC;
+        c->rx_param = 0u;
+      }
+      if (c->allow_mppe)
+        return 0;
+    } else if (t == PPP_COMP_OPT_DEFLATE && ol == 4u) {
+      uint8_t wbits = (uint8_t)(((opts[i + 2u] >> 4u) & 0x0fu) + 8u);
+      if (wbits >= 9u && wbits <= 15u &&
+          (c->rx_algo == PPP_COMP_ALGO_NONE || c->tx_algo == PPP_COMP_ALGO_DEFLATE)) {
+        c->rx_algo = PPP_COMP_ALGO_DEFLATE;
+        c->rx_param = wbits;
+        c->rx_stateful = 1;
+      }
+    } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
+      uint8_t bits = (uint8_t)(opts[i + 2u] & 0x1fu);
+      if (bits >= 9u && bits <= 15u && (c->rx_algo == PPP_COMP_ALGO_NONE || c->tx_algo == PPP_COMP_ALGO_BSD)) {
+        c->rx_algo = PPP_COMP_ALGO_BSD;
+        c->rx_param = bits;
+        c->rx_stateful = 1;
+      }
+    }
+    i += (size_t)ol;
+  }
+  return 0;
+}
+
+static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg_t *c, uint8_t ccp_code,
+                                         const uint8_t *ccp_msg, uint16_t ccp_len, int peer_ac) {
+  c->out_include_ac = peer_ac;
+  if (ccp_code == 4u) {
+    if (ccp_len >= 4u) {
+      const uint8_t *opts = ccp_msg + 4u;
+      size_t rem = (size_t)ccp_len - 4u;
+      size_t i = 0u;
+      while (i + 2u <= rem) {
+        uint8_t t = opts[i];
+        uint8_t ol = opts[i + 1u];
+        if (ol < 2u || i + (size_t)ol > rem)
+          break;
+        if (t == MPPE_CCP_OPT_TYPE) {
+          c->in_cr_mppe = 0;
+          c->in_cr_mppc = 0;
+        } else if (t == PPP_COMP_OPT_DEFLATE) {
+          c->in_cr_deflate = 0;
+        } else if (t == PPP_COMP_OPT_BSD) {
+          c->in_cr_bsd = 0;
+        }
+        i += (size_t)ol;
+      }
+    }
+    if (c->allow_mppe && !c->in_cr_mppe) {
+      if (c->mppe_required) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_MPPE_FAILED;
+      }
+      if (c->sw_required) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      }
+      c->rejected = 1;
+      c->peer_required_ccp = 0;
+      return 0;
+    }
+    c->cr_id++;
+    c->plen = ccp_build_cr_from_state(c, c->pkt, sizeof(c->pkt));
+    if (c->plen <= 0) {
+      if (c->sw_required) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      }
+      c->rejected = 1;
+      c->peer_required_ccp = 0;
+      return 0;
+    }
+    if (ppp_transport_send(transport, c->pkt, (size_t)c->plen) < 0)
+      return -1;
+    c->last_send_ms = ppp_now_ms();
+    return 0;
+  }
+
+  /* Configure-Nak */
+  if (c->allow_mppe) {
+    int has_mppe = 0;
+    uint32_t nak_bits = 0u;
+    if (ccp_parse_mppe_bits(ccp_msg, ccp_len, &has_mppe, &nak_bits, NULL) != 0 || !has_mppe ||
+        (nak_bits & MPPE_BIT_128) == 0u) {
+      return PPP_NEGOTIATE_MPPE_FAILED;
+    }
+    if (c->sw_required && (nak_bits & MPPE_BIT_MPPC) == 0u) {
+      tunnel_set_failure(0, 0, 0);
+      return PPP_NEGOTIATE_COMPRESSION_FAILED;
+    }
+    c->our_mppe_bits = (nak_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128 | (c->sw_allowed ? (nak_bits & MPPE_BIT_MPPC) : 0u);
+    c->cr_id++;
+    c->plen = ccp_build_cr_from_state(c, c->pkt, sizeof(c->pkt));
+    if (c->plen <= 0 || ppp_transport_send(transport, c->pkt, (size_t)c->plen) < 0)
+      return -1;
+    c->last_send_ms = ppp_now_ms();
+    return 0;
+  }
+
+  if (ccp_len >= 4u) {
+    const uint8_t *opts = ccp_msg + 4u;
+    size_t rem = (size_t)ccp_len - 4u;
+    size_t i = 0u;
+    while (i + 2u <= rem) {
+      uint8_t t = opts[i];
+      uint8_t ol = opts[i + 1u];
+      if (ol < 2u || i + (size_t)ol > rem)
+        break;
+      if (t == PPP_COMP_OPT_DEFLATE && ol == 4u) {
+        uint8_t wbits = (uint8_t)(((opts[i + 2u] >> 4u) & 0x0fu) + 8u);
+        c->in_cr_deflate = 1;
+        c->our_deflate_wbits = wbits < 9u ? 9u : (wbits > 15u ? 15u : wbits);
+      } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
+        uint8_t bits = (uint8_t)(opts[i + 2u] & 0x1fu);
+        c->in_cr_bsd = 1;
+        c->our_bsd_bits = bits < 9u ? 9u : (bits > 15u ? 15u : bits);
+      } else if (t == PPP_COMP_OPT_MPPE_MPPC && ol == 6u) {
+        uint32_t bits = util_read_be32(opts + i + 2u);
+        c->in_cr_mppc = 1;
+        c->our_mppc_bits = (bits & MPPE_BIT_STATELESS) | MPPE_BIT_MPPC;
+      }
+      i += (size_t)ol;
+    }
+  }
+  c->cr_id++;
+  c->plen = ccp_build_cr_from_state(c, c->pkt, sizeof(c->pkt));
+  if (c->plen <= 0 || ppp_transport_send(transport, c->pkt, (size_t)c->plen) < 0)
+    return -1;
+  c->last_send_ms = ppp_now_ms();
+  return 0;
+}
+
 /**
  * Validate and Acknowledge a peer IPCP Configure-Request (0x8021 code=1).
  * Shared by handshake and dataplane paths so retransmitted peer CRs still open peer IPCP.
- * @return 0 when Configure-Ack sent, 1 when malformed/ignored, -1 on transport send error.
+ * @return 0 when Configure-Ack sent, 1 when malformed/ignored/rejected, -1 on transport send error.
  */
 static int ppp_ipcp_reply_peer_cr(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *frame,
                                   size_t frame_len, const uint8_t *ipcp_proto_ptr, size_t ipcp_proto_len,
-                                  int *framing_seen, int *include_ac) {
+                                  int *framing_seen, int *include_ac, int allow_vj, int *peer_wants_vj_out,
+                                  uint8_t *peer_vj_max_slot_out, int *peer_vj_comp_slot_out) {
   if (transport == NULL || frame == NULL || ipcp_proto_ptr == NULL || ipcp_proto_len < 6u || ipcp_proto_ptr < frame ||
       util_read_be16(ipcp_proto_ptr) != PROTO_IPCP || ipcp_proto_ptr[2] != 1u) {
     return 1;
@@ -1484,6 +2370,60 @@ static int ppp_ipcp_reply_peer_cr(ppp_transport_t *transport, ppp_session_t *ppp
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp peer framing addr_ctl=%d", *include_ac);
     }
   }
+
+  /* Check for IPCP Option 2 (VJ compression): reject when disallowed or unsupported format. */
+  const uint8_t *opts = ipcp_proto_ptr + 6u;
+  size_t rem = (size_t)ipcplen - 4u;
+  size_t prefix = (size_t)(ipcp_proto_ptr - frame);
+  uint8_t rejbuf[256];
+  size_t ro = prefix + 2u;
+  int reject_vj = 0;
+  if (prefix + 6u <= sizeof(rejbuf)) {
+    memcpy(rejbuf, frame, prefix + 2u);
+    rejbuf[ro++] = 4u; /* Configure-Reject */
+    rejbuf[ro++] = ipcp_proto_ptr[3];
+    size_t rlen_pos = ro;
+    ro += 2u;
+    size_t oi = 0u;
+    while (oi + 2u <= rem) {
+      uint8_t t = opts[oi];
+      uint8_t ol = opts[oi + 1u];
+      if (ol < 2u || oi + (size_t)ol > rem)
+        return 1;
+      if (t == IPCP_OPT_VJ_COMP) {
+        int bad_vj = (ol != 4u && ol != 6u) || util_read_be16(opts + oi + 2u) != PROTO_VJ_COMP;
+        if (!allow_vj || bad_vj) {
+          if (ro + (size_t)ol > sizeof(rejbuf))
+            return 1;
+          memcpy(rejbuf + ro, opts + oi, (size_t)ol);
+          ro += (size_t)ol;
+          reject_vj = 1;
+        }
+      }
+      oi += (size_t)ol;
+    }
+    if (reject_vj) {
+      util_write_be16(rejbuf + rlen_pos, (uint16_t)(ro - prefix - 2u));
+      if (ppp_transport_send(transport, rejbuf, ro) < 0)
+        return -1;
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ipcp: rejected VJ option in peer CR id=%u",
+                        (unsigned)ipcp_proto_ptr[3]);
+      return 1;
+    }
+  }
+
+  if (allow_vj && peer_wants_vj_out != NULL) {
+    uint8_t vmax = 15u;
+    int vcomp = 0;
+    if (ppp_ipcp_parse_vj(ipcp_proto_ptr + 2u, ipcplen, &vmax, &vcomp) == 0) {
+      *peer_wants_vj_out = 1;
+      if (peer_vj_max_slot_out != NULL)
+        *peer_vj_max_slot_out = vmax;
+      if (peer_vj_comp_slot_out != NULL)
+        *peer_vj_comp_slot_out = vcomp;
+    }
+  }
+
   uint8_t peer_gw[4];
   if (ppp != NULL && ppp_ipcp_opts_first_ipv4_option(ipcp_proto_ptr + 2u, ipcplen, IPCP_OPT_IP_ADDRESS, peer_gw) == 0) {
     memcpy(ppp->peer_ip, peer_gw, 4);
@@ -1491,7 +2431,6 @@ static int ppp_ipcp_reply_peer_cr(ppp_transport_t *transport, ppp_session_t *ppp
                       (unsigned)peer_gw[0], (unsigned)peer_gw[1], (unsigned)peer_gw[2], (unsigned)peer_gw[3]);
   }
   uint8_t ackbuf[256];
-  size_t prefix = (size_t)(ipcp_proto_ptr - frame);
   size_t total_ack = prefix + 2u + (size_t)ipcplen;
   if (total_ack > frame_len || total_ack > sizeof(ackbuf))
     return 1;
@@ -1505,59 +2444,49 @@ static int ppp_ipcp_reply_peer_cr(ppp_transport_t *transport, ppp_session_t *ppp
 }
 
 static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_t *ppp) {
-  /* Re-transmit cadence when no useful IPCP progress is observed. */
   const long long resend_after_ms = 1500ll;
-  /* Current outbound Configure-Request id and requested values (0.0.0.0 means "suggest/assign"). */
-  uint8_t id = 1;
+  uint8_t id = 1u;
   uint8_t req_ip[4] = {0, 0, 0, 0};
   uint8_t req_primary_dns[4] = {0, 0, 0, 0};
   uint8_t req_secondary_dns[4] = {0, 0, 0, 0};
-  /* PPP framing mode and per-option include flags adapt to peer behavior. */
   int ipcp_out_include_ac = 1;
   int ipcp_peer_framing_seen = 0;
   int include_ip_opt = 1;
   int include_primary_dns_opt = 1;
   int include_secondary_dns_opt = 1;
 
-  /* Optional CCP/MPPE-128 state for PPTP (Auto / On / Off policy). */
-  int mppe_mode = transport->enable_mppe ? transport->mppe_mode : TUNNEL_MPPE_OFF;
-  int mppe_required_by_local = (transport->enable_mppe && mppe_mode == TUNNEL_MPPE_ON) ? 1 : 0;
-  int mppe_forbidden_by_local = (transport->enable_mppe && mppe_mode == TUNNEL_MPPE_OFF) ? 1 : 0;
-  int ccp_enabled = (transport->enable_mppe && mppe_mode != TUNNEL_MPPE_OFF && ppp->mppe_keys_ready) ? 1 : 0;
-  uint8_t ccp_id = 1;
-  uint32_t our_ccp_bits = MPPE_BIT_STATELESS | MPPE_BIT_128;
-  uint8_t ccp_pkt[32];
-  int ccp_plen = 0;
-  int ccp_peer_acked = 0;
-  int ccp_we_acked_peer = 0;
-  int ccp_required_by_peer = 0;
-  int ccp_rejected = 0;
-  int ccp_stateful = 0;
-  int ccp_unsupported_naks = 0;
-  int peer_requested_mppe = 0;
-  int mppe_reject_count = 0;
-  long long last_ccp_send_ms = 0ll;
+  int allow_vj = (transport == NULL || transport->sw_compression_mode != TUNNEL_PPP_POLICY_OFF) ? 1 : 0;
+  int include_vj_opt = allow_vj;
+  uint8_t rx_vj_max_slot = (uint8_t)PPP_VJ_DEFAULT_MAX_SLOT;
+  int rx_vj_comp_slot = 1;
+  int vj_tx_ok = 0;
+  uint8_t tx_vj_max_slot = (uint8_t)PPP_VJ_DEFAULT_MAX_SLOT;
+  int tx_vj_comp_slot = 1;
+  int vj_rx_ok = 0;
+
+  ppp_ccp_neg_t ccp;
+  ccp_init_neg(&ccp, transport, ppp);
   long long ipcp_acked_ms = 0ll;
 
-  if (ccp_enabled) {
-    ccp_plen = ccp_build_mppe_cr(ccp_pkt, sizeof(ccp_pkt), ccp_id, our_ccp_bits, 1);
-    if (ccp_plen > 0 && ppp_transport_send(transport, ccp_pkt, (size_t)ccp_plen) < 0)
+  if (ccp.enabled) {
+    ccp.plen = ccp_build_cr_from_state(&ccp, ccp.pkt, sizeof(ccp.pkt));
+    if (ccp.plen > 0 && ppp_transport_send(transport, ccp.pkt, (size_t)ccp.plen) < 0)
       return -1;
-    last_ccp_send_ms = ppp_now_ms();
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: send Configure-Request id=%u bits=0x%08x", (unsigned)ccp_id,
-                      our_ccp_bits);
+    ccp.last_send_ms = ppp_now_ms();
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: send Configure-Request id=%u allow_mppe=%d sw=%d",
+                      (unsigned)ccp.cr_id, ccp.allow_mppe, ccp.sw_allowed);
   }
 
-  uint8_t pkt[64];
-  /* Phase 1: send initial IPCP Configure-Request. */
-  int plen = ppp_ipcp_build_cr(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
-                               include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt);
+  uint8_t pkt[96];
+  int plen = ppp_ipcp_build_cr_ex(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
+                                  include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt,
+                                  include_vj_opt, rx_vj_max_slot, rx_vj_comp_slot);
   if (plen < 0)
     return -1;
   tunnel_engine_log(
       ANDROID_LOG_DEBUG, LOG_TAG,
-      "ppp ipcp: send Configure-Request id=%u ip=%u.%u.%u.%u primary_dns=%u.%u.%u.%u secondary_dns=%u.%u.%u.%u",
-      (unsigned)id, (unsigned)req_ip[0], (unsigned)req_ip[1], (unsigned)req_ip[2], (unsigned)req_ip[3],
+      "ppp ipcp: send Configure-Request id=%u ip=%u.%u.%u.%u vj=%d primary_dns=%u.%u.%u.%u secondary_dns=%u.%u.%u.%u",
+      (unsigned)id, (unsigned)req_ip[0], (unsigned)req_ip[1], (unsigned)req_ip[2], (unsigned)req_ip[3], include_vj_opt,
       (unsigned)req_primary_dns[0], (unsigned)req_primary_dns[1], (unsigned)req_primary_dns[2],
       (unsigned)req_primary_dns[3], (unsigned)req_secondary_dns[0], (unsigned)req_secondary_dns[1],
       (unsigned)req_secondary_dns[2], (unsigned)req_secondary_dns[3]);
@@ -1568,32 +2497,48 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
   uint8_t in[4096];
   int got_ack = 0;
   int peer_cr_acked = 0;
-  /* Phase 2: process IPCP (and concurrent CCP/MPPE on PPTP) until both sides have acked IPCP and any active CCP
-   * converges. */
-  for (int round = 0; round < 40 && !(got_ack && peer_cr_acked &&
-                                      ((!ccp_required_by_peer && !mppe_required_by_local) || ppp->mppe.enabled));
-       round++) {
-    int recv_timeout_ms = (got_ack && (!peer_cr_acked || (mppe_required_by_local && !ppp->mppe.enabled))) ? 1500 : 5000;
+
+  for (int round = 0; round < 40; round++) {
+    int ccp_done =
+        (!ccp.peer_required_ccp || ccp.activated) &&
+        (!ccp.mppe_required || (ppp != NULL && ppp->mppe.enabled)) &&
+        (!ccp.sw_required || ccp_sw_active(&ccp, ppp));
+    if (got_ack && peer_cr_acked && ccp_done)
+      break;
+
+    int wait_ccp = got_ack && (ccp.mppe_required || ccp.sw_required) && !ccp_done;
+    int recv_timeout_ms = (got_ack && (!peer_cr_acked || wait_ccp)) ? 1500 : 5000;
     int n = ppp_transport_recv(transport, in, sizeof(in), recv_timeout_ms);
     if (tunnel_should_stop())
       return -1;
+    if (n == PPP_NEGOTIATE_MULTILINK_FAILED)
+      return PPP_NEGOTIATE_MULTILINK_FAILED;
     if (n == -2) {
-      if (mppe_forbidden_by_local && peer_requested_mppe) {
+      if (ccp.mppe_forbidden && ccp.peer_requested_mppe) {
         tunnel_set_failure(0, 0, 0);
         return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
       }
-      if (mppe_required_by_local && !ppp->mppe.enabled) {
+      if (ccp.mppe_required && (ppp == NULL || !ppp->mppe.enabled)) {
         tunnel_set_failure(0, 0, 0);
         return PPP_NEGOTIATE_MPPE_FAILED;
+      }
+      if (ccp.sw_required && !ccp_sw_active(&ccp, ppp)) {
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
       }
       return -1;
     }
     if (n < 6) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipcp: recv short/timeout n=%d round=%d", n, round);
-      if (got_ack && mppe_required_by_local && !ppp->mppe.enabled && ppp_now_ms() - ipcp_acked_ms >= 6000ll) {
+      if (got_ack && ccp.mppe_required && (ppp == NULL || !ppp->mppe.enabled) && ppp_now_ms() - ipcp_acked_ms >= 6000ll) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: timed out waiting for required MPPE-128");
         tunnel_set_failure(0, 0, 0);
         return PPP_NEGOTIATE_MPPE_FAILED;
+      }
+      if (got_ack && ccp.sw_required && !ccp_sw_active(&ccp, ppp) && ppp_now_ms() - ipcp_acked_ms >= 6000ll) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: timed out waiting for required software compression");
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
       }
       if (!got_ack && ppp_now_ms() - last_cr_send_ms >= resend_after_ms) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: resend current Configure-Request id=%u reason=timeout",
@@ -1602,10 +2547,10 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
           return -1;
         last_cr_send_ms = ppp_now_ms();
       }
-      if (ccp_enabled && !ccp_rejected && !ccp_peer_acked && ppp_now_ms() - last_ccp_send_ms >= resend_after_ms) {
-        if (ccp_plen > 0 && ppp_transport_send(transport, ccp_pkt, (size_t)ccp_plen) < 0)
+      if (ccp.enabled && !ccp.rejected && !ccp.peer_acked && ppp_now_ms() - ccp.last_send_ms >= resend_after_ms) {
+        if (ccp.plen > 0 && ppp_transport_send(transport, ccp.pkt, (size_t)ccp.plen) < 0)
           return -1;
-        last_ccp_send_ms = ppp_now_ms();
+        ccp.last_send_ms = ppp_now_ms();
       }
       continue;
     }
@@ -1619,35 +2564,47 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
       continue;
     }
     if (proto == PROTO_LCP && proto_len == 2u && len >= 6u && p[2] == 5u) {
-      if (mppe_forbidden_by_local && peer_requested_mppe) {
+      if (ccp.mppe_forbidden && ccp.peer_requested_mppe) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                           "ppp ccp: peer sent LCP Terminate-Request after MPPE was rejected");
         tunnel_set_failure(0, 0, 0);
         return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
       }
-      if (mppe_required_by_local && !ppp->mppe.enabled) {
+      if (ccp.mppe_required && (ppp == NULL || !ppp->mppe.enabled)) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                           "ppp ccp: peer sent LCP Terminate-Request while MPPE was required");
         tunnel_set_failure(0, 0, 0);
         return PPP_NEGOTIATE_MPPE_FAILED;
       }
+      if (ccp.sw_required && !ccp_sw_active(&ccp, ppp)) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                          "ppp ccp: peer sent LCP Terminate-Request while software compression was On");
+        tunnel_set_failure(0, 0, 0);
+        return PPP_NEGOTIATE_COMPRESSION_FAILED;
+      }
     }
     if (proto == PROTO_LCP && proto_len == 2u && len >= 8u && p[2] == LCP_CODE_PROTOCOL_REJECT) {
       uint16_t rejected_proto = util_read_be16(p + 6u);
       if (rejected_proto == PROTO_CCP) {
-        if (mppe_required_by_local) {
+        if (ccp.mppe_required) {
           tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                             "ppp ccp: peer sent LCP Protocol-Reject for CCP while MPPE is required");
           tunnel_set_failure(0, 0, 0);
           return PPP_NEGOTIATE_MPPE_FAILED;
         }
-        ccp_rejected = 1;
-        ccp_required_by_peer = 0;
-        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: peer sent LCP Protocol-Reject for CCP; using cleartext");
+        if (ccp.sw_required) {
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                            "ppp ccp: peer sent LCP Protocol-Reject for CCP while software compression is On");
+          tunnel_set_failure(0, 0, 0);
+          return PPP_NEGOTIATE_COMPRESSION_FAILED;
+        }
+        ccp.rejected = 1;
+        ccp.peer_required_ccp = 0;
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: peer sent LCP Protocol-Reject for CCP; uncompressed");
       }
       continue;
     }
-    if (proto == PROTO_MPPE_DATA && mppe_forbidden_by_local) {
+    if (proto == PROTO_MPPE_DATA && ccp.mppe_forbidden) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: peer sent encrypted MPPE frame while MPPE is Off");
       tunnel_set_failure(0, 0, 0);
       return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
@@ -1662,139 +2619,17 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
       int peer_ac = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
       size_t prefix = (size_t)(p - in);
       if (ccp_code == 1u) {
-        int has_mppe = 0;
-        uint32_t peer_bits = 0u;
-        int has_other = 0;
-        if (ccp_parse_mppe_bits(ccp_msg, ccp_len, &has_mppe, &peer_bits, &has_other) != 0)
-          continue;
-        if (!ccp_enabled) {
-          if (has_mppe || has_other) {
-            if (has_mppe && mppe_forbidden_by_local)
-              peer_requested_mppe = 1;
-            uint8_t rejbuf[256];
-            int rlen = ccp_build_reject_non_mppe(in, prefix, ccp_msg, ccp_len, 1, rejbuf, sizeof(rejbuf));
-            if (rlen > 0 && ppp_transport_send(transport, rejbuf, (size_t)rlen) < 0)
-              return -1;
-            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: rejected peer CCP CR id=%u (%s)", (unsigned)ccp_rid,
-                              mppe_forbidden_by_local ? "MPPE disabled" : "MPPE unavailable");
-            if (has_mppe && mppe_forbidden_by_local && ++mppe_reject_count > 5) {
-              tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                                "ppp ccp: peer insisted on MPPE after %d Configure-Rejects while MPPE is Off",
-                                mppe_reject_count - 1);
-              tunnel_set_failure(0, 0, 0);
-              return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
-            }
-          } else {
-            /* Empty CCP CR (no compression): ack cleanly without activating MPPE. */
-            uint8_t ackbuf[64];
-            size_t total_ack = prefix + 2u + (size_t)ccp_len;
-            if (total_ack <= sizeof(ackbuf) && total_ack <= (size_t)n) {
-              memcpy(ackbuf, in, total_ack);
-              ackbuf[prefix + 2u] = 2u;
-              if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
-                return -1;
-            }
-          }
-          continue;
-        }
-        if (has_other) {
-          uint8_t rejbuf[256];
-          int rlen = ccp_build_reject_non_mppe(in, prefix, ccp_msg, ccp_len, 0, rejbuf, sizeof(rejbuf));
-          if (rlen > 0 && ppp_transport_send(transport, rejbuf, (size_t)rlen) < 0)
-            return -1;
-          continue;
-        }
-        if (!has_mppe) {
-          if (mppe_required_by_local) {
-            if (++ccp_unsupported_naks > 3) {
-              tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                                "ppp ccp: peer offered empty CCP without MPPE while MPPE is On");
-              tunnel_set_failure(0, 0, 0);
-              return PPP_NEGOTIATE_MPPE_FAILED;
-            }
-            uint8_t nakbuf[32];
-            int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, MPPE_BIT_STATELESS | MPPE_BIT_128, peer_ac);
-            if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
-              return -1;
-            continue;
-          }
-          /* Empty CCP CR (no compression): ack cleanly without activating MPPE. */
-          uint8_t ackbuf[64];
-          size_t total_ack = prefix + 2u + (size_t)ccp_len;
-          if (total_ack <= sizeof(ackbuf) && total_ack <= (size_t)n) {
-            memcpy(ackbuf, in, total_ack);
-            ackbuf[prefix + 2u] = 2u;
-            if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
-              return -1;
-          }
-          continue;
-        }
-        ccp_required_by_peer = 1;
-        uint32_t exact_stateless = MPPE_BIT_STATELESS | MPPE_BIT_128;
-        uint32_t exact_stateful = MPPE_BIT_128;
-        if (peer_bits == exact_stateless || peer_bits == exact_stateful) {
-          uint8_t ackbuf[64];
-          size_t total_ack = prefix + 2u + (size_t)ccp_len;
-          if (total_ack <= sizeof(ackbuf) && total_ack <= (size_t)n) {
-            memcpy(ackbuf, in, total_ack);
-            ackbuf[prefix + 2u] = 2u;
-            if (ppp_transport_send(transport, ackbuf, total_ack) < 0)
-              return -1;
-            ccp_we_acked_peer = 1;
-            ccp_stateful = (peer_bits == exact_stateful) ? 1 : 0;
-            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: acked peer MPPE-128 CR id=%u mode=%s",
-                              (unsigned)ccp_rid, ccp_stateful ? "stateful" : "stateless");
-          }
-        } else if ((peer_bits & MPPE_BIT_128) != 0u) {
-          uint32_t narrowed = (peer_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128;
-          uint8_t nakbuf[32];
-          int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, narrowed, peer_ac);
-          if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
-            return -1;
-          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: nak peer MPPE CR id=%u bits=0x%08x -> 0x%08x",
-                            (unsigned)ccp_rid, peer_bits, narrowed);
-        } else {
-          if (++ccp_unsupported_naks > 3) {
-            tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                              "ppp ccp: peer offered unsupported MPPE bits=0x%08x (128-bit required)", peer_bits);
-            return PPP_NEGOTIATE_MPPE_FAILED;
-          }
-          uint8_t nakbuf[32];
-          int nlen = ccp_build_mppe_nak(nakbuf, sizeof(nakbuf), ccp_rid, MPPE_BIT_STATELESS | MPPE_BIT_128, peer_ac);
-          if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
-            return -1;
-        }
-      } else if (ccp_code == 2u && ccp_enabled && ccp_rid == ccp_id) {
-        ccp_peer_acked = 1;
-        ccp_required_by_peer = 1;
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: Configure-Ack id=%u", (unsigned)ccp_id);
-      } else if (ccp_code == 3u && ccp_enabled && ccp_rid == ccp_id) {
-        int has_mppe = 0;
-        uint32_t nak_bits = 0u;
-        if (ccp_parse_mppe_bits(ccp_msg, ccp_len, &has_mppe, &nak_bits, NULL) != 0 || !has_mppe ||
-            (nak_bits & MPPE_BIT_128) == 0u) {
-          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: peer NAK did not offer MPPE-128 bits=0x%08x",
-                            nak_bits);
-          return PPP_NEGOTIATE_MPPE_FAILED;
-        }
-        our_ccp_bits = (nak_bits & MPPE_BIT_STATELESS) | MPPE_BIT_128;
-        ccp_stateful = (our_ccp_bits & MPPE_BIT_STATELESS) == 0u ? 1 : 0;
-        ccp_id++;
-        ccp_plen = ccp_build_mppe_cr(ccp_pkt, sizeof(ccp_pkt), ccp_id, our_ccp_bits, peer_ac);
-        if (ccp_plen < 0 || ppp_transport_send(transport, ccp_pkt, (size_t)ccp_plen) < 0)
-          return -1;
-        last_ccp_send_ms = ppp_now_ms();
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: resend CR after NAK id=%u bits=0x%08x",
-                          (unsigned)ccp_id, our_ccp_bits);
-      } else if (ccp_code == 4u && ccp_enabled && ccp_rid == ccp_id) {
-        if (mppe_required_by_local) {
-          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: peer Configure-Reject for MPPE while MPPE is On");
-          tunnel_set_failure(0, 0, 0);
-          return PPP_NEGOTIATE_MPPE_FAILED;
-        }
-        ccp_rejected = 1;
-        ccp_required_by_peer = 0;
-        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: peer Configure-Reject for MPPE; using cleartext");
+        int hrc = ccp_handle_peer_cr(transport, &ccp, in, (size_t)n, prefix, ccp_msg, ccp_len);
+        if (hrc < 0)
+          return hrc;
+      } else if (ccp_code == 2u && ccp.enabled && ccp_rid == ccp.cr_id) {
+        (void)ccp_handle_peer_ack(&ccp, ccp_msg, ccp_len);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ccp: Configure-Ack id=%u rx_algo=%d", (unsigned)ccp.cr_id,
+                          ccp.rx_algo);
+      } else if ((ccp_code == 3u || ccp_code == 4u) && ccp.enabled && ccp_rid == ccp.cr_id) {
+        int hrc = ccp_handle_peer_nak_or_reject(transport, &ccp, ccp_code, ccp_msg, ccp_len, peer_ac);
+        if (hrc < 0)
+          return hrc;
       } else if (ccp_code == 5u) {
         uint8_t tack[16];
         size_t total_tack = prefix + 6u;
@@ -1805,20 +2640,20 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
           util_write_be16(tack + prefix + 4u, 4u);
           (void)ppp_transport_send(transport, tack, total_tack);
         }
-        if (mppe_required_by_local) {
-          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: peer sent CCP Terminate-Request while MPPE is On");
+        if (ccp.mppe_required) {
           tunnel_set_failure(0, 0, 0);
           return PPP_NEGOTIATE_MPPE_FAILED;
         }
+        if (ccp.sw_required) {
+          tunnel_set_failure(0, 0, 0);
+          return PPP_NEGOTIATE_COMPRESSION_FAILED;
+        }
       }
 
-      if (ccp_enabled && ccp_peer_acked && ccp_we_acked_peer && !ppp->mppe.enabled) {
-        if (ppp_mppe_init_client(&ppp->mppe, ppp->mschapv2_hash_hash, ppp->mschapv2_nt_response, ccp_stateful) != 0) {
-          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: failed initializing MPPE-128 cipher");
-          return PPP_NEGOTIATE_MPPE_FAILED;
-        }
-        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: MPPE-128 active mode=%s",
-                          ccp_stateful ? "stateful" : "stateless");
+      if (ccp.enabled && ccp.peer_acked && ccp.we_acked_peer && !ccp.activated) {
+        int arc = ccp_try_activate(&ccp, ppp);
+        if (arc < 0)
+          return arc;
         if (!got_ack) {
           if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
             return -1;
@@ -1828,7 +2663,6 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
       continue;
     }
     if (proto != PROTO_IPCP) {
-      /* LCP and unrelated protocols are expected while waiting; skip and continue. */
       if (proto == PROTO_LCP && len >= proto_len + 1u) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip LCP code=%u while awaiting Configure-Ack",
                           (unsigned)p[proto_len]);
@@ -1838,24 +2672,19 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
       continue;
     }
     ppp_log_rx_summary(p, len, "ipcp");
-    if (proto_len != 2u || len < 6u) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip unexpected protocol-field-len=%zu", proto_len);
+    if (proto_len != 2u || len < 6u)
       continue;
-    }
     uint8_t code = p[2];
     uint8_t rid = p[3];
     uint16_t ipcplen = util_read_be16(p + 4);
-    if (ipcplen < 4u || 2u + (size_t)ipcplen > len) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip invalid-length code=%u id=%u ipcplen=%u len=%zu",
-                        (unsigned)code, (unsigned)rid, (unsigned)ipcplen, len);
+    if (ipcplen < 4u || 2u + (size_t)ipcplen > len)
       continue;
-    }
     const uint8_t *ipcp_msg = p + 2u;
 
     if (code == 1) {
-      /* Peer Configure-Request: capture hints, send Configure-Ack, maybe re-send our current request. */
-      int reply_rc =
-          ppp_ipcp_reply_peer_cr(transport, ppp, in, (size_t)n, p, len, &ipcp_peer_framing_seen, &ipcp_out_include_ac);
+      int reply_rc = ppp_ipcp_reply_peer_cr(transport, ppp, in, (size_t)n, p, len, &ipcp_peer_framing_seen,
+                                            &ipcp_out_include_ac, allow_vj, &vj_tx_ok, &tx_vj_max_slot,
+                                            &tx_vj_comp_slot);
       if (reply_rc < 0)
         return -1;
       if (reply_rc == 0)
@@ -1872,11 +2701,9 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
     }
 
     if (code == 2 && rid == id) {
-      /* Our Configure-Ack: commit negotiated addressing and DNS values. */
       if (ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_IP_ADDRESS, ppp->local_ip) != 0) {
         memcpy(ppp->local_ip, req_ip, 4);
       }
-      /* Compatibility fallback for peers that acknowledge but leave local IP unset/zero. */
       if (ipcp_ipv4_is_zero(ppp->local_ip)) {
         ppp->local_ip[0] = 10;
         ppp->local_ip[1] = 0;
@@ -1888,104 +2715,99 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
           ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_PRIMARY_DNS, ppp->primary_dns) != 0) {
         memcpy(ppp->primary_dns, req_primary_dns, 4);
       }
-      if (!ipcp_ipv4_is_zero(ppp->primary_dns)) {
+      if (!ipcp_ipv4_is_zero(ppp->primary_dns))
         ppp->have_primary_dns = 1;
-      }
       if (include_secondary_dns_opt &&
           ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_SECONDARY_DNS, ppp->secondary_dns) != 0) {
         memcpy(ppp->secondary_dns, req_secondary_dns, 4);
       }
-      if (!ipcp_ipv4_is_zero(ppp->secondary_dns)) {
+      if (!ipcp_ipv4_is_zero(ppp->secondary_dns))
         ppp->have_secondary_dns = 1;
+      if (include_vj_opt &&
+          ppp_ipcp_parse_vj(ipcp_msg, ipcplen, &rx_vj_max_slot, &rx_vj_comp_slot) == 0) {
+        vj_rx_ok = 1;
+      } else {
+        vj_rx_ok = 0;
       }
       tunnel_engine_log(
           ANDROID_LOG_DEBUG, LOG_TAG,
-          "ppp ipcp: Configure-Ack id=%u local=%u.%u.%u.%u primary_dns=%u.%u.%u.%u secondary_dns=%u.%u.%u.%u",
+          "ppp ipcp: Configure-Ack id=%u local=%u.%u.%u.%u vj_rx=%d vj_tx=%d primary_dns=%u.%u.%u.%u "
+          "secondary_dns=%u.%u.%u.%u",
           (unsigned)id, (unsigned)ppp->local_ip[0], (unsigned)ppp->local_ip[1], (unsigned)ppp->local_ip[2],
-          (unsigned)ppp->local_ip[3], (unsigned)ppp->primary_dns[0], (unsigned)ppp->primary_dns[1],
-          (unsigned)ppp->primary_dns[2], (unsigned)ppp->primary_dns[3], (unsigned)ppp->secondary_dns[0],
-          (unsigned)ppp->secondary_dns[1], (unsigned)ppp->secondary_dns[2], (unsigned)ppp->secondary_dns[3]);
+          (unsigned)ppp->local_ip[3], vj_rx_ok, vj_tx_ok, (unsigned)ppp->primary_dns[0],
+          (unsigned)ppp->primary_dns[1], (unsigned)ppp->primary_dns[2], (unsigned)ppp->primary_dns[3],
+          (unsigned)ppp->secondary_dns[0], (unsigned)ppp->secondary_dns[1], (unsigned)ppp->secondary_dns[2],
+          (unsigned)ppp->secondary_dns[3]);
       got_ack = 1;
       ipcp_acked_ms = ppp_now_ms();
       continue;
     }
-    if (code == 2) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip unexpected Configure-Ack id=%u want=%u",
-                        (unsigned)rid, (unsigned)id);
+    if (code == 2)
       continue;
-    }
 
     if (code == 3 && rid == id) {
-      /* Configure-Nak: adopt peer-suggested values and resend next Configure-Request. */
-      if (ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_IP_ADDRESS, req_ip) == 0) {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: Configure-Nak id=%u suggested=%u.%u.%u.%u",
-                          (unsigned)rid, (unsigned)req_ip[0], (unsigned)req_ip[1], (unsigned)req_ip[2],
-                          (unsigned)req_ip[3]);
-      }
-      if (ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_PRIMARY_DNS, req_primary_dns) == 0) {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: Configure-Nak id=%u primary_dns=%u.%u.%u.%u",
-                          (unsigned)rid, (unsigned)req_primary_dns[0], (unsigned)req_primary_dns[1],
-                          (unsigned)req_primary_dns[2], (unsigned)req_primary_dns[3]);
-      }
-      if (ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_SECONDARY_DNS, req_secondary_dns) == 0) {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: Configure-Nak id=%u secondary_dns=%u.%u.%u.%u",
-                          (unsigned)rid, (unsigned)req_secondary_dns[0], (unsigned)req_secondary_dns[1],
-                          (unsigned)req_secondary_dns[2], (unsigned)req_secondary_dns[3]);
+      (void)ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_IP_ADDRESS, req_ip);
+      (void)ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_PRIMARY_DNS, req_primary_dns);
+      (void)ppp_ipcp_opts_first_ipv4_option(ipcp_msg, ipcplen, IPCP_OPT_SECONDARY_DNS, req_secondary_dns);
+      if (include_vj_opt) {
+        uint8_t nak_max = 0u;
+        int nak_comp = 0;
+        if (ppp_ipcp_parse_vj(ipcp_msg, ipcplen, &nak_max, &nak_comp) == 0) {
+          rx_vj_max_slot = nak_max;
+          rx_vj_comp_slot = nak_comp;
+        }
       }
       id++;
-      plen = ppp_ipcp_build_cr(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
-                               include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt);
-      if (plen < 0)
-        return -1;
-      if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
+      plen = ppp_ipcp_build_cr_ex(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
+                                  include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt,
+                                  include_vj_opt, rx_vj_max_slot, rx_vj_comp_slot);
+      if (plen < 0 || ppp_transport_send(transport, pkt, (size_t)plen) < 0)
         return -1;
       last_cr_send_ms = ppp_now_ms();
       continue;
     }
-    if (code == 3) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip unexpected Configure-Nak id=%u want=%u",
-                        (unsigned)rid, (unsigned)id);
+    if (code == 3)
       continue;
-    }
 
     if (code == 4 && rid == id) {
-      /* Configure-Reject: disable rejected options and resend with next id. */
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipcp: Configure-Reject id=%u", (unsigned)rid);
       ipcp_apply_conf_reject_opts(ipcp_msg, ipcplen, &include_ip_opt, &include_primary_dns_opt,
-                                  &include_secondary_dns_opt);
+                                  &include_secondary_dns_opt, &include_vj_opt);
       id++;
-      plen = ppp_ipcp_build_cr(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
-                               include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt);
-      if (plen < 0)
-        return -1;
-      if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
+      plen = ppp_ipcp_build_cr_ex(pkt, sizeof(pkt), id, req_ip, ipcp_out_include_ac, include_ip_opt, req_primary_dns,
+                                  include_primary_dns_opt, req_secondary_dns, include_secondary_dns_opt,
+                                  include_vj_opt, rx_vj_max_slot, rx_vj_comp_slot);
+      if (plen < 0 || ppp_transport_send(transport, pkt, (size_t)plen) < 0)
         return -1;
       last_cr_send_ms = ppp_now_ms();
       continue;
     }
-    if (code == 4) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip unexpected Configure-Reject id=%u want=%u",
-                        (unsigned)rid, (unsigned)id);
-      continue;
-    }
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: skip unsupported code=%u id=%u", (unsigned)code,
-                      (unsigned)rid);
   }
 
-  if ((ccp_required_by_peer || mppe_required_by_local) && !ppp->mppe.enabled) {
+  if ((ccp.peer_required_ccp || ccp.mppe_required) && ccp.allow_mppe && (ppp == NULL || !ppp->mppe.enabled)) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: MPPE negotiation did not complete");
     tunnel_set_failure(0, 0, 0);
     return PPP_NEGOTIATE_MPPE_FAILED;
   }
+  if (ccp.sw_required && !ccp_sw_active(&ccp, ppp)) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ccp: software compression negotiation did not complete");
+    tunnel_set_failure(0, 0, 0);
+    return PPP_NEGOTIATE_COMPRESSION_FAILED;
+  }
   if (!got_ack || !peer_cr_acked) {
-    /* IPCP did not converge both directions within retry budget. */
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ipcp: timeout (got_ack=%d peer_cr_acked=%d)", got_ack,
                       peer_cr_acked);
-    if (mppe_forbidden_by_local && peer_requested_mppe) {
+    if (ccp.mppe_forbidden && ccp.peer_requested_mppe) {
       tunnel_set_failure(0, 0, 0);
       return PPP_NEGOTIATE_MPPE_REQUIRED_BY_PEER;
     }
     return -1;
+  }
+  if (ppp != NULL && (vj_tx_ok || vj_rx_ok)) {
+    if (ppp_vj_init(&ppp->vj, vj_tx_ok, tx_vj_max_slot, tx_vj_comp_slot, vj_rx_ok, rx_vj_max_slot, rx_vj_comp_slot) !=
+        0) {
+      return -1;
+    }
   }
   return 0;
 }
@@ -2005,9 +2827,17 @@ void ppp_session_clear_secrets(ppp_session_t *ppp) {
   if (ppp == NULL)
     return;
   ppp_mppe_zero(&ppp->mppe);
+  ppp_comp_free(&ppp->comp);
+  ppp_comp_free(&ppp->comp_rx);
+  ppp_vj_free(&ppp->vj);
+  ppp_mp_free(&ppp->mp);
   mbedtls_platform_zeroize(ppp->mschapv2_hash_hash, sizeof(ppp->mschapv2_hash_hash));
   mbedtls_platform_zeroize(ppp->mschapv2_nt_response, sizeof(ppp->mschapv2_nt_response));
   ppp->mppe_keys_ready = 0;
+  ppp->ccp_algo = 0;
+  ppp->ccp_rx_algo = 0;
+  ppp->mppe_with_mppc = 0;
+  ppp->comp_rx_separate = 0;
 }
 
 int ppp_negotiate_over_transport(ppp_transport_t *transport, const char *user, const char *password, int tun_mtu,
@@ -2017,30 +2847,37 @@ int ppp_negotiate_over_transport(ppp_transport_t *transport, const char *user, c
   memset(ppp, 0, sizeof(*ppp));
   ppp->link_mtu_manual = tun_mtu > 0 ? 1 : 0;
   ppp->link_mtu = ppp_sanitize_link_mtu(tun_mtu);
+  ppp->peer_mru = ppp->link_mtu;
   ppp->tcp_mss = ppp_tcp_mss_for_link_mtu(ppp->link_mtu);
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp negotiate: start link_mtu=%u advertised_mru=%u tcp_mss=%u mppe=%d",
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                    "ppp negotiate: start link_mtu=%u advertised_mru=%u tcp_mss=%u mppe=%d lcp_ext=%d sw_comp=%d ml=%d",
                     (unsigned)ppp->link_mtu, (unsigned)ppp->link_mtu, (unsigned)ppp->tcp_mss,
-                    transport->enable_mppe ? 1 : 0);
+                    transport->enable_mppe ? 1 : 0, transport->lcp_ext_mode, transport->sw_compression_mode,
+                    transport->multilink_mode);
   ppp_auth_kind_t auth = PPP_AUTH_PAP;
   int lcp_rc = ppp_lcp_negotiate_transport(transport, &auth, ppp);
   if (lcp_rc != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp negotiate: failed during LCP rc=%d", lcp_rc);
+    ppp_session_clear_secrets(ppp);
     return lcp_rc;
   }
 
   if (auth == PPP_AUTH_MSCHAPV2) {
     if (ppp_auth_mschapv2_transport(transport, user, password, ppp) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp negotiate: auth failure method=mschapv2");
+      ppp_session_clear_secrets(ppp);
       return -1;
     }
   } else if (auth == PPP_AUTH_CHAP_MD5) {
     if (ppp_auth_chap_md5_transport(transport, user, password) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp negotiate: auth failure method=chap-md5");
+      ppp_session_clear_secrets(ppp);
       return -1;
     }
   } else {
     if (ppp_auth_pap_transport(transport, user, password) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp negotiate: auth failure method=pap");
+      ppp_session_clear_secrets(ppp);
       return -1;
     }
   }
@@ -2049,6 +2886,7 @@ int ppp_negotiate_over_transport(ppp_transport_t *transport, const char *user, c
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                       "ppp negotiate: MPPE is On but MS-CHAPv2 keys are unavailable (auth=%s)", ppp_auth_name(auth));
     tunnel_set_failure(0, 0, 0);
+    ppp_session_clear_secrets(ppp);
     return PPP_NEGOTIATE_MPPE_FAILED;
   }
 
@@ -2066,15 +2904,39 @@ int ppp_negotiate_over_transport(ppp_transport_t *transport, const char *user, c
   return 0;
 }
 
-int ppp_negotiate(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *l2tp,
-                  const char *user, const char *password, int tun_mtu, int auth_policy, ppp_session_t *ppp) {
+int ppp_negotiate_with_policies(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
+                                l2tp_session_t *l2tp, const char *user, const char *password, int tun_mtu,
+                                int auth_policy, int lcp_ext_mode, int sw_compression_mode, int multilink_mode,
+                                ppp_session_t *ppp) {
   ppp_l2tp_ctx_t ctx;
   ppp_transport_t transport;
-  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, auth_policy);
+  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, auth_policy, lcp_ext_mode,
+                          sw_compression_mode, multilink_mode);
   int rc = ppp_negotiate_over_transport(&transport, user, password, tun_mtu, ppp);
   if (l2tp != NULL)
     l2tp->lcp_opened = transport.lcp_opened;
   return rc;
+}
+
+int ppp_negotiate(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *l2tp,
+                  const char *user, const char *password, int tun_mtu, int auth_policy, ppp_session_t *ppp) {
+  return ppp_negotiate_with_policies(esp_fd, esp, peer, peer_len, l2tp, user, password, tun_mtu, auth_policy,
+                                     TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO, ppp);
+}
+
+typedef struct {
+  ppp_transport_t *transport;
+  const ppp_session_t *ppp;
+} ppp_mp_tx_emit_ctx_t;
+
+static int ppp_mp_emit_link_frame(void *ctx, const uint8_t *mp_payload, size_t mp_payload_len) {
+  const ppp_mp_tx_emit_ctx_t *emit_ctx = (const ppp_mp_tx_emit_ctx_t *)ctx;
+  uint8_t frame[4096];
+  size_t prefix = ppp_session_frame_prefix(frame, sizeof(frame), PROTO_MP, emit_ctx->ppp);
+  if (prefix == 0u || mp_payload_len > sizeof(frame) - prefix)
+    return -1;
+  memcpy(frame + prefix, mp_payload, mp_payload_len);
+  return ppp_transport_send(emit_ctx->transport, frame, prefix + mp_payload_len) < 0 ? -1 : 0;
 }
 
 int ppp_encapsulate_and_send_over_transport(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *ip_packet,
@@ -2111,32 +2973,96 @@ int ppp_encapsulate_and_send_over_transport(ppp_transport_t *transport, ppp_sess
   uint8_t fixed_proto = 0u;
   (void)ppp_fix_tun_ipv4_checksums(ip_copy, len, &fixed_proto);
 
-  uint8_t buf[4096];
-  if (ppp != NULL && ppp->mppe.enabled) {
-    uint8_t plain[4010];
-    util_write_be16(plain, PROTO_IP);
-    memcpy(plain + 2u, ip_copy, len);
-    size_t prefix = ppp_session_frame_prefix(buf, sizeof(buf), PROTO_MPPE_DATA, ppp);
-    if (prefix == 0u)
+  /* Stage 1: optional Van Jacobson TCP/IP header compression (RFC 1144). */
+  uint16_t net_proto = PROTO_IP;
+  const uint8_t *net_payload = ip_copy;
+  size_t net_len = len;
+  uint8_t vj_buf[4010];
+  if (ppp != NULL && ppp->vj.tx_enabled) {
+    if (ppp_vj_compress(&ppp->vj, ip_copy, len, vj_buf, sizeof(vj_buf), &net_proto, &net_len) != 0)
       return -1;
-    int elen = ppp_mppe_encrypt(&ppp->mppe, plain, 2u + len, buf + prefix, sizeof(buf) - prefix);
-    if (elen <= 0)
-      return -1;
-    return ppp_transport_send(transport, buf, prefix + (size_t)elen);
+    net_payload = vj_buf;
   }
 
-  size_t prefix = ppp_session_frame_prefix(buf, sizeof(buf), PROTO_IP, ppp);
-  if (prefix == 0u || len + prefix > sizeof(buf))
+  /* Stage 2: optional CCP compression and/or MPPE encryption (0x00FD). */
+  uint8_t inner_pkt[4020];
+  if (2u + net_len > sizeof(inner_pkt))
     return -1;
-  memcpy(buf + prefix, ip_copy, len);
-  return ppp_transport_send(transport, buf, len + prefix);
+  util_write_be16(inner_pkt, net_proto);
+  memcpy(inner_pkt + 2u, net_payload, net_len);
+  size_t inner_len = 2u + net_len;
+
+  uint16_t outer_proto = net_proto;
+  const uint8_t *outer_payload = net_payload;
+  size_t outer_len = net_len;
+  uint8_t ccp_buf[4200];
+
+  if (ppp != NULL && ppp->mppe.enabled && ppp->mppe_with_mppc && ppp->comp.enabled) {
+    if (ppp->mppe.stateful && (ppp->mppe.tx_reset_pending || (ppp->mppe.tx_ccount & 0xffu) == 0xffu))
+      ppp_comp_note_tx_reset(&ppp->comp);
+    uint8_t comp_body[4100];
+    uint8_t mppc_flags = 0u;
+    uint16_t mppc_ccount = 0u;
+    int clen = ppp_comp_mppc_compress_body(&ppp->comp, inner_pkt, inner_len, comp_body, sizeof(comp_body), &mppc_flags,
+                                           &mppc_ccount);
+    if (clen <= 0)
+      return -1;
+    int elen = ppp_mppe_encrypt_with_flags(&ppp->mppe, mppc_flags, comp_body, (size_t)clen, ccp_buf, sizeof(ccp_buf),
+                                           NULL, NULL);
+    if (elen <= 0)
+      return -1;
+    outer_proto = PROTO_MPPE_DATA;
+    outer_payload = ccp_buf;
+    outer_len = (size_t)elen;
+  } else if (ppp != NULL && ppp->mppe.enabled) {
+    int elen = ppp_mppe_encrypt(&ppp->mppe, inner_pkt, inner_len, ccp_buf, sizeof(ccp_buf));
+    if (elen <= 0)
+      return -1;
+    outer_proto = PROTO_MPPE_DATA;
+    outer_payload = ccp_buf;
+    outer_len = (size_t)elen;
+  } else if (ppp != NULL && ppp->ccp_algo != PPP_COMP_ALGO_NONE && ppp->comp.enabled) {
+    int send_comp = 0;
+    int clen = ppp_comp_compress(&ppp->comp, inner_pkt, inner_len, ccp_buf, sizeof(ccp_buf), &send_comp);
+    if (clen < 0)
+      return -1;
+    if (send_comp) {
+      outer_proto = PROTO_MPPE_DATA;
+      outer_payload = ccp_buf;
+      outer_len = (size_t)clen;
+    }
+  }
+
+  /* Stage 3: optional RFC 1990 Multilink encapsulation and fragmentation (0x003D). */
+  if (ppp != NULL && ppp->mp.tx_enabled) {
+    uint8_t mp_bundle[4220];
+    if (2u + outer_len > sizeof(mp_bundle))
+      return -1;
+    util_write_be16(mp_bundle, outer_proto);
+    memcpy(mp_bundle + 2u, outer_payload, outer_len);
+    size_t max_link_payload = (ppp->peer_mru >= 64u) ? ppp->peer_mru : 1500u;
+    ppp_mp_tx_emit_ctx_t emit_ctx = {.transport = transport, .ppp = ppp};
+    return ppp_mp_fragment_send(&ppp->mp, mp_bundle, 2u + outer_len, max_link_payload, ppp_mp_emit_link_frame,
+                                &emit_ctx) < 0
+               ? -1
+               : 0;
+  }
+
+  uint8_t buf[4300];
+  size_t prefix = ppp_session_frame_prefix(buf, sizeof(buf), outer_proto, ppp);
+  if (prefix == 0u || outer_len > sizeof(buf) - prefix)
+    return -1;
+  memcpy(buf + prefix, outer_payload, outer_len);
+  return ppp_transport_send(transport, buf, prefix + outer_len);
 }
 
 int ppp_encapsulate_and_send(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                              l2tp_session_t *l2tp, ppp_session_t *ppp, const uint8_t *ip_packet, size_t len) {
   ppp_l2tp_ctx_t ctx;
   ppp_transport_t transport;
-  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO);
+  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO,
+                          ppp != NULL ? ppp->lcp_ext_mode : TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO,
+                          TUNNEL_PPP_POLICY_AUTO);
   return ppp_encapsulate_and_send_over_transport(&transport, ppp, ip_packet, len);
 }
 
@@ -2179,8 +3105,9 @@ static int ppp_send_lcp_echo_reply_transport(ppp_transport_t *transport, ppp_ses
   if (transport == NULL)
     return -1;
   uint8_t buf[256];
-  int total = ppp_build_lcp_echo_reply_frame(buf, sizeof(buf), req_lcp, req_len, ppp != NULL && ppp->lcp_acfc,
-                                             ppp != NULL && ppp->lcp_pfc);
+  uint32_t magic = (ppp != NULL && ppp->lcp_magic_negotiated) ? ppp->local_magic : 0u;
+  int total = ppp_build_lcp_echo_reply_frame_with_magic(buf, sizeof(buf), req_lcp, req_len, magic,
+                                                        ppp != NULL && ppp->lcp_acfc, ppp != NULL && ppp->lcp_pfc);
   if (total <= 0)
     return -1;
   return ppp_transport_send(transport, buf, (size_t)total);
@@ -2211,8 +3138,8 @@ int ppp_send_lcp_echo_request_over_transport(ppp_transport_t *transport, ppp_ses
   buf[ppp_prefix + 0u] = (uint8_t)LCP_CODE_ECHO_REQUEST;
   buf[ppp_prefix + 1u] = id;
   util_write_be16(buf + ppp_prefix + 2u, 8u);
-  /* We never negotiated Magic-Number, so request magic stays zero per RFC 1661 section 5.8. */
-  util_write_be32(buf + ppp_prefix + 4u, 0u);
+  uint32_t magic = (ppp != NULL && ppp->lcp_magic_negotiated) ? ppp->local_magic : 0u;
+  util_write_be32(buf + ppp_prefix + 4u, magic);
   return ppp_transport_send(transport, buf, ppp_prefix + 8u);
 }
 
@@ -2224,7 +3151,9 @@ int ppp_send_lcp_echo_request(int esp_fd, esp_keys_t *esp, const struct sockaddr
   }
   ppp_l2tp_ctx_t ctx;
   ppp_transport_t transport;
-  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO);
+  ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO,
+                          ppp != NULL ? ppp->lcp_ext_mode : TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO,
+                          TUNNEL_PPP_POLICY_AUTO);
   return ppp_send_lcp_echo_request_over_transport(&transport, ppp, id);
 }
 
@@ -2256,8 +3185,29 @@ static int ppp_deliver_ipv4_payload(const uint8_t *p, size_t len, packet_endpoin
   return 0;
 }
 
-int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *frame,
-                                          size_t len, packet_endpoint_t *endpoint) {
+static ppp_comp_state_t *ppp_session_rx_comp(ppp_session_t *ppp) {
+  if (ppp == NULL)
+    return NULL;
+  return ppp->comp_rx_separate ? &ppp->comp_rx : &ppp->comp;
+}
+
+static int ppp_deliver_network_inner(ppp_session_t *ppp, uint16_t proto, const uint8_t *payload, size_t payload_len,
+                                     packet_endpoint_t *endpoint) {
+  if (proto == PROTO_IP)
+    return ppp_deliver_ipv4_payload(payload, payload_len, endpoint);
+  if (proto == PROTO_VJ_COMP || proto == PROTO_VJ_UNCOMP) {
+    if (ppp == NULL || !ppp->vj.rx_enabled)
+      return 0;
+    uint8_t ip_out[4096];
+    size_t ip_len = 0u;
+    if (ppp_vj_decompress(&ppp->vj, proto, payload, payload_len, ip_out, sizeof(ip_out), &ip_len) == 0)
+      return ppp_deliver_ipv4_payload(ip_out, ip_len, endpoint);
+  }
+  return 0;
+}
+
+static int ppp_dispatch_ppp_frame_internal(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *frame,
+                                           size_t len, packet_endpoint_t *endpoint, int allow_mp) {
   if (len < 2)
     return -1;
   const uint8_t log_b0 = frame[0];
@@ -2275,46 +3225,126 @@ int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_sessio
   p += proto_len;
   len -= proto_len;
 
-  /* 0x00fd: MPPE-encrypted PPP frame -> decrypt then dispatch inner IPv4. */
+  /* 0x003d: RFC 1990 Multilink Protocol fragment -> reassemble then dispatch reconstructed bundle frame. */
+  if (proto == PROTO_MP) {
+    if (!allow_mp || ppp == NULL || !ppp->mp.rx_enabled)
+      return 0;
+    uint8_t reassembled[4200];
+    size_t reasm_len = 0u;
+    int rrc = ppp_mp_reassemble(&ppp->mp, p, len, reassembled, sizeof(reassembled), &reasm_len);
+    if (rrc == 1 && reasm_len >= 2u) {
+      return ppp_dispatch_ppp_frame_internal(transport, ppp, reassembled, reasm_len, endpoint, 0);
+    }
+    return 0;
+  }
+
+  /* 0x00fd: MPPE/CCP encrypted and/or compressed PPP frame -> decrypt/decompress then deliver inner IPv4/VJ. */
   if (proto == PROTO_MPPE_DATA) {
-    if (ppp == NULL || !ppp->mppe.enabled)
+    ppp_comp_state_t *rx_comp = ppp_session_rx_comp(ppp);
+    if (ppp == NULL)
       return 0;
-    uint8_t decrypted[4096];
-    size_t dec_len = 0u;
-    int drc = ppp_mppe_decrypt(&ppp->mppe, p, len, decrypted, sizeof(decrypted), &dec_len);
-    if (drc == PPP_MPPE_DECRYPT_NEED_RESET) {
-      if (transport != NULL) {
-        uint8_t rid = ++ppp->mppe.ccp_reset_id;
-        (void)ppp_send_ccp_reset_transport(transport, ppp, CCP_CODE_RESET_REQUEST, rid);
+    if (ppp->mppe.enabled) {
+      uint8_t decrypted[4200];
+      size_t dec_len = 0u;
+      uint8_t wire_flags = 0u;
+      uint16_t wire_ccount = 0u;
+      int drc = ppp_mppe_decrypt_with_flags(&ppp->mppe, p, len, decrypted, sizeof(decrypted), &dec_len, &wire_flags,
+                                            &wire_ccount);
+      if (drc == PPP_MPPE_DECRYPT_NEED_RESET) {
+        ppp_vj_note_rx_error(&ppp->vj);
+        if (transport != NULL) {
+          uint8_t rid = ++ppp->mppe.ccp_reset_id;
+          (void)ppp_send_ccp_reset_transport(transport, ppp, CCP_CODE_RESET_REQUEST, rid);
+        }
+        return 0;
       }
-      return 0;
+      if (drc != PPP_MPPE_DECRYPT_OK || dec_len == 0u)
+        return 0;
+
+      const uint8_t *inner = decrypted;
+      size_t inner_len = dec_len;
+      uint8_t decomp[4200];
+      if (ppp->mppe_with_mppc && rx_comp != NULL && rx_comp->enabled) {
+        size_t out_len = 0u;
+        int crc = ppp_comp_mppc_decompress_body(rx_comp, wire_flags, wire_ccount, decrypted, dec_len, decomp,
+                                                sizeof(decomp), &out_len);
+        if (crc == PPP_COMP_NEED_RESET) {
+          ppp_vj_note_rx_error(&ppp->vj);
+          if (transport != NULL) {
+            uint8_t rid = ++ppp->mppe.ccp_reset_id;
+            (void)ppp_send_ccp_reset_transport(transport, ppp, CCP_CODE_RESET_REQUEST, rid);
+          }
+          return 0;
+        }
+        if (crc != PPP_COMP_OK || out_len < 2u)
+          return 0;
+        inner = decomp;
+        inner_len = out_len;
+      }
+      uint16_t inner_proto = 0u;
+      size_t inner_plen = 0u;
+      if (ppp_read_protocol(inner, inner_len, &inner_proto, &inner_plen) != 0 || inner_len < inner_plen)
+        return 0;
+      return ppp_deliver_network_inner(ppp, inner_proto, inner + inner_plen, inner_len - inner_plen, endpoint);
     }
-    if (drc != PPP_MPPE_DECRYPT_OK || dec_len < 2u)
-      return 0;
-    uint16_t inner_proto = 0u;
-    size_t inner_plen = 0u;
-    if (ppp_read_protocol(decrypted, dec_len, &inner_proto, &inner_plen) != 0 || dec_len < inner_plen)
-      return 0;
-    if (inner_proto == PROTO_IP)
-      return ppp_deliver_ipv4_payload(decrypted + inner_plen, dec_len - inner_plen, endpoint);
+
+    if (rx_comp != NULL && rx_comp->enabled) {
+      uint8_t decomp[4200];
+      size_t out_len = 0u;
+      int crc = ppp_comp_decompress(rx_comp, p, len, decomp, sizeof(decomp), &out_len);
+      if (crc == PPP_COMP_NEED_RESET) {
+        ppp_vj_note_rx_error(&ppp->vj);
+        if (transport != NULL) {
+          uint8_t rid = ++rx_comp->ccp_reset_id;
+          (void)ppp_send_ccp_reset_transport(transport, ppp, CCP_CODE_RESET_REQUEST, rid);
+        }
+        return 0;
+      }
+      if (crc != PPP_COMP_OK || out_len < 2u)
+        return 0;
+      uint16_t inner_proto = 0u;
+      size_t inner_plen = 0u;
+      if (ppp_read_protocol(decomp, out_len, &inner_proto, &inner_plen) != 0 || out_len < inner_plen)
+        return 0;
+      return ppp_deliver_network_inner(ppp, inner_proto, decomp + inner_plen, out_len - inner_plen, endpoint);
+    }
     return 0;
   }
 
-  /* 0x80fd: runtime CCP Reset-Request / Reset-Ack for stateful MPPE resync. */
+  /* 0x80fd: runtime CCP Reset-Request / Reset-Ack for stateful MPPE and CCP compression resync. */
   if (proto == PROTO_CCP) {
-    if (len >= 4u && p[0] == CCP_CODE_RESET_REQUEST && ppp != NULL && ppp->mppe.enabled) {
-      ppp_mppe_note_tx_reset(&ppp->mppe);
-      if (transport != NULL)
+    if (len >= 4u && p[0] == CCP_CODE_RESET_REQUEST && ppp != NULL) {
+      int ack_reset = 0;
+      if (ppp->mppe.enabled) {
+        ppp_mppe_note_tx_reset(&ppp->mppe);
+        ack_reset = 1;
+      }
+      if (ppp->comp.enabled) {
+        ppp_comp_note_tx_reset(&ppp->comp);
+        ack_reset = 1;
+      }
+      if (ack_reset && transport != NULL)
         (void)ppp_send_ccp_reset_transport(transport, ppp, CCP_CODE_RESET_ACK, p[1]);
+    } else if (len >= 4u && p[0] == CCP_CODE_RESET_ACK && ppp != NULL) {
+      ppp_comp_note_rx_reset(ppp_session_rx_comp(ppp));
     }
     return 0;
   }
 
-  /* 0x0021: deliver IPv4 datagram to TUN (or proxy endpoint) only when MPPE is not active. */
-  if (proto == PROTO_IP) {
+  /* 0x0021 / 0x002d / 0x002f: cleartext IPv4 or VJ frames (forbidden while MPPE is active). */
+  if (proto == PROTO_IP || proto == PROTO_VJ_COMP || proto == PROTO_VJ_UNCOMP) {
     if (ppp != NULL && ppp->mppe.enabled)
       return 0;
-    return ppp_deliver_ipv4_payload(p, len, endpoint);
+    ppp_comp_state_t *rx_comp = ppp_session_rx_comp(ppp);
+    if (rx_comp != NULL && rx_comp->enabled &&
+        (rx_comp->algo == PPP_COMP_ALGO_DEFLATE || rx_comp->algo == PPP_COMP_ALGO_BSD) && len <= 4100u) {
+      uint8_t raw_inner[4104];
+      util_write_be16(raw_inner, proto);
+      if (len > 0u)
+        memcpy(raw_inner + 2u, p, len);
+      (void)ppp_comp_note_rx_uncompressed(rx_comp, raw_inner, 2u + len);
+    }
+    return ppp_deliver_network_inner(ppp, proto, p, len, endpoint);
   }
   /* 0x8057: IPv6CP not supported; signal with LCP Protocol-Reject. */
   if (proto == PROTO_IPV6CP) {
@@ -2329,15 +3359,29 @@ int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_sessio
     }
     return 0;
   }
-  /* 0xc021: post-negotiation LCP (Echo-Request / Echo-Reply keepalives). */
+  /* 0xc021: post-negotiation LCP (Echo-Request/Reply, Identification/Time-Remaining, Code-Reject). */
   if (proto == PROTO_LCP) {
-    if (len >= 4 && p[0] == (uint8_t)LCP_CODE_ECHO_REPLY) {
+    if (len >= 4 && (p[0] == (uint8_t)LCP_CODE_ECHO_REPLY || p[0] == (uint8_t)LCP_CODE_CODE_REJECT)) {
       return 0;
     }
     if (len >= 4 && p[0] == (uint8_t)LCP_CODE_ECHO_REQUEST && transport != NULL) {
       if (ppp_send_lcp_echo_reply_transport(transport, ppp, p, len) >= 0)
         return 0;
       return -1;
+    }
+    if (len >= 4 && (p[0] == (uint8_t)LCP_CODE_IDENTIFICATION || p[0] == (uint8_t)LCP_CODE_TIME_REMAINING)) {
+      int ext_off = (ppp != NULL && ppp->lcp_ext_mode == TUNNEL_PPP_POLICY_OFF) ||
+                    (transport != NULL && transport->lcp_ext_mode == TUNNEL_PPP_POLICY_OFF);
+      if (ext_off && transport != NULL) {
+        static uint8_t s_dp_crej_id;
+        uint8_t crej[256];
+        uint8_t cid = ++s_dp_crej_id;
+        int cl = ppp_lcp_build_code_reject_frame(crej, sizeof(crej), cid, p, len, ppp != NULL && ppp->lcp_acfc,
+                                                 ppp != NULL && ppp->lcp_pfc);
+        if (cl > 0)
+          (void)ppp_transport_send(transport, crej, (size_t)cl);
+      }
+      return 0;
     }
     static time_t s_last_lcp_dataplane_warn;
     time_t now_lcp = time(NULL);
@@ -2352,7 +3396,9 @@ int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_sessio
   /* 0x8021: late peer IPCP Configure-Request on dataplane -> ACK so peer opens IPCP instead of blackholing. */
   if (proto == PROTO_IPCP) {
     if (proto_len == 2u && len >= 4u && p[0] == 1u && transport != NULL) {
-      if (ppp_ipcp_reply_peer_cr(transport, ppp, frame, log_frame_len, p - proto_len, len + proto_len, NULL, NULL) < 0)
+      int allow_vj = (transport->sw_compression_mode != TUNNEL_PPP_POLICY_OFF) ? 1 : 0;
+      if (ppp_ipcp_reply_peer_cr(transport, ppp, frame, log_frame_len, p - proto_len, len + proto_len, NULL, NULL,
+                                 allow_vj, NULL, NULL, NULL) < 0)
         return -1;
     }
     return 0;
@@ -2369,6 +3415,11 @@ int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_sessio
   return 0;
 }
 
+int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *frame,
+                                          size_t len, packet_endpoint_t *endpoint) {
+  return ppp_dispatch_ppp_frame_internal(transport, ppp, frame, len, endpoint, 1);
+}
+
 int ppp_dispatch_ppp_frame(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                            l2tp_session_t *l2tp, ppp_session_t *ppp, const uint8_t *frame, size_t len,
                            packet_endpoint_t *endpoint) {
@@ -2376,7 +3427,9 @@ int ppp_dispatch_ppp_frame(int esp_fd, esp_keys_t *esp, const struct sockaddr *p
   ppp_transport_t transport;
   ppp_transport_t *transport_ptr = NULL;
   if (esp != NULL && peer != NULL && l2tp != NULL) {
-    ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO);
+    ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO,
+                            ppp != NULL ? ppp->lcp_ext_mode : TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO,
+                            TUNNEL_PPP_POLICY_AUTO);
     transport_ptr = &transport;
   }
   return ppp_dispatch_ppp_frame_over_transport(transport_ptr, ppp, frame, len, endpoint);

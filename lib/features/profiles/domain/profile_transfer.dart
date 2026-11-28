@@ -13,6 +13,9 @@ enum ProfileTransferErrorCode {
   unsupportedProtocol,
   unsupportedPppAuth,
   unsupportedMppe,
+  unsupportedLcpExtensions,
+  unsupportedSwCompression,
+  unsupportedMultilink,
   incompatibleAuthAndMppe,
   bundleEmpty,
   entryNotJsonObject,
@@ -64,6 +67,12 @@ class ProfileTransferFormatException extends FormatException {
         t.profileTransferUnsupportedPppAuth(pppAuth ?? ''),
       ProfileTransferErrorCode.unsupportedMppe =>
         t.profileTransferUnsupportedMppe(mppe ?? ''),
+      ProfileTransferErrorCode.unsupportedLcpExtensions =>
+        t.profileTransferUnsupportedLcpExtensions(field ?? ''),
+      ProfileTransferErrorCode.unsupportedSwCompression =>
+        t.profileTransferUnsupportedSwCompression(field ?? ''),
+      ProfileTransferErrorCode.unsupportedMultilink =>
+        t.profileTransferUnsupportedMultilink(field ?? ''),
       ProfileTransferErrorCode.incompatibleAuthAndMppe =>
         t.profileTransferIncompatibleAuthAndMppe,
       ProfileTransferErrorCode.bundleEmpty => t.profileTransferBundleEmpty,
@@ -111,6 +120,9 @@ class ProfileTransferEnvelope {
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
+    this.lcpExtensions = LcpExtensionsMode.auto,
+    this.swCompression = PppSettingMode.auto,
+    this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     this.version = currentVersion,
   });
@@ -135,6 +147,9 @@ class ProfileTransferEnvelope {
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
+  final LcpExtensionsMode lcpExtensions;
+  final PppSettingMode swCompression;
+  final PppSettingMode multilink;
   final String displayName;
   final String server;
   final String user;
@@ -167,6 +182,9 @@ class ProfileTransferEnvelope {
       protocol: protocol,
       pppAuth: pppAuth,
       mppeMode: protocol.isPptp ? mppeMode : MppeMode.auto,
+      lcpExtensions: lcpExtensions,
+      swCompression: swCompression,
+      multilink: multilink,
       dnsAutomatic: dnsAutomatic,
       dns1Host: Profile.normalizeDnsServerForProtocol(dns1Host, dns1Protocol),
       dns1Protocol: dns1Protocol,
@@ -185,6 +203,11 @@ class ProfileTransferEnvelope {
     if (pppAuth != PppAuthMethod.auto) 'pppAuth': pppAuth.jsonValue,
     if (protocol.isPptp && mppeMode != MppeMode.auto)
       'mppe': mppeMode.jsonValue,
+    if (lcpExtensions != LcpExtensionsMode.auto)
+      'lcpExtensions': lcpExtensions.jsonValue,
+    if (swCompression != PppSettingMode.auto)
+      'swCompression': swCompression.jsonValue,
+    if (multilink != PppSettingMode.auto) 'multilink': multilink.jsonValue,
     'displayName': displayName,
     'server': server,
     'user': user,
@@ -220,6 +243,15 @@ class ProfileTransferEnvelope {
     }
     if (protocol.isPptp && mppeMode != MppeMode.auto) {
       addParam('mppe', mppeMode.jsonValue);
+    }
+    if (lcpExtensions != LcpExtensionsMode.auto) {
+      addParam('lcpExtensions', lcpExtensions.jsonValue);
+    }
+    if (swCompression != PppSettingMode.auto) {
+      addParam('swCompression', swCompression.jsonValue);
+    }
+    if (multilink != PppSettingMode.auto) {
+      addParam('multilink', multilink.jsonValue);
     }
     final trimmedName = displayName.trim();
     if (trimmedName.isNotEmpty) {
@@ -264,6 +296,9 @@ class ProfileTransferEnvelope {
       protocol: profile.protocol,
       pppAuth: profile.pppAuth,
       mppeMode: profile.protocol.isPptp ? profile.mppeMode : MppeMode.auto,
+      lcpExtensions: profile.lcpExtensions,
+      swCompression: profile.swCompression,
+      multilink: profile.multilink,
       displayName: profile.displayName,
       server: profile.server,
       user: profile.user,
@@ -400,6 +435,9 @@ class ProfileTransferEnvelope {
     String? rawProtocol;
     String? rawPppAuth;
     String? rawMppe;
+    String? rawLcpExtensions;
+    String? rawSwCompression;
+    String? rawMultilink;
     String? rawMtu;
     String? rawForceUserspaceVpn;
     final rawDnsValues = <String>[];
@@ -412,6 +450,12 @@ class ProfileTransferEnvelope {
           rawPppAuth = pair.value;
         case 'mppe':
           rawMppe = pair.value;
+        case 'lcpExtensions':
+          rawLcpExtensions = pair.value;
+        case 'swCompression':
+          rawSwCompression = pair.value;
+        case 'multilink':
+          rawMultilink = pair.value;
         case 'displayName':
           displayName = pair.value.trim();
         case 'user':
@@ -482,6 +526,18 @@ class ProfileTransferEnvelope {
       }
       mppeMode = protocol.isPptp ? parsedMppe : MppeMode.auto;
     }
+
+    final lcpExtensions = _parseLcpExtensionsString(rawLcpExtensions);
+    final swCompression = _parsePppSettingString(
+      rawSwCompression,
+      errorCode: ProfileTransferErrorCode.unsupportedSwCompression,
+      label: 'software compression mode',
+    );
+    final multilink = _parsePppSettingString(
+      rawMultilink,
+      errorCode: ProfileTransferErrorCode.unsupportedMultilink,
+      label: 'multi-link mode',
+    );
 
     if (Profile.isIncompatiblePppAuthAndMppe(protocol, pppAuth, mppeMode)) {
       throw const ProfileTransferFormatException(
@@ -557,6 +613,9 @@ class ProfileTransferEnvelope {
       protocol: protocol,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
+      lcpExtensions: lcpExtensions,
+      swCompression: swCompression,
+      multilink: multilink,
       displayName: displayName,
       server: server,
       user: user,
@@ -761,6 +820,20 @@ class ProfileTransferEnvelope {
       mppeMode = protocol.isPptp ? parsedMppe : MppeMode.auto;
     }
 
+    final lcpExtensions = _parseLcpExtensionsJsonField(map, 'lcpExtensions');
+    final swCompression = _parsePppSettingJsonField(
+      map,
+      'swCompression',
+      errorCode: ProfileTransferErrorCode.unsupportedSwCompression,
+      label: 'software compression mode',
+    );
+    final multilink = _parsePppSettingJsonField(
+      map,
+      'multilink',
+      errorCode: ProfileTransferErrorCode.unsupportedMultilink,
+      label: 'multi-link mode',
+    );
+
     if (Profile.isIncompatiblePppAuthAndMppe(protocol, pppAuth, mppeMode)) {
       throw const ProfileTransferFormatException(
         'MPPE On requires Auto or MS-CHAPv2 authentication',
@@ -849,6 +922,9 @@ class ProfileTransferEnvelope {
       protocol: protocol,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
+      lcpExtensions: lcpExtensions,
+      swCompression: swCompression,
+      multilink: multilink,
       displayName: displayName,
       server: server,
       user: user,
@@ -862,6 +938,69 @@ class ProfileTransferEnvelope {
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
     );
+  }
+
+  static LcpExtensionsMode _parseLcpExtensionsString(String? raw) {
+    if (raw == null || raw.trim().isEmpty) return LcpExtensionsMode.auto;
+    final parsed = LcpExtensionsMode.tryParseWire(raw);
+    if (parsed == null) {
+      final badValue = raw.trim();
+      throw ProfileTransferFormatException(
+        'Unsupported LCP extensions mode: $badValue',
+        code: ProfileTransferErrorCode.unsupportedLcpExtensions,
+        field: badValue,
+      );
+    }
+    return parsed;
+  }
+
+  static LcpExtensionsMode _parseLcpExtensionsJsonField(
+    Map<String, Object?> map,
+    String key,
+  ) {
+    final raw = _optionalStringField(map, key);
+    return _parseLcpExtensionsString(raw);
+  }
+
+  static PppSettingMode _parsePppSettingString(
+    String? raw, {
+    required ProfileTransferErrorCode errorCode,
+    required String label,
+  }) {
+    if (raw == null || raw.trim().isEmpty) return PppSettingMode.auto;
+    final parsed = PppSettingMode.tryParseWire(raw);
+    if (parsed == null) {
+      final badValue = raw.trim();
+      throw ProfileTransferFormatException(
+        'Unsupported $label: $badValue',
+        code: errorCode,
+        field: badValue,
+      );
+    }
+    return parsed;
+  }
+
+  static PppSettingMode _parsePppSettingJsonField(
+    Map<String, Object?> map,
+    String key, {
+    required ProfileTransferErrorCode errorCode,
+    required String label,
+  }) {
+    final raw = _optionalStringField(map, key);
+    return _parsePppSettingString(raw, errorCode: errorCode, label: label);
+  }
+
+  static String? _optionalStringField(Map<String, Object?> map, String key) {
+    final raw = map[key];
+    if (raw == null) return null;
+    if (raw is! String) {
+      throw ProfileTransferFormatException(
+        'Missing string field: $key',
+        code: ProfileTransferErrorCode.missingField,
+        field: key,
+      );
+    }
+    return raw;
   }
 
   static String combinedExportFileNameFor(int count) =>
