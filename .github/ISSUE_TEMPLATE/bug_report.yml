@@ -64,6 +64,61 @@ body:
       required: true
 
   - type: dropdown
+    id: protocol
+    attributes:
+      label: Protocol
+      options:
+        - L2TP
+        - PPTP
+    validations:
+      required: true
+
+  - type: dropdown
+    id: root
+    attributes:
+      label: Root
+      options:
+        - "No"
+        - "Yes"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: force_userspace_vpn
+    attributes:
+      label: Force userspace VPN instead of Root
+      options:
+        - "No"
+        - "Yes"
+        - N/A (PPTP)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: ppp_auth
+    attributes:
+      label: PPP authentication
+      options:
+        - Auto
+        - MS-CHAPv2
+        - CHAP-MD5
+        - PAP
+    validations:
+      required: true
+
+  - type: dropdown
+    id: mppe
+    attributes:
+      label: MPPE
+      options:
+        - Auto
+        - "Yes"
+        - "No"
+        - N/A (L2TP)
+    validations:
+      required: true
+
+  - type: dropdown
     id: mode
     attributes:
       label: Tunnel mode
@@ -79,7 +134,8 @@ body:
       label: IPsec (IKEv1)
       options:
         - Enabled (IKEv1)
-        - Disabled (L2TP-only)
+        - Disabled
+        - N/A (PPTP)
     validations:
       required: true
 
