@@ -185,7 +185,7 @@ int main(void) {
       assert(clen > 2 && send_comp == 1);
       size_t out_len = 0u;
       assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
-      assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
+      assert(out_len == sizeof(plain) - 1u && memcmp(out, plain + 1u, out_len) == 0);
     }
 
     /* Anti-expansion fallback: feeds uncompressed raw packet through note_rx_uncompressed and next packet stays synced. */
@@ -193,25 +193,31 @@ int main(void) {
     fill_incompressible_ip(rand_pkt, sizeof(rand_pkt), 0x87654321u);
     int send_comp = 0;
     int clen = ppp_comp_compress(&tx, rand_pkt, sizeof(rand_pkt), wire, sizeof(wire), &send_comp);
-    assert(clen >= 0);
-    if (!send_comp) {
-      assert(ppp_comp_note_rx_uncompressed(&rx, rand_pkt, sizeof(rand_pkt)) == 0);
-    } else {
-      size_t out_len = 0u;
-      assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
-      assert(out_len == sizeof(rand_pkt) && memcmp(out, rand_pkt, sizeof(rand_pkt)) == 0);
-    }
+    assert(clen == 0 && send_comp == 0);
+    assert(ppp_comp_note_rx_uncompressed(&rx, rand_pkt, sizeof(rand_pkt)) == 0);
 
     fill_compressible_ip(plain, sizeof(plain), 0x99u);
     clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
     assert(clen > 2 && send_comp == 1);
+    assert(util_read_be16(wire) == 7u);
     size_t out_len = 0u;
     assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
-    assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
+    assert(out_len == sizeof(plain) - 1u && memcmp(out, plain + 1u, out_len) == 0);
 
     /* Sequence mismatch requests reset; corrupt block rejected safely. */
     uint8_t bad_seq[8] = {0x12u, 0x34u, 0x00u, 0x01u, 0xffu, 0xffu, 0x00u, 0x00u};
     assert(ppp_comp_decompress(&rx, bad_seq, sizeof(bad_seq), out, sizeof(out), &out_len) == PPP_COMP_NEED_RESET);
+
+    /* Raw zlib Deflate of a second copy, after packet zero was sent uncompressed. */
+    static const uint8_t peer_packet[] = {0x00, 0x01, 0x52, 0x1c, 0x18, 0x6b, 0x01, 0x00};
+    ppp_comp_note_tx_reset(&tx);
+    ppp_comp_note_rx_reset(&rx);
+    assert(ppp_comp_compress(&tx, rand_pkt, sizeof(rand_pkt), wire, sizeof(wire), &send_comp) == 0);
+    assert(ppp_comp_note_rx_uncompressed(&rx, rand_pkt, sizeof(rand_pkt)) == 0);
+    assert(ppp_comp_decompress(&rx, peer_packet, sizeof(peer_packet), out, sizeof(out), &out_len) == PPP_COMP_OK);
+    assert(out_len == sizeof(rand_pkt) - 1u && memcmp(out, rand_pkt + 1u, out_len) == 0);
+    assert(ppp_comp_compress(&tx, rand_pkt, sizeof(rand_pkt), wire, sizeof(wire), &send_comp) > 2 && send_comp);
+    assert(util_read_be16(wire) == 1u);
 
     ppp_comp_free(&tx);
     ppp_comp_free(&rx);

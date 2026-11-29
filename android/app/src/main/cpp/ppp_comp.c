@@ -775,6 +775,11 @@ static void deflate_push_byte(ppp_comp_deflate_ctx_t *d, uint8_t b) {
 
 static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_len, uint8_t *out, size_t cap,
                                 int *send_compressed_out) {
+  /* RFC 1979 uses the shortest protocol field even when link-level PFC is off. */
+  if (plain_len >= 2u && plain[0] == 0u && (plain[1] & 1u) != 0u) {
+    plain++;
+    plain_len--;
+  }
   ppp_comp_deflate_ctx_t *d = s->deflate;
   if (d == NULL || cap < 2u + plain_len)
     return -1;
@@ -782,6 +787,7 @@ static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_
     d->tx_total = 0u;
     memset(d->tx_head, 0, sizeof(d->tx_head));
     memset(d->tx_prev, 0, sizeof(d->tx_prev));
+    s->tx_seq = 0u;
     s->tx_reset_pending = 0;
   }
 
@@ -860,6 +866,7 @@ static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_
   if (!expanded && 2u + w.byte_pos >= plain_len)
     expanded = 1;
 
+  uint16_t seq = s->tx_seq++;
   if (expanded) {
     /* Finish pushing remaining input bytes so TX window stays in sync with peer's incomp(). */
     while (i < plain_len) {
@@ -870,8 +877,7 @@ static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_
     return 0;
   }
 
-  util_write_be16(out, s->tx_seq);
-  s->tx_seq = (uint16_t)(s->tx_seq + 1u);
+  util_write_be16(out, seq);
   *send_compressed_out = 1;
   return (int)(2u + w.byte_pos);
 }
@@ -1241,6 +1247,7 @@ void ppp_comp_note_rx_reset(ppp_comp_state_t *s) {
     mppc_reset_rx(s->mppc);
   } else if (s->algo == PPP_COMP_ALGO_DEFLATE && s->deflate != NULL) {
     s->deflate->rx_total = 0u;
+    s->rx_seq = 0u;
   } else if (s->algo == PPP_COMP_ALGO_BSD && s->bsd != NULL) {
     bsd_reset_rx(s->bsd);
   }
@@ -1301,10 +1308,15 @@ int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, siz
 
   if (s->algo == PPP_COMP_ALGO_DEFLATE && s->deflate != NULL) {
     ppp_comp_deflate_ctx_t *d = s->deflate;
+    if (plain_len >= 2u && plain[0] == 0u && (plain[1] & 1u) != 0u) {
+      plain++;
+      plain_len--;
+    }
     for (size_t i = 0u; i < plain_len; i++) {
       d->rx_hist[d->rx_total & (DEFLATE_WIN_MAX - 1u)] = plain[i];
       d->rx_total++;
     }
+    s->rx_seq++;
     return 0;
   }
 
