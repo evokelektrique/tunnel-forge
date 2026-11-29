@@ -410,6 +410,40 @@ static void test_ppp_policies_and_dataplane(void) {
     ppp_session_clear_secrets(&rx_sess);
   }
 
+  /* A multilink peer runs IPCP and CCP in the bundle as soon as authentication completes. */
+  {
+    static const uint8_t lcp_request[] = {0xc0, 0x21, 1, 1, 0, 12, 3, 4, 0xc0, 0x23, 17, 4, 0x05, 0xdc};
+    static const uint8_t lcp_reject[] = {0xc0, 0x21, 4, 1, 0, 6, 18, 2};
+    static const uint8_t lcp_ack[] = {0xc0, 0x21, 2, 2, 0, 4};
+    static const uint8_t pap_ack[] = {0xc0, 0x23, 2, 1, 0, 5, 0};
+    static const uint8_t ccp_request[] = {0x00, 0x3d, 0xc0, 0, 0, 0, 0x80, 0xfd, 1, 1, 0, 8, 26, 4, 0x78, 0};
+    static const uint8_t ipcp_request[] = {0x00, 0x3d, 0xc0, 0, 0, 1, 0x80, 0x21, 1, 1, 0, 10, 3, 6, 10, 0, 0, 1};
+    static const uint8_t ipcp_nak[] = {0x00, 0x3d, 0xc0, 0, 0, 2, 0x80, 0x21, 3, 1, 0, 10, 3, 6, 10, 0, 0, 2};
+    static const uint8_t ipcp_ack[] = {0x00, 0x3d, 0xc0, 0, 0, 3, 0x80, 0x21, 2, 2, 0, 10, 3, 6, 10, 0, 0, 2};
+    dp_mock_t mock = {.frames = {lcp_request, lcp_reject, lcp_ack, pap_ack, ccp_request, ipcp_request, ipcp_nak, ipcp_ack},
+                      .lens = {sizeof(lcp_request), sizeof(lcp_reject), sizeof(lcp_ack), sizeof(pap_ack),
+                               sizeof(ccp_request), sizeof(ipcp_request), sizeof(ipcp_nak), sizeof(ipcp_ack)},
+                      .count = 8};
+    ppp_transport_t transport = {.ctx = &mock, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv,
+                                 .multilink_mode = TUNNEL_PPP_POLICY_ON, .sw_compression_mode = TUNNEL_PPP_POLICY_OFF};
+    ppp_session_t session;
+    assert(ppp_negotiate_over_transport(&transport, "test", "test", 1400, &session) == 0);
+    assert(session.mp.rx_next_seq == 4u && session.mp.tx_seq == 4u);
+    assert(session.local_ip[3] == 2u);
+    assert(ppp_send_ccp_reset_transport(&transport, &session, CCP_CODE_RESET_REQUEST, 7u) == 0);
+    assert(session.mp.tx_seq == 5u);
+
+    static const uint16_t expected_protos[] = {PROTO_IPCP, PROTO_CCP, PROTO_IPCP, PROTO_IPCP, PROTO_CCP};
+    static const uint8_t expected_codes[] = {1u, 4u, 2u, 1u, CCP_CODE_RESET_REQUEST};
+    size_t first_bundle_frame = mock.tx_count - 5u;
+    for (size_t i = 0; i < 5u; i++) {
+      const uint8_t *frame = mock.tx[first_bundle_frame + i];
+      assert(util_read_be16(frame + 2u) == PROTO_MP && frame[7] == i);
+      assert(util_read_be16(frame + 8u) == expected_protos[i] && frame[10] == expected_codes[i]);
+    }
+    ppp_session_clear_secrets(&session);
+  }
+
   /* 4. Software compression On + VJ + full TX->RX Deflate+VJ dataplane round-trip, and failure on rejection. */
   {
     /* Protocol-Reject for CCP when sw_compression_mode == ON fails with PPP_NEGOTIATE_COMPRESSION_FAILED (-5). */

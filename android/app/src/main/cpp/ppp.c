@@ -346,10 +346,30 @@ static void ppp_lcp_cr_opts_to_transport(ppp_transport_t *transport, const ppp_l
   transport->lcp_ep_in_cr = opts->include_endpoint_disc;
 }
 
+static void ppp_strip(const uint8_t *frame, size_t frame_len, const uint8_t **body, size_t *body_len) {
+  *body = frame;
+  *body_len = frame_len;
+  if (*body_len >= 2 && (*body)[0] == 0xff && (*body)[1] == 0x03) {
+    *body += 2;
+    *body_len -= 2;
+  }
+}
+
+static int ppp_send_multilink_frame(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *packet, size_t len);
+
 static int ppp_transport_send(ppp_transport_t *transport, const uint8_t *ppp, size_t len) {
   if (transport == NULL || transport->send_frame == NULL) {
     errno = EINVAL;
     return -1;
+  }
+  if (transport->bundle != NULL && transport->bundle->mp.tx_enabled) {
+    const uint8_t *body;
+    size_t body_len;
+    uint16_t proto;
+    size_t proto_len;
+    ppp_strip(ppp, len, &body, &body_len);
+    if (ppp_read_protocol(body, body_len, &proto, &proto_len) == 0 && (proto == PROTO_IPCP || proto == PROTO_CCP))
+      return ppp_send_multilink_frame(transport, transport->bundle, body, body_len);
   }
   return transport->send_frame(transport->ctx, ppp, len);
 }
@@ -369,8 +389,22 @@ static int ppp_transport_recv(ppp_transport_t *transport, uint8_t *out, size_t c
         pre = 2u;
       uint16_t lproto = 0u;
       size_t lproto_len = 0u;
-      if (ppp_read_protocol(lb + pre, ll - pre, &lproto, &lproto_len) == 0 && lproto == PROTO_LCP &&
-          ll >= pre + lproto_len + 4u) {
+      if (ppp_read_protocol(lb + pre, ll - pre, &lproto, &lproto_len) != 0)
+        return n;
+      if (lproto == PROTO_MP && transport->bundle != NULL && transport->bundle->mp.rx_enabled) {
+        uint8_t packet[4096];
+        size_t packet_len = 0u;
+        size_t offset = pre + lproto_len;
+        size_t packet_cap = cap < sizeof(packet) ? cap : sizeof(packet);
+        if (ppp_mp_reassemble(&transport->bundle->mp, lb + offset, ll - offset, packet, packet_cap, &packet_len) == 1 &&
+            ppp_read_protocol(packet, packet_len, &lproto, &lproto_len) == 0 &&
+            (lproto == PROTO_IPCP || lproto == PROTO_CCP)) {
+          memcpy(out, packet, packet_len);
+          return (int)packet_len;
+        }
+        continue;
+      }
+      if (lproto == PROTO_LCP && ll >= pre + lproto_len + 4u) {
         size_t lcp_off = pre + lproto_len;
         uint8_t code = lb[lcp_off + 0u];
         uint8_t rid = lb[lcp_off + 1u];
@@ -449,15 +483,6 @@ static int ppp_transport_recv(ppp_transport_t *transport, uint8_t *out, size_t c
       }
     }
     return n;
-  }
-}
-
-static void ppp_strip(const uint8_t *frame, size_t frame_len, const uint8_t **body, size_t *body_len) {
-  *body = frame;
-  *body_len = frame_len;
-  if (*body_len >= 2 && (*body)[0] == 0xff && (*body)[1] == 0x03) {
-    *body += 2;
-    *body_len -= 2;
   }
 }
 
@@ -2910,7 +2935,9 @@ int ppp_negotiate_over_transport(ppp_transport_t *transport, const char *user, c
     return PPP_NEGOTIATE_MPPE_FAILED;
   }
 
+  transport->bundle = ppp;
   int ipcp_rc = ppp_ipcp_negotiate_transport(transport, ppp);
+  transport->bundle = NULL;
   if (ipcp_rc != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp negotiate: IPCP/CCP failed rc=%d", ipcp_rc);
     ppp_session_clear_secrets(ppp);
@@ -2957,6 +2984,12 @@ static int ppp_mp_emit_link_frame(void *ctx, const uint8_t *mp_payload, size_t m
     return -1;
   memcpy(frame + prefix, mp_payload, mp_payload_len);
   return ppp_transport_send(emit_ctx->transport, frame, prefix + mp_payload_len) < 0 ? -1 : 0;
+}
+
+static int ppp_send_multilink_frame(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *packet, size_t len) {
+  size_t max_link_payload = (ppp->peer_mru >= 64u) ? ppp->peer_mru : 1500u;
+  ppp_mp_tx_emit_ctx_t emit_ctx = {.transport = transport, .ppp = ppp};
+  return ppp_mp_fragment_send(&ppp->mp, packet, len, max_link_payload, ppp_mp_emit_link_frame, &emit_ctx) < 0 ? -1 : 0;
 }
 
 int ppp_encapsulate_and_send_over_transport(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *ip_packet,
@@ -3060,12 +3093,7 @@ int ppp_encapsulate_and_send_over_transport(ppp_transport_t *transport, ppp_sess
       return -1;
     util_write_be16(mp_bundle, outer_proto);
     memcpy(mp_bundle + 2u, outer_payload, outer_len);
-    size_t max_link_payload = (ppp->peer_mru >= 64u) ? ppp->peer_mru : 1500u;
-    ppp_mp_tx_emit_ctx_t emit_ctx = {.transport = transport, .ppp = ppp};
-    return ppp_mp_fragment_send(&ppp->mp, mp_bundle, 2u + outer_len, max_link_payload, ppp_mp_emit_link_frame,
-                                &emit_ctx) < 0
-               ? -1
-               : 0;
+    return ppp_send_multilink_frame(transport, ppp, mp_bundle, 2u + outer_len);
   }
 
   uint8_t buf[4300];
@@ -3143,6 +3171,8 @@ static int ppp_send_ccp_reset_transport(ppp_transport_t *transport, ppp_session_
   buf[ppp_prefix + 0u] = code;
   buf[ppp_prefix + 1u] = id;
   util_write_be16(buf + ppp_prefix + 2u, 4u);
+  if (ppp != NULL && ppp->mp.tx_enabled)
+    return ppp_send_multilink_frame(transport, ppp, buf + ppp_prefix - 2u, 6u);
   return ppp_transport_send(transport, buf, ppp_prefix + 4u);
 }
 

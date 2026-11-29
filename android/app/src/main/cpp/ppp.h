@@ -50,6 +50,7 @@ typedef struct {
   int lcp_out_acfc;
   int lcp_out_pfc;
   int lcp_active_auth;
+  ppp_session_t *bundle; /**< Active during CCP/IPCP negotiation. */
 } ppp_transport_t;
 
 /** LCP + auth + optional CCP/MPPE (PPTP) + IPCP over a generic PPP transport. */
