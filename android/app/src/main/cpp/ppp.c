@@ -374,13 +374,29 @@ static int ppp_transport_send(ppp_transport_t *transport, const uint8_t *ppp, si
   return transport->send_frame(transport->ctx, ppp, len);
 }
 
+/**
+ * Receive a PPP frame from the underlying transport.
+ *
+ * This function loops until it obtains a frame that should be surfaced to the
+ * PPP state machine/caller (or until the transport reports timeout/error).
+ * Once LCP is opened, received frames are additionally inspected so control
+ * protocols can be handled/filterd according to current session state.
+ *
+ * Returns:
+ *  - >0: number of bytes written into `out`
+ *  -  0: timeout/no data (as reported by recv_frame)
+ *  - <0: transport error
+ */
 static int ppp_transport_recv(ppp_transport_t *transport, uint8_t *out, size_t cap, int timeout_ms) {
   if (transport == NULL || transport->recv_frame == NULL)
     return -1;
   for (;;) {
+    /* Read one raw frame from the lower transport. */
     int n = transport->recv_frame(transport->ctx, out, cap, timeout_ms);
+    /* Propagate timeout/error from transport unchanged. */
     if (n <= 0)
       return n;
+    /* Deeper PPP/LCP-aware inspection is only meaningful after LCP opens. */
     if (transport->lcp_opened) {
       const uint8_t *lb = out;
       size_t ll = (size_t)n;
