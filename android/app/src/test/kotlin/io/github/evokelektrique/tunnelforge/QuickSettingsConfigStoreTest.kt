@@ -440,7 +440,7 @@ class QuickSettingsConfigStoreTest {
         assertEquals("v3-secret", parsed.psk)
         assertEquals(VpnContract.MPPE_AUTO, parsed.mppe)
         assertTrue(parsed.forceUserspaceVpn)
-        assertEquals(VpnBridge.PROTOCOL_L2TPV3, VpnBridge.protocolCode(parsed.protocol))
+        assertEquals(VpnBridge.PROTOCOL_L2TPV3, VpnContract.protocolCode(parsed.protocol))
 
         store.save(parsed)
         val loaded = store.load()

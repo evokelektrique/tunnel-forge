@@ -43,38 +43,6 @@ object VpnBridge {
     const val EXIT_COMPRESSION_FAILED = 18
     const val EXIT_MULTILINK_FAILED = 19
 
-    fun protocolCode(protocol: String): Int =
-        when (VpnContract.normalizeProtocol(protocol)) {
-            VpnContract.PROTOCOL_PPTP -> PROTOCOL_PPTP
-            VpnContract.PROTOCOL_L2TPV3 -> PROTOCOL_L2TPV3
-            else -> PROTOCOL_L2TP
-        }
-
-    fun pppAuthCode(pppAuth: String): Int =
-        when (pppAuth) {
-            VpnContract.PPP_AUTH_MSCHAPV2 -> PPP_AUTH_MSCHAPV2
-            VpnContract.PPP_AUTH_CHAP_MD5 -> PPP_AUTH_CHAP_MD5
-            VpnContract.PPP_AUTH_PAP -> PPP_AUTH_PAP
-            else -> PPP_AUTH_AUTO
-        }
-
-    fun mppeModeCode(mppe: String): Int =
-        when (mppe) {
-            VpnContract.MPPE_ON -> MPPE_ON
-            VpnContract.MPPE_OFF -> MPPE_OFF
-            else -> MPPE_AUTO
-        }
-
-    fun lcpExtensionsPolicyCode(value: String): Int =
-        if (value == VpnContract.PPP_SETTING_OFF) PPP_POLICY_OFF else PPP_POLICY_AUTO
-
-    fun pppPolicyCode(value: String): Int =
-        when (value) {
-            VpnContract.PPP_SETTING_ON -> PPP_POLICY_ON
-            VpnContract.PPP_SETTING_OFF -> PPP_POLICY_OFF
-            else -> PPP_POLICY_AUTO
-        }
-
     init {
         System.loadLibrary("tunnel_engine")
     }

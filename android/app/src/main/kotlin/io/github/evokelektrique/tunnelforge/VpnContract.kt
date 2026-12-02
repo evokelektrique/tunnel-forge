@@ -83,6 +83,38 @@ object VpnContract {
             L2TPV3_MODE_IP115 -> L2TPV3_MODE_IP115
             else -> L2TPV3_MODE_UDP1701
         }
+
+    fun protocolCode(protocol: String): Int =
+        when (normalizeProtocol(protocol)) {
+            PROTOCOL_PPTP -> VpnBridge.PROTOCOL_PPTP
+            PROTOCOL_L2TPV3 -> VpnBridge.PROTOCOL_L2TPV3
+            else -> VpnBridge.PROTOCOL_L2TP
+        }
+
+    fun pppAuthCode(pppAuth: String): Int =
+        when (pppAuth) {
+            PPP_AUTH_MSCHAPV2 -> VpnBridge.PPP_AUTH_MSCHAPV2
+            PPP_AUTH_CHAP_MD5 -> VpnBridge.PPP_AUTH_CHAP_MD5
+            PPP_AUTH_PAP -> VpnBridge.PPP_AUTH_PAP
+            else -> VpnBridge.PPP_AUTH_AUTO
+        }
+
+    fun mppeModeCode(mppe: String): Int =
+        when (mppe) {
+            MPPE_ON -> VpnBridge.MPPE_ON
+            MPPE_OFF -> VpnBridge.MPPE_OFF
+            else -> VpnBridge.MPPE_AUTO
+        }
+
+    fun lcpExtensionsPolicyCode(value: String): Int =
+        if (value == PPP_SETTING_OFF) VpnBridge.PPP_POLICY_OFF else VpnBridge.PPP_POLICY_AUTO
+
+    fun pppPolicyCode(value: String): Int =
+        when (value) {
+            PPP_SETTING_ON -> VpnBridge.PPP_POLICY_ON
+            PPP_SETTING_OFF -> VpnBridge.PPP_POLICY_OFF
+            else -> VpnBridge.PPP_POLICY_AUTO
+        }
     const val PPP_AUTH_AUTO = "auto"
     const val PPP_AUTH_MSCHAPV2 = "mschapv2"
     const val PPP_AUTH_CHAP_MD5 = "chap-md5"
