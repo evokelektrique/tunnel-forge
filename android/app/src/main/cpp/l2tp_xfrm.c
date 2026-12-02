@@ -30,6 +30,9 @@
 #ifndef IPPROTO_UDP
 #define IPPROTO_UDP 17
 #endif
+#ifndef IPPROTO_L2TP
+#define IPPROTO_L2TP 115
+#endif
 
 #define TF_NL_ALIGN(n) (((n) + 3u) & ~(size_t)3u)
 
@@ -244,7 +247,7 @@ int tf_l2tp_xfrm_spec_pack(const tf_l2tp_xfrm_spec_t *spec, uint8_t *out, size_t
   out[o++] = spec->cipher;
   out[o++] = spec->enc_key_len;
   out[o++] = spec->auth_key_len;
-  out[o++] = spec->use4500 ? 1u : 0u;
+  out[o++] = (uint8_t)((spec->use4500 ? 1u : 0u) | (spec->proto == IPPROTO_L2TP ? 2u : 0u));
   memcpy(out + o, spec->enc_key_out, 32u);
   o += 32u;
   memcpy(out + o, spec->auth_key_out, 32u);
@@ -278,7 +281,9 @@ int tf_l2tp_xfrm_spec_unpack(const uint8_t *in, size_t len, tf_l2tp_xfrm_spec_t 
   spec->cipher = in[o++];
   spec->enc_key_len = in[o++];
   spec->auth_key_len = in[o++];
-  spec->use4500 = in[o++] ? 1u : 0u;
+  uint8_t flags = in[o++];
+  spec->use4500 = (flags & 1u) ? 1u : 0u;
+  spec->proto = (flags & 2u) ? (uint8_t)IPPROTO_L2TP : 0u;
   memcpy(spec->enc_key_out, in + o, 32u);
   o += 32u;
   memcpy(spec->auth_key_out, in + o, 32u);
@@ -345,22 +350,29 @@ static size_t tf_nl_finish(uint8_t *buf, size_t off) {
 static void tf_fill_policy_selector(struct xfrm_selector *sel, const tf_l2tp_xfrm_spec_t *spec, int dir) {
   memset(sel, 0, sizeof(*sel));
   sel->family = (uint16_t)AF_INET;
-  sel->proto = (uint8_t)IPPROTO_UDP;
+  uint8_t proto = (spec->proto == (uint8_t)IPPROTO_L2TP) ? (uint8_t)IPPROTO_L2TP : (uint8_t)IPPROTO_UDP;
+  sel->proto = proto;
   sel->prefixlen_s = 32u;
   sel->prefixlen_d = 32u;
   if (dir == (int)TF_XFRM_DIR_OUT) {
     memcpy(&sel->saddr.a4, spec->local_ipv4, 4u);
     memcpy(&sel->daddr.a4, spec->peer_ipv4, 4u);
-    sel->sport = spec->l2tp_local_port_be;
-    sel->dport = tf_htons(1701u);
+    if (proto == (uint8_t)IPPROTO_UDP) {
+      sel->sport = spec->l2tp_local_port_be;
+      sel->dport = tf_htons(1701u);
+    }
   } else {
     memcpy(&sel->saddr.a4, spec->peer_ipv4, 4u);
     memcpy(&sel->daddr.a4, spec->local_ipv4, 4u);
-    sel->sport = tf_htons(1701u);
-    sel->dport = spec->l2tp_local_port_be;
+    if (proto == (uint8_t)IPPROTO_UDP) {
+      sel->sport = tf_htons(1701u);
+      sel->dport = spec->l2tp_local_port_be;
+    }
   }
-  sel->sport_mask = 0xffffu;
-  sel->dport_mask = 0xffffu;
+  if (proto == (uint8_t)IPPROTO_UDP) {
+    sel->sport_mask = 0xffffu;
+    sel->dport_mask = 0xffffu;
+  }
 }
 
 size_t tf_xfrm_nl_build_newsa(uint8_t *buf, size_t cap, uint32_t seq, const tf_l2tp_xfrm_spec_t *spec, int inbound) {

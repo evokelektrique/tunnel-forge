@@ -79,6 +79,14 @@ static void test_xfrm_spec_and_netlink_messages(void) {
   assert(tf_l2tp_xfrm_spec_pack(&spec, wire, sizeof(wire)) == 0);
   assert(tf_l2tp_xfrm_spec_unpack(wire, sizeof(wire), &unpacked) == 0);
 
+  /* IP protocol 115 selector pack/unpack & policy builder check. */
+  spec.proto = 115u;
+  assert(tf_l2tp_xfrm_spec_pack(&spec, wire, sizeof(wire)) == 0);
+  assert(tf_l2tp_xfrm_spec_unpack(wire, sizeof(wire), &unpacked) == 0);
+  assert(unpacked.proto == 115u);
+  uint8_t msg_ip115_pol[512];
+  assert(tf_xfrm_nl_build_newpolicy(msg_ip115_pol, sizeof(msg_ip115_pol), 10u, &spec, (int)TF_XFRM_DIR_OUT) > 0u);
+
   /* Netlink XFRM message building: NEWSA (with & without UDP encap), DELSA, NEWPOLICY, DELPOLICY. */
   uint8_t msg_noencap[1024];
   size_t len_noencap = tf_xfrm_nl_build_newsa(msg_noencap, sizeof(msg_noencap), 1u, &spec, 0);

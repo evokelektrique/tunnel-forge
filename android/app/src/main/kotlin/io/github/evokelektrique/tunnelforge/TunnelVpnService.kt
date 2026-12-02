@@ -283,12 +283,7 @@ class TunnelVpnService : VpnService() {
                 val user = intent.getStringExtra(EXTRA_USER) ?: ""
                 val password = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
                 val psk = intent.getStringExtra(EXTRA_PSK) ?: ""
-                val protocol =
-                    if (intent.getStringExtra(EXTRA_PROTOCOL) == VpnContract.PROTOCOL_PPTP) {
-                        VpnContract.PROTOCOL_PPTP
-                    } else {
-                        VpnContract.PROTOCOL_L2TP
-                    }
+                val protocol = VpnContract.normalizeProtocol(intent.getStringExtra(EXTRA_PROTOCOL))
                 val pppAuth = TunnelLaunchConfig.normalizePppAuth(intent.getStringExtra(EXTRA_PPP_AUTH))
                 val mppe =
                     if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -302,6 +297,12 @@ class TunnelVpnService : VpnService() {
                 val forceUserspaceVpn =
                     protocol != VpnContract.PROTOCOL_PPTP &&
                         intent.getBooleanExtra(EXTRA_FORCE_USERSPACE_VPN, false)
+                val l2tpv3Mode =
+                    if (protocol == VpnContract.PROTOCOL_L2TPV3) {
+                        VpnContract.normalizeL2tpv3Mode(intent.getStringExtra(EXTRA_L2TPV3_MODE))
+                    } else {
+                        VpnContract.L2TPV3_MODE_UDP1701
+                    }
                 val dnsAutomatic = intent.getBooleanExtra(EXTRA_DNS_AUTOMATIC, true)
                 val dnsServers = manualDnsServersFromIntent(intent)
                 val requestedMtu = sanitizeOptionalMtu(intent.getIntExtra(EXTRA_MTU, AUTO_TUN_MTU))
@@ -393,7 +394,7 @@ class TunnelVpnService : VpnService() {
                 VpnTunnelEvents.emitEngineLog(
                     Log.DEBUG,
                     TAG,
-                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=$server userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} splitTunnelEnabled=$splitTunnelEnabled splitTunnelMode=$splitTunnelMode inclusiveApps=${inclusivePackages?.size ?: 0} exclusiveApps=${exclusivePackages?.size ?: 0} http=${proxyConfig.httpPort} socks=${proxyConfig.socksPort} lan=${if (proxyAllowLan) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
+                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol l2tpv3Mode=$l2tpv3Mode pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=$server userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} splitTunnelEnabled=$splitTunnelEnabled splitTunnelMode=$splitTunnelMode inclusiveApps=${inclusivePackages?.size ?: 0} exclusiveApps=${exclusivePackages?.size ?: 0} http=${proxyConfig.httpPort} socks=${proxyConfig.socksPort} lan=${if (proxyAllowLan) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
                 )
                 // TUN establish() can block; do not hold up onStartCommand after startForeground.
                 val startupThread =
@@ -412,6 +413,7 @@ class TunnelVpnService : VpnService() {
                                 swCompression,
                                 multilink,
                                 forceUserspaceVpn,
+                                l2tpv3Mode,
                                 dnsAutomatic,
                                 dnsServers,
                                 requestedMtu,
@@ -684,6 +686,7 @@ class TunnelVpnService : VpnService() {
         swCompression: String,
         multilink: String,
         forceUserspaceVpn: Boolean,
+        l2tpv3Mode: String,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         requestedMtu: Int?,
@@ -710,12 +713,13 @@ class TunnelVpnService : VpnService() {
             reconnectingAlertShown = false
             connectedEmitted.set(false)
             activeProxyConfig = proxyConfig
-            val connectingDetail =
-                if (protocol == VpnContract.PROTOCOL_PPTP) {
-                    "Negotiating PPTP/GRE/PPP..."
-                } else {
-                    "Negotiating IKE/L2TP/PPP..."
+            val connectingLabel =
+                when (protocol) {
+                    VpnContract.PROTOCOL_PPTP -> "PPTP/GRE/PPP"
+                    VpnContract.PROTOCOL_L2TPV3 -> "IKE/L2TPv3/PPP"
+                    else -> "IKE/L2TP/PPP"
                 }
+            val connectingDetail = "Negotiating $connectingLabel..."
             currentTunnelState = VpnContract.TUNNEL_CONNECTING
             currentTunnelDetail = connectingDetail
 
@@ -762,7 +766,7 @@ class TunnelVpnService : VpnService() {
             VpnTunnelEvents.emitEngineLog(
                 Log.INFO,
                 TAG,
-                "${prefixAttempt(attemptId)}Starting native negotiation (${if (protocol == VpnContract.PROTOCOL_PPTP) "PPTP/GRE/PPP" else "IKE/L2TP/PPP"})",
+                "${prefixAttempt(attemptId)}Starting native negotiation ($connectingLabel)",
             )
             nativeOwnerAcquired =
                 NativeTunnelSessions.shared.acquire(
@@ -877,6 +881,7 @@ class TunnelVpnService : VpnService() {
                         swCompression = swCompression,
                         multilink = multilink,
                         forceUserspaceVpn = forceUserspaceVpn,
+                        l2tpv3Mode = l2tpv3Mode,
                         dnsAutomatic = dnsAutomatic,
                         dnsServers = dnsServers,
                         requestedMtu = requestedMtu,
@@ -997,6 +1002,7 @@ class TunnelVpnService : VpnService() {
         swCompression: String,
         multilink: String,
         forceUserspaceVpn: Boolean,
+        l2tpv3Mode: String,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         requestedMtu: Int?,
@@ -1018,6 +1024,7 @@ class TunnelVpnService : VpnService() {
             bindInterface = monitor.activeInterfaceName().orEmpty(),
             protocol = protocol,
             forceUserspaceVpn = forceUserspaceVpn,
+            l2tpv3Mode = l2tpv3Mode,
             attemptPrefix = prefixAttempt(attemptId),
             tag = TAG,
         )
@@ -1735,6 +1742,7 @@ class TunnelVpnService : VpnService() {
         const val EXTRA_SW_COMPRESSION = "swCompression"
         const val EXTRA_MULTILINK = "multilink"
         const val EXTRA_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
+        const val EXTRA_L2TPV3_MODE = "l2tpv3Mode"
         const val EXTRA_DNS_AUTOMATIC = "dnsAutomatic"
         const val EXTRA_DNS_SERVER_1_HOST = "dnsServer1Host"
         const val EXTRA_DNS_SERVER_1_PROTOCOL = "dnsServer1Protocol"

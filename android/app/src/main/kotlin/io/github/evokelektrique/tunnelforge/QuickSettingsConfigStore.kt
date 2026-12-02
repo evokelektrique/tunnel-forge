@@ -192,6 +192,14 @@ internal class QuickSettingsConfigStore(
                 KEY_FORCE_USERSPACE_VPN,
                 config.protocol != VpnContract.PROTOCOL_PPTP && config.forceUserspaceVpn,
             )
+            putString(
+                KEY_L2TPV3_MODE,
+                if (config.protocol == VpnContract.PROTOCOL_L2TPV3) {
+                    VpnContract.normalizeL2tpv3Mode(config.l2tpv3Mode)
+                } else {
+                    VpnContract.L2TPV3_MODE_UDP1701
+                },
+            )
             putString(KEY_CONNECTION_MODE, config.connectionMode)
             putBoolean(KEY_SPLIT_TUNNEL_ENABLED, config.splitTunnelEnabled)
             putString(KEY_SPLIT_TUNNEL_MODE, config.splitTunnelMode)
@@ -230,12 +238,7 @@ internal class QuickSettingsConfigStore(
                     readDnsEntry(KEY_DNS2_HOST, KEY_DNS2_PROTOCOL),
                 ),
             )
-        val protocol =
-            if (store.getString(KEY_PROTOCOL) == VpnContract.PROTOCOL_PPTP) {
-                VpnContract.PROTOCOL_PPTP
-            } else {
-                VpnContract.PROTOCOL_L2TP
-            }
+        val protocol = VpnContract.normalizeProtocol(store.getString(KEY_PROTOCOL))
         val pppAuth = TunnelLaunchConfig.normalizePppAuth(store.getString(KEY_PPP_AUTH))
         val mppe =
             if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -249,6 +252,12 @@ internal class QuickSettingsConfigStore(
         val forceUserspaceVpn =
             protocol != VpnContract.PROTOCOL_PPTP &&
                 store.getBoolean(KEY_FORCE_USERSPACE_VPN, false)
+        val l2tpv3Mode =
+            if (protocol == VpnContract.PROTOCOL_L2TPV3) {
+                VpnContract.normalizeL2tpv3Mode(store.getString(KEY_L2TPV3_MODE))
+            } else {
+                VpnContract.L2TPV3_MODE_UDP1701
+            }
         val connectionMode =
             if (store.getString(KEY_CONNECTION_MODE) == VpnContract.MODE_PROXY_ONLY) {
                 VpnContract.MODE_PROXY_ONLY
@@ -300,6 +309,7 @@ internal class QuickSettingsConfigStore(
             swCompression = swCompression,
             multilink = multilink,
             forceUserspaceVpn = forceUserspaceVpn,
+            l2tpv3Mode = l2tpv3Mode,
             proxyAuthEnabled = store.getBoolean(KEY_PROXY_AUTH_ENABLED, false),
             proxyAuthUsername = store.getString(KEY_PROXY_AUTH_USERNAME).orEmpty(),
             proxyAuthPassword = decodedProxyAuthPassword,
@@ -382,6 +392,7 @@ internal class QuickSettingsConfigStore(
         private const val KEY_SW_COMPRESSION = "sw_compression"
         private const val KEY_MULTILINK = "multilink"
         private const val KEY_FORCE_USERSPACE_VPN = "force_userspace_vpn"
+        private const val KEY_L2TPV3_MODE = "l2tpv3_mode"
         private const val KEY_CONNECTION_MODE = "connection_mode"
         private const val KEY_SPLIT_TUNNEL_ENABLED = "split_tunnel_enabled"
         private const val KEY_SPLIT_TUNNEL_MODE = "split_tunnel_mode"

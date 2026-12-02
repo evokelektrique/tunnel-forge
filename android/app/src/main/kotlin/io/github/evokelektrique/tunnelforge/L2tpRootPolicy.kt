@@ -46,10 +46,11 @@ internal object L2tpRootPolicy {
         bindInterface: String,
         protocol: String,
         forceUserspaceVpn: Boolean,
+        l2tpv3Mode: String = VpnContract.L2TPV3_MODE_UDP1701,
         attemptPrefix: String,
         tag: String,
     ) {
-        if (protocol == VpnContract.PROTOCOL_PPTP) {
+        if (VpnContract.normalizeProtocol(protocol) == VpnContract.PROTOCOL_PPTP) {
             val helperPath = File(nativeLibraryDir, TunnelVpnService.PPTP_GRE_HELPER_LIB_NAME).absolutePath
             VpnBridge.nativeSetPptpRuntimeConfig(helperPath, bindInterface)
             return
@@ -57,7 +58,18 @@ internal object L2tpRootPolicy {
         val rootDetected = RootAccessDetector.isRootDetected()
         val decision = decideBackend(rootDetected = rootDetected, forceUserspaceVpn = forceUserspaceVpn)
         VpnTunnelEvents.emitEngineLog(decision.logLevel, tag, "$attemptPrefix${decision.logMessage}")
+        val requestedIp115 =
+            VpnContract.normalizeProtocol(protocol) == VpnContract.PROTOCOL_L2TPV3 &&
+                VpnContract.normalizeL2tpv3Mode(l2tpv3Mode) == VpnContract.L2TPV3_MODE_IP115
+        val v3IpEncap = requestedIp115 && decision.useRoot
+        if (requestedIp115 && !decision.useRoot) {
+            VpnTunnelEvents.emitEngineLog(
+                Log.INFO,
+                tag,
+                "${attemptPrefix}L2TPv3 IP protocol 115 requires root backend; falling back to UDP 1701",
+            )
+        }
         val helperPath = if (decision.useRoot) File(nativeLibraryDir, LIB_NAME).absolutePath else ""
-        VpnBridge.nativeSetL2tpRuntimeConfig(helperPath, bindInterface, decision.useRoot)
+        VpnBridge.nativeSetL2tpRuntimeConfig(helperPath, bindInterface, decision.useRoot, v3IpEncap)
     }
 }

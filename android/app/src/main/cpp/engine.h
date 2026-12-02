@@ -24,6 +24,7 @@
 /** Tunnel protocol selector passed from Kotlin/JNI. */
 #define TUNNEL_PROTOCOL_L2TP 0
 #define TUNNEL_PROTOCOL_PPTP 1
+#define TUNNEL_PROTOCOL_L2TPV3 2
 
 /** PPP authentication policy passed from Kotlin/JNI. */
 #define TUNNEL_PPP_AUTH_AUTO 0
@@ -80,7 +81,7 @@
 int util_protect_fd(int fd);
 void engine_set_socket_protection_enabled(int enabled);
 void engine_set_pptp_runtime_config(const char *helper_path, const char *bind_iface);
-void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, int use_root);
+void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, int use_root, int v3_ip_encap);
 int engine_probe_root_access(int timeout_ms);
 
 int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,

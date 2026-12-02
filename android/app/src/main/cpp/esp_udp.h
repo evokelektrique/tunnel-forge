@@ -61,6 +61,8 @@ typedef struct {
   uint8_t outbound_profile;
   /** Nonzero: ESP in UDP (RFC 3948), e.g. port 4500 with optional non-ESP marker prefix. */
   int udp_encap;
+  /** Transport-mode inner IP protocol: 0 or 17 = UDP (L2TP); 115 = L2TPv3 over IP (RFC 3931). */
+  uint8_t inner_proto;
   /** Our tunnel IPv4 in network byte order for the inner IP header on encrypt. */
   uint8_t ip_src[4];
   /** Peer tunnel IPv4 for the inner IP header on encrypt. */

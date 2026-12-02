@@ -463,6 +463,9 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           multilink: request.multilink,
           forceUserspaceVpn:
               !request.protocol.isPptp && request.forceUserspaceVpn,
+          l2tpv3Mode: request.protocol == TunnelProtocol.l2tpv3
+              ? request.l2tpv3Mode
+              : L2tpv3Mode.udp1701,
           dnsAutomatic: request.dnsAutomatic,
           dnsServers: request.dnsServers,
           mtu: request.mtu,

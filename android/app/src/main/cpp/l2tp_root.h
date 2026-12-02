@@ -48,6 +48,7 @@ typedef pid_t tf_l2tp_pid_t;
 
 typedef struct {
   int use_root;
+  int v3_ip_encap;
   char helper_path[512];
   char bind_iface[24];
 } l2tp_root_config_t;
@@ -89,6 +90,9 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
 void l2tp_root_xfrm_delete(l2tp_root_t *r);
 
 int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno);
+
+int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
+                             int *out_errno);
 
 int l2tp_root_start_stream(l2tp_root_t *r, int mode, int *out_errno);
 

@@ -37,6 +37,7 @@ object VpnContract {
     const val ARG_SW_COMPRESSION = "swCompression"
     const val ARG_MULTILINK = "multilink"
     const val ARG_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
+    const val ARG_L2TPV3_MODE = "l2tpv3Mode"
     const val ARG_DNS_AUTOMATIC = "dnsAutomatic"
     const val ARG_DNS_SERVERS = "dnsServers"
     const val ARG_DNS_SERVER_HOST = "host"
@@ -65,7 +66,23 @@ object VpnContract {
     const val MODE_VPN_TUNNEL = "vpnTunnel"
     const val MODE_PROXY_ONLY = "proxyOnly"
     const val PROTOCOL_L2TP = "l2tp"
+    const val PROTOCOL_L2TPV3 = "l2tpv3"
     const val PROTOCOL_PPTP = "pptp"
+    const val L2TPV3_MODE_UDP1701 = "udp1701"
+    const val L2TPV3_MODE_IP115 = "ip115"
+
+    fun normalizeProtocol(raw: String?): String =
+        when (raw?.trim()?.lowercase()) {
+            PROTOCOL_PPTP -> PROTOCOL_PPTP
+            PROTOCOL_L2TPV3 -> PROTOCOL_L2TPV3
+            else -> PROTOCOL_L2TP
+        }
+
+    fun normalizeL2tpv3Mode(raw: String?): String =
+        when (raw?.trim()?.lowercase()) {
+            L2TPV3_MODE_IP115 -> L2TPV3_MODE_IP115
+            else -> L2TPV3_MODE_UDP1701
+        }
     const val PPP_AUTH_AUTO = "auto"
     const val PPP_AUTH_MSCHAPV2 = "mschapv2"
     const val PPP_AUTH_CHAP_MD5 = "chap-md5"

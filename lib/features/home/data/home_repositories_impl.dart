@@ -629,6 +629,7 @@ class TunnelRepositoryImpl implements TunnelRepository {
       swCompression: request.swCompression,
       multilink: request.multilink,
       forceUserspaceVpn: request.forceUserspaceVpn,
+      l2tpv3Mode: request.l2tpv3Mode,
       connectionMode: request.connectionMode,
       user: request.user,
       password: request.password,

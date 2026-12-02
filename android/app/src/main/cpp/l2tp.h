@@ -13,12 +13,29 @@
 #include <sys/socket.h>
 
 typedef struct {
-  /** Remote tunnel/session IDs (place in outbound L2TP headers toward peer). */
+  /** Protocol version: 0 or 2 = L2TPv2 (RFC 2661); 3 = L2TPv3 (RFC 3931). */
+  int version;
+  /** Nonzero for L2TPv3 over IP protocol 115 (RFC 3931 sec 4.1.1) instead of UDP 1701. */
+  int v3_ip_encap;
+  /** Remote tunnel/session IDs (place in outbound L2TPv2 headers toward peer). */
   uint16_t tunnel_id;
   uint16_t session_id;
-  /** Local IDs we assigned (peer places these in headers toward us). */
+  /** Local IDs we assigned (peer places these in L2TPv2 headers toward us). */
   uint16_t peer_tunnel_id;
   uint16_t peer_session_id;
+  /** L2TPv3 (RFC 3931) 32-bit Control Connection IDs and Session IDs. */
+  uint32_t v3_local_ccid;
+  uint32_t v3_remote_ccid;
+  uint32_t v3_local_sid;
+  uint32_t v3_remote_sid;
+  /** L2TPv3 (RFC 3931) per-direction session cookies (0, 4, or 8 bytes) and L2-Specific Sublayer. */
+  uint8_t v3_tx_cookie[8];
+  uint8_t v3_tx_cookie_len;
+  uint8_t v3_rx_cookie[8];
+  uint8_t v3_rx_cookie_len;
+  uint8_t v3_tx_l2ss;
+  uint8_t v3_rx_l2ss;
+  uint32_t v3_tx_seq;
   /** Control-plane sequence: next Ns to send; Nr to send (= last peer Ns + 1 mod 2^16). */
   uint16_t send_ns;
   uint16_t recv_nr_expected;
@@ -82,6 +99,12 @@ typedef struct {
  * @return 0 on ICCN complete; -1 on I/O or protocol failure.
  */
 int l2tp_handshake(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s);
+
+/**
+ * Return 1 if @p data (@p len bytes) is an L2TP control message (RFC 2661 T-bit or RFC 3931 IP Session ID == 0),
+ * 0 otherwise (data frame or too short).
+ */
+int l2tp_is_control_packet(const l2tp_session_t *s, const uint8_t *data, size_t len);
 
 /**
  * RFC 2661 L2TPv2 data channel: extract PPP payload (handles L/S/O bits; L=0 short header).

@@ -189,6 +189,15 @@ final class ProfileFormForceUserspaceVpnChanged extends ProfileFormEvent {
   List<Object?> get props => [value];
 }
 
+final class ProfileFormL2tpv3ModeChanged extends ProfileFormEvent {
+  const ProfileFormL2tpv3ModeChanged(this.value);
+
+  final L2tpv3Mode value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
 final class _ProfileFormRootDetectedLoaded extends ProfileFormEvent {
   const _ProfileFormRootDetectedLoaded(this.value);
 
@@ -231,6 +240,7 @@ class ProfileFormState extends Equatable {
     this.multilink = PppSettingMode.auto,
     this.rootDetected = false,
     this.forceUserspaceVpn = false,
+    this.l2tpv3Mode = L2tpv3Mode.udp1701,
     this.favorite = false,
     this.subscriptionId,
     this.messageId = 0,
@@ -262,6 +272,7 @@ class ProfileFormState extends Equatable {
   final PppSettingMode multilink;
   final bool rootDetected;
   final bool forceUserspaceVpn;
+  final L2tpv3Mode l2tpv3Mode;
   final bool favorite;
   final String? subscriptionId;
   final int messageId;
@@ -307,6 +318,7 @@ class ProfileFormState extends Equatable {
     PppSettingMode? multilink,
     bool? rootDetected,
     bool? forceUserspaceVpn,
+    L2tpv3Mode? l2tpv3Mode,
     bool? favorite,
     String? subscriptionId,
     bool clearSubscriptionId = false,
@@ -340,6 +352,7 @@ class ProfileFormState extends Equatable {
       multilink: multilink ?? this.multilink,
       rootDetected: rootDetected ?? this.rootDetected,
       forceUserspaceVpn: forceUserspaceVpn ?? this.forceUserspaceVpn,
+      l2tpv3Mode: l2tpv3Mode ?? this.l2tpv3Mode,
       favorite: favorite ?? this.favorite,
       subscriptionId: clearSubscriptionId
           ? null
@@ -377,6 +390,7 @@ class ProfileFormState extends Equatable {
     multilink,
     rootDetected,
     forceUserspaceVpn,
+    l2tpv3Mode,
     favorite,
     subscriptionId,
     messageId,
@@ -512,6 +526,10 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       (event, emit) =>
           emit(state.copyWith(forceUserspaceVpn: event.value, saved: false)),
     );
+    on<ProfileFormL2tpv3ModeChanged>(
+      (event, emit) =>
+          emit(state.copyWith(l2tpv3Mode: event.value, saved: false)),
+    );
     on<_ProfileFormRootDetectedLoaded>(
       (event, emit) => emit(state.copyWith(rootDetected: event.value)),
     );
@@ -593,6 +611,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           multilink: PppSettingMode.auto,
           rootDetected: false,
           forceUserspaceVpn: false,
+          l2tpv3Mode: L2tpv3Mode.udp1701,
           favorite: false,
           clearSubscriptionId: true,
           saved: false,
@@ -638,6 +657,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         rootDetected: false,
         forceUserspaceVpn:
             !profile.protocol.isPptp && profile.forceUserspaceVpn,
+        l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
+            ? profile.l2tpv3Mode
+            : L2tpv3Mode.udp1701,
         favorite: profile.favorite,
         subscriptionId: profile.subscriptionId,
         clearSubscriptionId: profile.subscriptionId == null,
@@ -763,6 +785,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       favorite: state.favorite,
       subscriptionId: state.subscriptionId,
       forceUserspaceVpn: !state.protocol.isPptp && state.forceUserspaceVpn,
+      l2tpv3Mode: state.protocol == TunnelProtocol.l2tpv3 && state.rootDetected
+          ? state.l2tpv3Mode
+          : L2tpv3Mode.udp1701,
     );
   }
 

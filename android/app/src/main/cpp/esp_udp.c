@@ -541,11 +541,13 @@ int esp_try_decrypt(esp_keys_t *k, const uint8_t *in, size_t in_len, uint8_t *ou
   }
   uint8_t next_header = out[olen - 1];
   uint8_t pad_len = out[olen - 2];
-  if (next_header != 17) {
+  uint8_t want_next_header = (k->inner_proto == 115u) ? 115u : 17u;
+  if (next_header != want_next_header) {
     s_esp_drop_stats.next_header_bad++;
     esp_fail_capture(ESP_FAIL_NEXT_HEADER, in_len, esp_head, 8, 0, 0, 0, 0, next_header);
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: next_header=%u want=17", (unsigned)next_header);
-    return -1; /* UDP payload in transport mode */
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: next_header=%u want=%u", (unsigned)next_header,
+                      (unsigned)want_next_header);
+    return -1;
   }
   if ((size_t)pad_len + 2 > olen) {
     s_esp_drop_stats.pad_len_bad++;
@@ -555,7 +557,7 @@ int esp_try_decrypt(esp_keys_t *k, const uint8_t *in, size_t in_len, uint8_t *ou
   }
 
   size_t payload_len = olen - (size_t)pad_len - 2;
-  if (payload_len < 8) {
+  if (k->inner_proto != 115u && payload_len < 8) {
     esp_fail_capture(ESP_FAIL_PAYLOAD_SHORT, in_len, esp_head, 8, 0, 0, payload_len, 0, 0);
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: payload too short=%zu", payload_len);
     return -1; /* inner UDP header */
@@ -569,23 +571,32 @@ int esp_try_decrypt(esp_keys_t *k, const uint8_t *in, size_t in_len, uint8_t *ou
     }
   }
 
-  uint16_t udp_len = util_read_be16(out + 4);
-  if (udp_len < 8 || udp_len > payload_len) {
-    s_esp_drop_stats.udp_len_bad++;
-    esp_fail_capture(ESP_FAIL_UDP_LEN, in_len, esp_head, 8, udp_len, 0, payload_len, 0, 0);
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: udp_len=%u payload_len=%zu", (unsigned)udp_len,
-                      payload_len);
-    return -1;
+  if (k->inner_proto == 115u) {
+    if (payload_len > *out_len) {
+      s_esp_drop_stats.l2tp_len_bad++;
+      esp_fail_capture(ESP_FAIL_L2TP_CAP, in_len, esp_head, 8, 0, 0, payload_len, *out_len, 0);
+      return -1;
+    }
+    *out_len = payload_len;
+  } else {
+    uint16_t udp_len = util_read_be16(out + 4);
+    if (udp_len < 8 || udp_len > payload_len) {
+      s_esp_drop_stats.udp_len_bad++;
+      esp_fail_capture(ESP_FAIL_UDP_LEN, in_len, esp_head, 8, udp_len, 0, payload_len, 0, 0);
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: udp_len=%u payload_len=%zu", (unsigned)udp_len,
+                        payload_len);
+      return -1;
+    }
+    size_t l2tp_len = (size_t)udp_len - 8;
+    if (l2tp_len > *out_len) {
+      s_esp_drop_stats.l2tp_len_bad++;
+      esp_fail_capture(ESP_FAIL_L2TP_CAP, in_len, esp_head, 8, 0, 0, l2tp_len, *out_len, 0);
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: l2tp_len=%zu out_cap=%zu", l2tp_len, *out_len);
+      return -1;
+    }
+    memmove(out, out + 8, l2tp_len);
+    *out_len = l2tp_len;
   }
-  size_t l2tp_len = (size_t)udp_len - 8;
-  if (l2tp_len > *out_len) {
-    s_esp_drop_stats.l2tp_len_bad++;
-    esp_fail_capture(ESP_FAIL_L2TP_CAP, in_len, esp_head, 8, 0, 0, l2tp_len, *out_len, 0);
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "esp decrypt drop: l2tp_len=%zu out_cap=%zu", l2tp_len, *out_len);
-    return -1;
-  }
-  memmove(out, out + 8, l2tp_len);
-  *out_len = l2tp_len;
   if (replay_commit) {
     k->replay_top = replay_top_next;
     k->replay_bitmap = replay_bitmap_next;
@@ -647,31 +658,39 @@ static uint16_t ipv4_udp_checksum(const uint8_t ip_src[4], const uint8_t ip_dst[
 int esp_encrypt_send(int fd, esp_keys_t *k, const struct sockaddr *peer, socklen_t peer_len, const uint8_t *plain,
                      size_t plain_len) {
   if (k->enc_key_len == 0) {
+    if (k->io_send != NULL)
+      return k->io_send(k->io_ctx, plain, plain_len);
     return (int)sendto(fd, plain, plain_len, 0, peer, peer_len);
   }
 
-  /* Transport mode: wrap plaintext as UDP(src=encap socket, dst=1701) + L2TP payload. */
   uint8_t inner_buf[4096];
-  if (plain_len > UINT16_MAX - 8)
-    return -1;
-  if (plain_len + 8 > sizeof(inner_buf))
-    return -1;
-  memcpy(inner_buf + 8, plain, plain_len);
-  build_inner_udp(inner_buf, L2TP_PORT, L2TP_PORT, (uint16_t)plain_len);
-  /* CMake TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM (default ON): inner csum 0 often improves server interop. */
+  const uint8_t *esp_plain = plain;
+  size_t esp_plain_len = plain_len;
+  uint16_t inner_csum_logged = 0;
+  uint8_t next_header = (k->inner_proto == 115u) ? 115u : 17u;
+  if (next_header != 115u) {
+    /* Transport mode: wrap plaintext as UDP(src=dst=1701) + L2TP payload. */
+    if (plain_len > UINT16_MAX - 8)
+      return -1;
+    if (plain_len + 8 > sizeof(inner_buf))
+      return -1;
+    memcpy(inner_buf + 8, plain, plain_len);
+    build_inner_udp(inner_buf, L2TP_PORT, L2TP_PORT, (uint16_t)plain_len);
+    /* CMake TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM (default ON): inner csum 0 often improves server interop. */
 #if defined(TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM) && TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM
-  /* RFC 768: IPv4 UDP checksum optional; 0 = transmitter did not generate checksum. */
-  util_write_be16(inner_buf + 6, 0);
+    /* RFC 768: IPv4 UDP checksum optional; 0 = transmitter did not generate checksum. */
+    util_write_be16(inner_buf + 6, 0);
 #else
-  {
-    size_t ulen = 8 + plain_len;
-    uint16_t csum = ipv4_udp_checksum(k->ip_src, k->ip_dst, inner_buf, ulen);
-    util_write_be16(inner_buf + 6, csum);
-  }
+    {
+      size_t ulen = 8 + plain_len;
+      uint16_t csum = ipv4_udp_checksum(k->ip_src, k->ip_dst, inner_buf, ulen);
+      util_write_be16(inner_buf + 6, csum);
+    }
 #endif
-  const uint8_t *esp_plain = inner_buf;
-  size_t esp_plain_len = plain_len + 8;
-  uint16_t inner_csum_logged = util_read_be16(inner_buf + 6);
+    esp_plain = inner_buf;
+    esp_plain_len = plain_len + 8;
+    inner_csum_logged = util_read_be16(inner_buf + 6);
+  }
 
   uint8_t buf[4096];
   size_t off = 0;
@@ -709,7 +728,7 @@ int esp_encrypt_send(int fd, esp_keys_t *k, const struct sockaddr *peer, socklen
   for (size_t i = 0; i < pad_len; i++)
     tmp[esp_plain_len + i] = (uint8_t)(i + 1);
   tmp[esp_plain_len + pad_len] = (uint8_t)pad_len;
-  tmp[esp_plain_len + pad_len + 1] = 17; /* Next Header: UDP */
+  tmp[esp_plain_len + pad_len + 1] = next_header; /* Next Header: UDP (17) or L2TP (115) */
 
   if (esp_ensure_cipher_ctx(&k->cache.tx_cipher_ready, &k->cache.tx_cipher, &k->cache.tx_cipher_id,
                             &k->cache.tx_enc_len, k->cache.tx_enc_key, k->cipher, info, k->enc_key, k->enc_key_len,

@@ -231,7 +231,7 @@ static int recv_ppp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, so
     }
     const uint8_t *ppp_ptr = NULL;
     size_t ppp_len = 0;
-    if ((util_read_be16(plain + 0) & 0x8000u) != 0) {
+    if (l2tp_is_control_packet(l2tp, plain, plen)) {
       /* L2TP control message during PPP setup (HELLO, StopCCN, CDN, retransmits): ack it with a ZLB so the
        * LNS stops retransmitting, log result/error text, and abort immediately on remote teardown instead of
        * waiting for the LCP timeout. */

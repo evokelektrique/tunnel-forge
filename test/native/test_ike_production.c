@@ -70,6 +70,17 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
     *out_errno = ENOSYS;
   return -1;
 }
+void l2tp_root_xfrm_delete(l2tp_root_t *r) { (void)r; }
+int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
+                             int *out_errno) {
+  (void)r;
+  (void)peer_ipv4;
+  (void)ip_proto;
+  (void)local_ipv4_out;
+  if (out_errno != NULL)
+    *out_errno = ENOSYS;
+  return -1;
+}
 int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno) {
   (void)r;
   (void)peer_ipv4;

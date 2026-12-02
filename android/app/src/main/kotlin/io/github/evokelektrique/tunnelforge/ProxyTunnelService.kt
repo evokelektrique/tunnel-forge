@@ -132,12 +132,7 @@ class ProxyTunnelService : Service() {
                 val user = intent.getStringExtra(EXTRA_USER) ?: ""
                 val password = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
                 val psk = intent.getStringExtra(EXTRA_PSK) ?: ""
-                val protocol =
-                    if (intent.getStringExtra(EXTRA_PROTOCOL) == VpnContract.PROTOCOL_PPTP) {
-                        VpnContract.PROTOCOL_PPTP
-                    } else {
-                        VpnContract.PROTOCOL_L2TP
-                    }
+                val protocol = VpnContract.normalizeProtocol(intent.getStringExtra(EXTRA_PROTOCOL))
                 val pppAuth = TunnelLaunchConfig.normalizePppAuth(intent.getStringExtra(EXTRA_PPP_AUTH))
                 val mppe =
                     if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -151,6 +146,12 @@ class ProxyTunnelService : Service() {
                 val forceUserspaceVpn =
                     protocol != VpnContract.PROTOCOL_PPTP &&
                         intent.getBooleanExtra(EXTRA_FORCE_USERSPACE_VPN, false)
+                val l2tpv3Mode =
+                    if (protocol == VpnContract.PROTOCOL_L2TPV3) {
+                        VpnContract.normalizeL2tpv3Mode(intent.getStringExtra(EXTRA_L2TPV3_MODE))
+                    } else {
+                        VpnContract.L2TPV3_MODE_UDP1701
+                    }
                 val dnsAutomatic = intent.getBooleanExtra(EXTRA_DNS_AUTOMATIC, true)
                 val dnsServers = TunnelVpnService.manualDnsServersFromIntent(intent)
                 val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim().orEmpty()
@@ -166,7 +167,7 @@ class ProxyTunnelService : Service() {
                 VpnTunnelEvents.emitEngineLog(
                     Log.DEBUG,
                     TAG,
-                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=${server?.trim().orEmpty()} userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} http=$httpPort socks=$socksPort lan=${if (allowLanConnections) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
+                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol l2tpv3Mode=$l2tpv3Mode pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=${server?.trim().orEmpty()} userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} http=$httpPort socks=$socksPort lan=${if (allowLanConnections) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
                 )
                 if (server.isNullOrBlank()) {
                     VpnTunnelEvents.emit(VpnContract.TUNNEL_FAILED, "Invalid proxy arguments from the app.", attemptId)
@@ -223,6 +224,7 @@ class ProxyTunnelService : Service() {
                             swCompression = swCompression,
                             multilink = multilink,
                             forceUserspaceVpn = forceUserspaceVpn,
+                            l2tpv3Mode = l2tpv3Mode,
                             dnsAutomatic = dnsAutomatic,
                             dnsServers = dnsServers,
                             profileName = profileName,
@@ -356,6 +358,7 @@ class ProxyTunnelService : Service() {
         swCompression: String,
         multilink: String,
         forceUserspaceVpn: Boolean,
+        l2tpv3Mode: String,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         profileName: String,
@@ -476,6 +479,7 @@ class ProxyTunnelService : Service() {
                         swCompression = swCompression,
                         multilink = multilink,
                         forceUserspaceVpn = forceUserspaceVpn,
+                        l2tpv3Mode = l2tpv3Mode,
                         dnsAutomatic = dnsAutomatic,
                         dnsServers = dnsServers,
                         proxyConfig = proxyConfig,
@@ -608,6 +612,7 @@ class ProxyTunnelService : Service() {
         swCompression: String,
         multilink: String,
         forceUserspaceVpn: Boolean,
+        l2tpv3Mode: String,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         proxyConfig: ProxyRuntimeConfig,
@@ -640,6 +645,7 @@ class ProxyTunnelService : Service() {
                 bindInterface = monitor.activeInterfaceName().orEmpty(),
                 protocol = protocol,
                 forceUserspaceVpn = forceUserspaceVpn,
+                l2tpv3Mode = l2tpv3Mode,
                 attemptPrefix = prefixAttempt(attemptId),
                 tag = TAG,
             )
@@ -1353,6 +1359,7 @@ class ProxyTunnelService : Service() {
         const val EXTRA_SW_COMPRESSION = "swCompression"
         const val EXTRA_MULTILINK = "multilink"
         const val EXTRA_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
+        const val EXTRA_L2TPV3_MODE = "l2tpv3Mode"
         const val EXTRA_DNS_AUTOMATIC = "dnsAutomatic"
         const val EXTRA_DNS_SERVER_1_HOST = TunnelVpnService.EXTRA_DNS_SERVER_1_HOST
         const val EXTRA_DNS_SERVER_1_PROTOCOL = TunnelVpnService.EXTRA_DNS_SERVER_1_PROTOCOL

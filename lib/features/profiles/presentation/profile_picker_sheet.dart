@@ -1653,17 +1653,21 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
                     vertical: 2,
                   ),
                   decoration: BoxDecoration(
-                    color: widget.protocol.isPptp
-                        ? cs.secondaryContainer
-                        : cs.surfaceContainerHighest,
+                    color: switch (widget.protocol) {
+                      TunnelProtocol.pptp => cs.secondaryContainer,
+                      TunnelProtocol.l2tpv3 => cs.tertiaryContainer,
+                      TunnelProtocol.l2tp => cs.surfaceContainerHighest,
+                    },
                     borderRadius: BorderRadius.circular(6),
                   ),
                   child: Text(
                     widget.protocol.shortLabel,
                     style: tt.labelSmall?.copyWith(
-                      color: widget.protocol.isPptp
-                          ? cs.onSecondaryContainer
-                          : cs.onSurfaceVariant,
+                      color: switch (widget.protocol) {
+                        TunnelProtocol.pptp => cs.onSecondaryContainer,
+                        TunnelProtocol.l2tpv3 => cs.onTertiaryContainer,
+                        TunnelProtocol.l2tp => cs.onSurfaceVariant,
+                      },
                       fontWeight: FontWeight.w600,
                     ),
                   ),

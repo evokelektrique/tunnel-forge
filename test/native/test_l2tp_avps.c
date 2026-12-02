@@ -166,6 +166,45 @@ int main(void) {
   }
   if (assigned_tunnel != 0x1001u) return fail("stop assigned tunnel value");
 
+  /* RFC 3931 (L2TPv3) header, 32-bit AVPs, bytes AVP, and PW Capabilities List. */
+  ao = 0;
+  memset(pkt, 0, sizeof(pkt));
+  const uint8_t pw_caps[4] = {0x00u, 0x05u, 0x00u, 0x07u};
+  const uint8_t cookie[8] = {0x11u, 0x22u, 0x33u, 0x44u, 0x55u, 0x66u, 0x77u, 0x88u};
+  if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_ICRP) != 0) {
+    return fail("v3 msg type");
+  }
+  if (l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_LOCAL_SESSION_ID, 0x12345678u) != 0) {
+    return fail("v3 local sid");
+  }
+  if (l2tp_avp_append_bytes(avps, sizeof(avps), &ao, L2TP_AVP_PW_CAP_LIST, pw_caps, sizeof(pw_caps), 1) != 0) {
+    return fail("v3 pw caps");
+  }
+  if (l2tp_avp_append_bytes(avps, sizeof(avps), &ao, L2TP_AVP_ASSIGNED_COOKIE, cookie, sizeof(cookie), 0) != 0) {
+    return fail("v3 cookie");
+  }
+  if (l2tpv3_ctrl_build(pkt, sizeof(pkt), 0x89ABCDEFu, 4, 3, avps, ao, &pkt_len) != 0) {
+    return fail("build v3 ctrl");
+  }
+  if (util_read_be16(pkt + 0) != 0xC803u) return fail("v3 flags/ver");
+  if (util_read_be32(pkt + 4) != 0x89ABCDEFu) return fail("v3 ccid");
+  if (util_read_be16(pkt + 8) != 4u || util_read_be16(pkt + 10) != 3u) return fail("v3 ns nr");
+  uint32_t got_sid32 = 0u;
+  if (l2tp_avp_first_u32(pkt, pkt_len, L2TP_AVP_LOCAL_SESSION_ID, &got_sid32) != 0 || got_sid32 != 0x12345678u) {
+    return fail("v3 read u32");
+  }
+  if (l2tp_avp_pw_cap_contains(pkt, pkt_len, L2TP_PW_TYPE_PPP) != 0) return fail("v3 pw ppp present");
+  if (l2tp_avp_pw_cap_contains(pkt, pkt_len, 0x0001u) != -1) return fail("v3 pw missing rejected");
+  uint8_t got_cookie[8];
+  size_t got_cookie_len = 0u;
+  if (l2tp_avp_first_bytes(pkt, pkt_len, L2TP_AVP_ASSIGNED_COOKIE, got_cookie, sizeof(got_cookie), &got_cookie_len) != 0 ||
+      got_cookie_len != sizeof(cookie) || memcmp(got_cookie, cookie, sizeof(cookie)) != 0) {
+    return fail("v3 cookie read");
+  }
+  if (l2tp_avp_first_bytes(pkt, pkt_len, L2TP_AVP_ROUTER_ID, got_cookie, sizeof(got_cookie), &got_cookie_len) != 1) {
+    return fail("v3 absent avp");
+  }
+
   printf("ok\n");
   return 0;
 }

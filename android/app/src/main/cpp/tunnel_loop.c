@@ -72,9 +72,10 @@ void engine_set_pptp_runtime_config(const char *helper_path, const char *bind_if
   pthread_mutex_unlock(&g_pptp_cfg_lock);
 }
 
-void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, int use_root) {
+void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, int use_root, int v3_ip_encap) {
   pthread_mutex_lock(&g_l2tp_cfg_lock);
   g_l2tp_cfg.use_root = use_root ? 1 : 0;
+  g_l2tp_cfg.v3_ip_encap = (use_root && v3_ip_encap) ? 1 : 0;
   if (helper_path != NULL) {
     snprintf(g_l2tp_cfg.helper_path, sizeof(g_l2tp_cfg.helper_path), "%s", helper_path);
   } else {
@@ -366,7 +367,8 @@ static void tunnel_close_active_session(const char *reason, int send_teardown) {
     esp_keys_cleanup(&g_state.esp);
     return;
   }
-  if (send_teardown && g_state.l2tp.tunnel_id != 0) {
+  if (send_teardown &&
+      (g_state.l2tp.tunnel_id != 0 || (g_state.l2tp.version == 3 && g_state.l2tp.v3_remote_ccid != 0u))) {
     if (l2tp_send_teardown(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer, g_state.ike.peer_len,
                            &g_state.l2tp) != 0) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp teardown failed during close reason=%s",
@@ -423,6 +425,18 @@ void tunnel_set_failure(int kind, int code, int general_error) {
 }
 
 void tunnel_get_failure(int out[3]) { memcpy(out, worker_failure, sizeof(worker_failure)); }
+
+static const char *tunnel_protocol_name(int protocol) {
+  switch (protocol) {
+  case TUNNEL_PROTOCOL_PPTP:
+    return "pptp";
+  case TUNNEL_PROTOCOL_L2TPV3:
+    return "l2tpv3";
+  case TUNNEL_PROTOCOL_L2TP:
+  default:
+    return "l2tp";
+  }
+}
 
 static const char *tunnel_ppp_auth_name(int ppp_auth) {
   switch (ppp_auth) {
@@ -572,7 +586,7 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
   char mtu_label[16];
   tunnel_format_mtu_label(tun_mtu, mtu_label, sizeof(mtu_label));
   tunnel_log("tunnel negotiate protocol=%s server=%s tun_mtu=%s ppp_auth=%s mppe=%s lcp_ext=%s sw_comp=%s ml=%s",
-             protocol == TUNNEL_PROTOCOL_PPTP ? "pptp" : "l2tp", server, mtu_label, tunnel_ppp_auth_name(ppp_auth),
+             tunnel_protocol_name(protocol), server, mtu_label, tunnel_ppp_auth_name(ppp_auth),
              tunnel_mppe_mode_name(mppe_mode), tunnel_ppp_policy_name(lcp_extensions_mode),
              tunnel_ppp_policy_name(sw_compression_mode), tunnel_ppp_policy_name(multilink_mode));
 
@@ -580,11 +594,11 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
     return tunnel_negotiate_pptp(server, user, password, tun_mtu, ppp_auth, mppe_mode, lcp_extensions_mode,
                                  sw_compression_mode, multilink_mode);
   }
-  if (protocol != TUNNEL_PROTOCOL_L2TP) {
+  if (protocol != TUNNEL_PROTOCOL_L2TP && protocol != TUNNEL_PROTOCOL_L2TPV3) {
     return TUNNEL_EXIT_BAD_ARGS;
   }
 
-  g_state.protocol = TUNNEL_PROTOCOL_L2TP;
+  g_state.protocol = protocol;
   memset(&g_state.ike, 0, sizeof(g_state.ike));
   g_state.ike.esp_fd = -1;
   memset(&g_state.esp, 0, sizeof(g_state.esp));
@@ -594,6 +608,9 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
   pthread_mutex_lock(&g_l2tp_cfg_lock);
   l2tp_cfg = g_l2tp_cfg;
   pthread_mutex_unlock(&g_l2tp_cfg_lock);
+  if (protocol != TUNNEL_PROTOCOL_L2TPV3 || !l2tp_cfg.use_root) {
+    l2tp_cfg.v3_ip_encap = 0;
+  }
 
   if (ikev1_connect_ex(server, psk, &g_state.ike, &g_state.esp, &l2tp_cfg) != 0) {
     if (tunnel_should_stop()) {
@@ -606,14 +623,18 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
   }
 
   memset(&g_state.l2tp, 0, sizeof(g_state.l2tp));
+  g_state.l2tp.version = (protocol == TUNNEL_PROTOCOL_L2TPV3) ? 3 : 2;
+  g_state.l2tp.v3_ip_encap = l2tp_cfg.v3_ip_encap ? 1 : 0;
   if (l2tp_handshake(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer, g_state.ike.peer_len,
                      &g_state.l2tp) != 0) {
     if (tunnel_should_stop()) {
-      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during L2TP");
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during %s",
+                        protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP");
       tunnel_close_active_session("canceled during L2TP", 0);
       return TUNNEL_EXIT_STOPPED;
     }
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "L2TP handshake failed");
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "%s handshake failed",
+                      protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP");
     tunnel_close_active_session("L2TP handshake failed", 0);
     return TUNNEL_EXIT_L2TP_FAILED;
   }
@@ -622,15 +643,20 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
   int effective_tun_mtu = tun_mtu;
   /* The kernel XFRM limit accounts for encapsulation overhead before PPP negotiates its MTU. */
   if (g_state.ike.xfrm_max_tun_mtu > 0) {
+    int xfrm_cap = g_state.ike.xfrm_max_tun_mtu;
+    if (protocol == TUNNEL_PROTOCOL_L2TPV3) {
+      /* Account for up to 12 extra bytes (8B cookie + 4B L2SS) in RFC 3931 UDP data header. */
+      xfrm_cap = (xfrm_cap > 588) ? (xfrm_cap - 12) : 576;
+    }
     if (effective_tun_mtu <= 0) {
-      effective_tun_mtu = (g_state.ike.xfrm_max_tun_mtu < 1380) ? g_state.ike.xfrm_max_tun_mtu : 1380;
-      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "L2TP Kernel XFRM auto MTU=%d (max=%d)", effective_tun_mtu,
-                        g_state.ike.xfrm_max_tun_mtu);
-    } else if (effective_tun_mtu > g_state.ike.xfrm_max_tun_mtu) {
+      effective_tun_mtu = (xfrm_cap < 1380) ? xfrm_cap : 1380;
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "%s Kernel XFRM auto MTU=%d (max=%d)",
+                        protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", effective_tun_mtu, xfrm_cap);
+    } else if (effective_tun_mtu > xfrm_cap) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
-                        "L2TP Kernel XFRM clamped tun_mtu=%d -> %d (avoid inner fragmentation)", effective_tun_mtu,
-                        g_state.ike.xfrm_max_tun_mtu);
-      effective_tun_mtu = g_state.ike.xfrm_max_tun_mtu;
+                        "%s Kernel XFRM clamped tun_mtu=%d -> %d (avoid inner fragmentation)",
+                        protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", effective_tun_mtu, xfrm_cap);
+      effective_tun_mtu = xfrm_cap;
     }
   }
   int ppp_rc = ppp_negotiate_with_policies(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer,
@@ -650,7 +676,8 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
 
   /* Publish the L2TP session only after IKE, L2TP, and PPP all succeed. */
   g_state.ready = 1;
-  tunnel_log("tunnel negotiate ok (IKE+L2TP+PPP negotiated_mtu=%d)", tunnel_negotiated_mtu());
+  tunnel_log("tunnel negotiate ok (IKE+%s+PPP negotiated_mtu=%d)",
+             protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", tunnel_negotiated_mtu());
   return TUNNEL_EXIT_OK;
 }
 
@@ -941,7 +968,7 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
       /* Idle tick: send NAT-T keepalive when due (including Tier 1 XFRM NAT-T over ike_fd). */
       const int natt_keepalive_enabled =
           (!is_pptp && ((g_state.esp.udp_encap && g_state.esp.enc_key_len) ||
-                        (!is_l2tp_stream && g_state.ike.root != NULL && g_state.ike.nat_t)));
+                        (g_state.ike.root != NULL && g_state.ike.nat_t)));
       if (natt_keepalive_enabled) {
         time_t now = time(NULL);
         if (nat_t_keepalive_is_due(now, last_outbound_to_peer, NAT_T_KEEPALIVE_INTERVAL_SECS)) {
@@ -950,13 +977,14 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
           if (keepalive_len != 0u) {
             ssize_t sent = -1;
             int send_err = 0;
-            if (g_state.esp.io_send != NULL) {
-              sent = (ssize_t)g_state.esp.io_send(g_state.esp.io_ctx, keepalive, keepalive_len);
-              send_err = errno;
-            } else if (!g_state.esp.enc_key_len && g_state.ike.root != NULL) {
-              sent = (l2tp_root_udp_send(g_state.ike.root, keepalive, keepalive_len, &send_err) == 0)
+            if (!g_state.esp.enc_key_len && g_state.ike.root != NULL) {
+              sent = (l2tp_root_ike_send_async(g_state.ike.root, keepalive, keepalive_len, 0) == 0)
                          ? (ssize_t)keepalive_len
                          : -1;
+              send_err = errno;
+            } else if (g_state.esp.io_send != NULL) {
+              sent = (ssize_t)g_state.esp.io_send(g_state.esp.io_ctx, keepalive, keepalive_len);
+              send_err = errno;
             } else {
               sent = send(g_state.ike.esp_fd, keepalive, keepalive_len, 0);
               send_err = errno;
@@ -1220,8 +1248,7 @@ int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char
   atomic_store(&g_stop, 0);
   char mtu_label[16];
   tunnel_format_mtu_label(tunnel_sanitize_mtu(tun_mtu), mtu_label, sizeof(mtu_label));
-  tunnel_log("tunnel start protocol=%s server=%s tun_mtu=%s", protocol == TUNNEL_PROTOCOL_PPTP ? "pptp" : "l2tp",
-             server, mtu_label);
+  tunnel_log("tunnel start protocol=%s server=%s tun_mtu=%s", tunnel_protocol_name(protocol), server, mtu_label);
   int rc = tunnel_negotiate(server, user, password, psk, tun_mtu, protocol, ppp_auth, mppe_mode, lcp_extensions_mode,
                             sw_compression_mode, multilink_mode);
   if (rc != TUNNEL_EXIT_OK)

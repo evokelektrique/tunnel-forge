@@ -526,6 +526,24 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
                               ),
                             ),
                           ),
+                          if (state.protocol == TunnelProtocol.l2tpv3 &&
+                              state.rootDetected) ...[
+                            const SizedBox(height: 12),
+                            _pppSettingDropdown<L2tpv3Mode>(
+                              context: context,
+                              dropdownKey: const Key('l2tpv3_mode_dropdown'),
+                              label: t.l2tpv3Mode,
+                              helperText: t.l2tpv3ModeHelp,
+                              value: state.l2tpv3Mode,
+                              items: L2tpv3Mode.orderedValues,
+                              labelOf: (value) =>
+                                  value.localizedDropdownLabel(t),
+                              enabled: !state.loading && !state.saving,
+                              onChanged: (value) => context
+                                  .read<ProfileFormBloc>()
+                                  .add(ProfileFormL2tpv3ModeChanged(value)),
+                            ),
+                          ],
                           const SizedBox(height: 12),
                           TextField(
                             controller: _serverController,

@@ -53,6 +53,13 @@ void esp_decrypt_last_fail_snprint(char *buf, size_t buflen) {
   if (buflen)
     buf[0] = 0;
 }
+int l2tp_is_control_packet(const l2tp_session_t *s, const uint8_t *data, size_t len) {
+  if (data == NULL)
+    return 0;
+  if (s != NULL && s->version == 3 && s->v3_ip_encap)
+    return (len >= 4u && util_read_be32(data) == 0u) ? 1 : 0;
+  return (len >= 2u && (util_read_be16(data) & 0x8000u) != 0u) ? 1 : 0;
+}
 int l2tp_dispatch_incoming(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                            l2tp_session_t *s, const uint8_t *data, size_t len, packet_endpoint_t *endpoint,
                            ppp_session_t *ppp) {

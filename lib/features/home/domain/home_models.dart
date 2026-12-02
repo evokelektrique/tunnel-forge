@@ -101,6 +101,7 @@ class TunnelConnectRequest extends Equatable {
     this.swCompression = PppSettingMode.auto,
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
+    this.l2tpv3Mode = L2tpv3Mode.udp1701,
     required this.dnsAutomatic,
     required this.dnsServers,
     this.mtu,
@@ -123,6 +124,7 @@ class TunnelConnectRequest extends Equatable {
   final PppSettingMode swCompression;
   final PppSettingMode multilink;
   final bool forceUserspaceVpn;
+  final L2tpv3Mode l2tpv3Mode;
   final bool dnsAutomatic;
   final List<DnsServerConfig> dnsServers;
   final int? mtu;
@@ -146,6 +148,7 @@ class TunnelConnectRequest extends Equatable {
     swCompression,
     multilink,
     forceUserspaceVpn,
+    l2tpv3Mode,
     dnsAutomatic,
     dnsServers,
     mtu,
@@ -170,6 +173,7 @@ class QuickSettingsProfileConfig extends Equatable {
     this.swCompression = PppSettingMode.auto,
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
+    this.l2tpv3Mode = L2tpv3Mode.udp1701,
     required this.secretsMissing,
     required this.dnsAutomatic,
     required this.dnsServers,
@@ -192,6 +196,7 @@ class QuickSettingsProfileConfig extends Equatable {
   final PppSettingMode swCompression;
   final PppSettingMode multilink;
   final bool forceUserspaceVpn;
+  final L2tpv3Mode l2tpv3Mode;
   final bool secretsMissing;
   final bool dnsAutomatic;
   final List<DnsServerConfig> dnsServers;
@@ -215,6 +220,7 @@ class QuickSettingsProfileConfig extends Equatable {
     swCompression,
     multilink,
     forceUserspaceVpn,
+    l2tpv3Mode,
     secretsMissing,
     dnsAutomatic,
     dnsServers,

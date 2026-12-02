@@ -7,6 +7,7 @@ import androidx.annotation.Keep
 object VpnBridge {
     const val PROTOCOL_L2TP = 0
     const val PROTOCOL_PPTP = 1
+    const val PROTOCOL_L2TPV3 = 2
 
     const val PPP_AUTH_AUTO = 0
     const val PPP_AUTH_MSCHAPV2 = 1
@@ -43,7 +44,11 @@ object VpnBridge {
     const val EXIT_MULTILINK_FAILED = 19
 
     fun protocolCode(protocol: String): Int =
-        if (protocol == VpnContract.PROTOCOL_PPTP) PROTOCOL_PPTP else PROTOCOL_L2TP
+        when (VpnContract.normalizeProtocol(protocol)) {
+            VpnContract.PROTOCOL_PPTP -> PROTOCOL_PPTP
+            VpnContract.PROTOCOL_L2TPV3 -> PROTOCOL_L2TPV3
+            else -> PROTOCOL_L2TP
+        }
 
     fun pppAuthCode(pppAuth: String): Int =
         when (pppAuth) {
@@ -104,7 +109,12 @@ object VpnBridge {
     external fun nativeSetPptpRuntimeConfig(helperPath: String, bindInterface: String)
 
     @JvmStatic
-    external fun nativeSetL2tpRuntimeConfig(helperPath: String, bindInterface: String, useRoot: Boolean)
+    external fun nativeSetL2tpRuntimeConfig(
+        helperPath: String,
+        bindInterface: String,
+        useRoot: Boolean,
+        v3IpEncap: Boolean,
+    )
 
     @JvmStatic
     external fun nativeFailure(): IntArray

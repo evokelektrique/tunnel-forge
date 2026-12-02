@@ -239,6 +239,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
             multilink: row.profile.multilink,
             forceUserspaceVpn:
                 !row.profile.protocol.isPptp && row.profile.forceUserspaceVpn,
+            l2tpv3Mode: row.profile.protocol == TunnelProtocol.l2tpv3
+                ? row.profile.l2tpv3Mode
+                : L2tpv3Mode.udp1701,
             secretsMissing: row.secretsMissing,
             dnsAutomatic: row.profile.dnsAutomatic,
             dnsServers: row.profile.dnsAutomatic
@@ -647,6 +650,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
       swCompression: profile.swCompression,
       multilink: profile.multilink,
       forceUserspaceVpn: !profile.protocol.isPptp && profile.forceUserspaceVpn,
+      l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
+          ? profile.l2tpv3Mode
+          : L2tpv3Mode.udp1701,
       dnsAutomatic: profile.dnsAutomatic,
       dnsServers: dnsServers,
       mtu: profile.mtu,

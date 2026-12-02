@@ -419,4 +419,69 @@ class QuickSettingsConfigStoreTest {
         assertEquals(VpnContract.PPP_SETTING_OFF, parsed.swCompression)
         assertEquals(VpnContract.PPP_SETTING_ON, parsed.multilink)
     }
+
+    @Test
+    fun roundTripsL2tpv3ProtocolAndMapsRootAndBridgePolicies() {
+        val backing = InMemoryKeyValueStore()
+        val store = QuickSettingsConfigStore(backing, XorTestCipher())
+
+        val parsed =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "v3.example.com",
+                    VpnContract.ARG_PROTOCOL to VpnContract.PROTOCOL_L2TPV3,
+                    VpnContract.ARG_PSK to "v3-secret",
+                    VpnContract.ARG_MPPE to VpnContract.MPPE_ON,
+                    VpnContract.ARG_FORCE_USERSPACE_VPN to true,
+                ),
+            )
+        assertNotNull(parsed)
+        assertEquals(VpnContract.PROTOCOL_L2TPV3, parsed!!.protocol)
+        assertEquals("v3-secret", parsed.psk)
+        assertEquals(VpnContract.MPPE_AUTO, parsed.mppe)
+        assertTrue(parsed.forceUserspaceVpn)
+        assertEquals(VpnBridge.PROTOCOL_L2TPV3, VpnBridge.protocolCode(parsed.protocol))
+
+        store.save(parsed)
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(VpnContract.PROTOCOL_L2TPV3, loaded!!.protocol)
+        assertEquals("v3-secret", loaded.psk)
+        assertTrue(loaded.forceUserspaceVpn)
+
+        val rootDecision = L2tpRootPolicy.decideBackend(rootDetected = true, forceUserspaceVpn = false)
+        assertTrue(rootDecision.useRoot)
+    }
+
+    @Test
+    fun roundTripsL2tpv3ModeAndClampsNonL2tpv3() {
+        val backing = InMemoryKeyValueStore()
+        val store = QuickSettingsConfigStore(backing, XorTestCipher())
+
+        val parsed =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "v3.example.com",
+                    VpnContract.ARG_PROTOCOL to VpnContract.PROTOCOL_L2TPV3,
+                    VpnContract.ARG_L2TPV3_MODE to VpnContract.L2TPV3_MODE_IP115,
+                ),
+            )
+        assertNotNull(parsed)
+        assertEquals(VpnContract.L2TPV3_MODE_IP115, parsed!!.l2tpv3Mode)
+
+        store.save(parsed)
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(VpnContract.L2TPV3_MODE_IP115, loaded!!.l2tpv3Mode)
+
+        val l2tpFallback =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "v2.example.com",
+                    VpnContract.ARG_PROTOCOL to VpnContract.PROTOCOL_L2TP,
+                    VpnContract.ARG_L2TPV3_MODE to VpnContract.L2TPV3_MODE_IP115,
+                ),
+            )
+        assertEquals(VpnContract.L2TPV3_MODE_UDP1701, l2tpFallback!!.l2tpv3Mode)
+    }
 }

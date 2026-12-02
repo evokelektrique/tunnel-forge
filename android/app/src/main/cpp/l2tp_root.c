@@ -488,15 +488,28 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
   return rc;
 }
 
-int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno) {
+int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
+                             int *out_errno) {
   if (peer_ipv4 == NULL) {
     if (out_errno != NULL)
       *out_errno = EINVAL;
     return -1;
   }
-  uint8_t rep[8];
+  uint8_t rep[16];
   size_t rlen = 0u;
-  return l2tp_root_rpc(r, TF_L2TP_CMD_OPEN_RAW_ESP, 0u, peer_ipv4, 4u, rep, sizeof(rep), &rlen, 5000, out_errno);
+  int rc = l2tp_root_rpc(r, TF_L2TP_CMD_OPEN_RAW_ESP, ip_proto, peer_ipv4, 4u, rep, sizeof(rep), &rlen, 5000, out_errno);
+  if (rc == 0 && local_ipv4_out != NULL) {
+    if (rlen >= 8u) {
+      memcpy(local_ipv4_out, rep + 4u, 4u);
+    } else {
+      memset(local_ipv4_out, 0, 4u);
+    }
+  }
+  return rc;
+}
+
+int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno) {
+  return l2tp_root_open_raw_proto(r, peer_ipv4, 50u, NULL, out_errno);
 }
 
 int l2tp_root_start_stream(l2tp_root_t *r, int mode, int *out_errno) {

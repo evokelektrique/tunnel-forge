@@ -27,6 +27,7 @@ internal data class TunnelLaunchConfig(
     val swCompression: String = VpnContract.PPP_SETTING_AUTO,
     val multilink: String = VpnContract.PPP_SETTING_AUTO,
     val forceUserspaceVpn: Boolean = false,
+    val l2tpv3Mode: String = VpnContract.L2TPV3_MODE_UDP1701,
     val proxyAuthEnabled: Boolean = false,
     val proxyAuthUsername: String = "",
     val proxyAuthPassword: String = "",
@@ -79,12 +80,7 @@ internal data class TunnelLaunchConfig(
                 }
             val inclusivePackages = parsePackageList(args[VpnContract.ARG_SPLIT_TUNNEL_INCLUSIVE_PACKAGES])
             val exclusivePackages = parsePackageList(args[VpnContract.ARG_SPLIT_TUNNEL_EXCLUSIVE_PACKAGES])
-            val protocol =
-                if ((args[VpnContract.ARG_PROTOCOL] as? String) == VpnContract.PROTOCOL_PPTP) {
-                    VpnContract.PROTOCOL_PPTP
-                } else {
-                    VpnContract.PROTOCOL_L2TP
-                }
+            val protocol = VpnContract.normalizeProtocol(args[VpnContract.ARG_PROTOCOL] as? String)
             val pppAuth = normalizePppAuth(args[VpnContract.ARG_PPP_AUTH] as? String)
             val mppe =
                 if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -98,6 +94,12 @@ internal data class TunnelLaunchConfig(
             val forceUserspaceVpn =
                 protocol != VpnContract.PROTOCOL_PPTP &&
                     (args[VpnContract.ARG_FORCE_USERSPACE_VPN] as? Boolean ?: false)
+            val l2tpv3Mode =
+                if (protocol == VpnContract.PROTOCOL_L2TPV3) {
+                    VpnContract.normalizeL2tpv3Mode(args[VpnContract.ARG_L2TPV3_MODE] as? String)
+                } else {
+                    VpnContract.L2TPV3_MODE_UDP1701
+                }
             val proxyHttpPort = sanitizePort(args[VpnContract.ARG_PROXY_HTTP_PORT], ProxyTunnelService.DEFAULT_HTTP_PORT)
             val proxySocksPort = sanitizePort(args[VpnContract.ARG_PROXY_SOCKS_PORT], ProxyTunnelService.DEFAULT_SOCKS_PORT)
             val proxyAllowLan = args[VpnContract.ARG_PROXY_ALLOW_LAN] as? Boolean ?: false
@@ -130,6 +132,7 @@ internal data class TunnelLaunchConfig(
                 swCompression = swCompression,
                 multilink = multilink,
                 forceUserspaceVpn = forceUserspaceVpn,
+                l2tpv3Mode = l2tpv3Mode,
                 proxyAuthEnabled = proxyAuthEnabled,
                 proxyAuthUsername = proxyAuthUsername,
                 proxyAuthPassword = proxyAuthPassword,

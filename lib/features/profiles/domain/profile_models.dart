@@ -6,6 +6,7 @@ import 'package:tunnel_forge/l10n/generated/app_localizations_en.dart';
 /// VPN tunneling protocol selected per saved profile.
 enum TunnelProtocol {
   l2tp('l2tp', 'L2TP'),
+  l2tpv3('l2tpv3', 'L2TPv3'),
   pptp('pptp', 'PPTP');
 
   const TunnelProtocol(this.jsonValue, this.shortLabel);
@@ -17,12 +18,14 @@ enum TunnelProtocol {
 
   static const List<TunnelProtocol> orderedValues = <TunnelProtocol>[
     TunnelProtocol.l2tp,
+    TunnelProtocol.l2tpv3,
     TunnelProtocol.pptp,
   ];
 
   String localizedDropdownLabel(AppLocalizations t) {
     return switch (this) {
       TunnelProtocol.l2tp => t.protocolL2tp,
+      TunnelProtocol.l2tpv3 => t.protocolL2tpv3,
       TunnelProtocol.pptp => t.protocolPptpRoot,
     };
   }
@@ -35,7 +38,44 @@ enum TunnelProtocol {
     if (raw is! String) return null;
     return switch (raw.trim().toLowerCase()) {
       'l2tp' => TunnelProtocol.l2tp,
+      'l2tpv3' => TunnelProtocol.l2tpv3,
       'pptp' => TunnelProtocol.pptp,
+      _ => null,
+    };
+  }
+}
+
+/// L2TPv3 transport encapsulation mode (IP protocol 115 requires root).
+enum L2tpv3Mode {
+  udp1701('udp1701', 'UDP 1701'),
+  ip115('ip115', 'IP protocol 115');
+
+  const L2tpv3Mode(this.jsonValue, this.shortLabel);
+
+  final String jsonValue;
+  final String shortLabel;
+
+  static const List<L2tpv3Mode> orderedValues = <L2tpv3Mode>[
+    L2tpv3Mode.udp1701,
+    L2tpv3Mode.ip115,
+  ];
+
+  String localizedDropdownLabel(AppLocalizations t) {
+    return switch (this) {
+      L2tpv3Mode.udp1701 => t.l2tpv3ModeUdp1701,
+      L2tpv3Mode.ip115 => t.l2tpv3ModeIp115,
+    };
+  }
+
+  static L2tpv3Mode fromJson(Object? raw) {
+    return tryParseWire(raw) ?? L2tpv3Mode.udp1701;
+  }
+
+  static L2tpv3Mode? tryParseWire(Object? raw) {
+    if (raw is! String) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'udp1701' || 'udp' => L2tpv3Mode.udp1701,
+      'ip115' || 'ip' => L2tpv3Mode.ip115,
       _ => null,
     };
   }
@@ -730,6 +770,7 @@ class Profile {
     this.favorite = false,
     this.subscriptionId,
     this.forceUserspaceVpn = false,
+    this.l2tpv3Mode = L2tpv3Mode.udp1701,
   });
 
   /// Maximum number of profiles a user can mark as favorites.
@@ -776,6 +817,9 @@ class Profile {
   /// When true on rooted devices, L2TP uses the userspace IPsec backend instead of root.
   final bool forceUserspaceVpn;
 
+  /// L2TPv3 transport encapsulation mode (IP protocol 115 requires root).
+  final L2tpv3Mode l2tpv3Mode;
+
   static bool isIncompatiblePppAuthAndMppe(
     TunnelProtocol protocol,
     PppAuthMethod pppAuth,
@@ -797,6 +841,7 @@ class Profile {
     String? subscriptionId,
     bool clearSubscriptionId = false,
     bool? forceUserspaceVpn,
+    L2tpv3Mode? l2tpv3Mode,
   }) {
     final nextProtocol = protocol ?? this.protocol;
     return Profile(
@@ -825,6 +870,9 @@ class Profile {
       forceUserspaceVpn: nextProtocol.isPptp
           ? false
           : (forceUserspaceVpn ?? this.forceUserspaceVpn),
+      l2tpv3Mode: nextProtocol == TunnelProtocol.l2tpv3
+          ? (l2tpv3Mode ?? this.l2tpv3Mode)
+          : L2tpv3Mode.udp1701,
     );
   }
 
@@ -1024,6 +1072,8 @@ class Profile {
     if (subscriptionId != null && subscriptionId!.isNotEmpty)
       'subscriptionId': subscriptionId,
     if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': true,
+    if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
+      'l2tpv3Mode': l2tpv3Mode.jsonValue,
   };
 
   static Profile? tryFromJson(Object? raw) {
@@ -1078,6 +1128,9 @@ class Profile {
         !protocol.isPptp &&
         m['forceUserspaceVpn'] is bool &&
         (m['forceUserspaceVpn'] as bool);
+    final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
+        ? L2tpv3Mode.fromJson(m['l2tpv3Mode'])
+        : L2tpv3Mode.udp1701;
     return Profile(
       id: id,
       displayName: displayName,
@@ -1098,6 +1151,7 @@ class Profile {
       favorite: favorite,
       subscriptionId: subscriptionId,
       forceUserspaceVpn: forceUserspaceVpn,
+      l2tpv3Mode: l2tpv3Mode,
     );
   }
 
@@ -1122,7 +1176,8 @@ class Profile {
         mtu == other.mtu &&
         favorite == other.favorite &&
         subscriptionId == other.subscriptionId &&
-        forceUserspaceVpn == other.forceUserspaceVpn;
+        forceUserspaceVpn == other.forceUserspaceVpn &&
+        l2tpv3Mode == other.l2tpv3Mode;
   }
 
   @override
@@ -1146,5 +1201,6 @@ class Profile {
     favorite,
     subscriptionId,
     forceUserspaceVpn,
+    l2tpv3Mode,
   );
 }

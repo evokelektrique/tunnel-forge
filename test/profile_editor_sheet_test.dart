@@ -208,4 +208,34 @@ void main() {
     expect(savedRow.psk, isEmpty);
     expect(savedRow.secretsMissing, isFalse);
   });
+
+  testWidgets('editor selects L2TPv3 with IPsec PSK and saves protocol', (
+    tester,
+  ) async {
+    final store = await buildStore();
+    const profile = Profile(
+      id: 'profile-l2tpv3',
+      displayName: 'Core v3',
+      server: 'v3.example.com',
+      user: 'alice',
+      protocol: TunnelProtocol.l2tp,
+    );
+    await store.upsertProfile(profile, password: 'pw', psk: 'v3-psk');
+
+    await pumpHost(tester, store: store, profileId: profile.id);
+
+    await tester.tap(find.byKey(const Key('protocol_dropdown')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('L2TPv3').last);
+    await tester.pumpAndSettle();
+
+    expect(find.text('IPsec PSK'), findsOneWidget);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+
+    final savedRow = await store.loadProfileWithSecrets(profile.id);
+    expect(savedRow, isNotNull);
+    expect(savedRow!.profile.protocol, TunnelProtocol.l2tpv3);
+    expect(savedRow.psk, 'v3-psk');
+  });
 }

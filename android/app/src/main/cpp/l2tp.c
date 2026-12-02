@@ -13,6 +13,7 @@
 
 #include <android/log.h>
 #include <errno.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
@@ -343,16 +344,40 @@ static int esp_prepare_profile_variant(const esp_keys_t *src, esp_keys_t *dst, i
   return 0;
 }
 
+static int build_ctrl_packet(const l2tp_session_t *s, uint8_t *out, size_t cap, const uint8_t *avps, size_t avp_len,
+                             size_t *out_len) {
+  if (s != NULL && s->version == 3) {
+    if (s->v3_ip_encap) {
+      if (out == NULL || out_len == NULL || cap < 4u)
+        return -1;
+      util_write_be32(out, 0u);
+      size_t inner_len = 0u;
+      if (l2tpv3_ctrl_build(out + 4u, cap - 4u, s->v3_remote_ccid, s->send_ns, s->recv_nr_expected, avps, avp_len,
+                            &inner_len) != 0)
+        return -1;
+      *out_len = 4u + inner_len;
+      return 0;
+    }
+    return l2tpv3_ctrl_build(out, cap, s->v3_remote_ccid, s->send_ns, s->recv_nr_expected, avps, avp_len, out_len);
+  }
+  return l2tp_ctrl_build(out, cap, s->tunnel_id, s->session_id, s->send_ns, s->recv_nr_expected, avps, avp_len,
+                         out_len);
+}
+
 static int send_ctrl(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s,
                      const uint8_t *avps, size_t avp_len) {
   uint8_t pkt[2048];
   size_t tot = 0;
-  if (l2tp_ctrl_build(pkt, sizeof(pkt), s->tunnel_id, s->session_id, s->send_ns, s->recv_nr_expected, avps, avp_len,
-                      &tot) != 0) {
+  if (build_ctrl_packet(s, pkt, sizeof(pkt), avps, avp_len, &tot) != 0) {
     return -1;
   }
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp send_ctrl: tid=%u sid=%u ns=%u nr=%u avp_len=%zu pkt_len=%zu",
-                    s->tunnel_id, s->session_id, s->send_ns, s->recv_nr_expected, avp_len, tot);
+  if (s->version == 3) {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 send_ctrl: ccid=%u ns=%u nr=%u avp_len=%zu pkt_len=%zu",
+                      (unsigned)s->v3_remote_ccid, s->send_ns, s->recv_nr_expected, avp_len, tot);
+  } else {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp send_ctrl: tid=%u sid=%u ns=%u nr=%u avp_len=%zu pkt_len=%zu",
+                      s->tunnel_id, s->session_id, s->send_ns, s->recv_nr_expected, avp_len, tot);
+  }
   char hexbuf[256];
   size_t hlen = tot < 32 ? tot : 32;
   for (size_t hi = 0; hi < hlen; hi++)
@@ -368,12 +393,11 @@ static int send_ctrl(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, s
   return 0;
 }
 
-/** Zero-Length Body: 12-byte control header only (RFC 2661 sec 5.8). */
+/** Zero-Length Body: 12-byte control header (plus 4-byte zero Session ID for L2TPv3 over IP; RFC 2661/3931). */
 static int send_zlb(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s) {
-  uint8_t pkt[L2TP_CTRL_HDR];
+  uint8_t pkt[4u + L2TP_CTRL_HDR];
   size_t pkt_len = 0;
-  if (l2tp_ctrl_build(pkt, sizeof(pkt), s->tunnel_id, s->session_id, s->send_ns, s->recv_nr_expected, NULL, 0,
-                      &pkt_len) != 0) {
+  if (build_ctrl_packet(s, pkt, sizeof(pkt), NULL, 0, &pkt_len) != 0) {
     return -1;
   }
   if (esp_encrypt_send(esp_fd, esp, peer, peer_len, pkt, pkt_len) < 0)
@@ -383,7 +407,45 @@ static int send_zlb(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, so
 
 int l2tp_send_teardown(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                        l2tp_session_t *s) {
-  if (esp == NULL || peer == NULL || s == NULL || s->tunnel_id == 0)
+  if (esp == NULL || peer == NULL || s == NULL)
+    return -1;
+  if (s->version == 3) {
+    if (s->v3_remote_ccid == 0 && s->v3_local_ccid == 0)
+      return -1;
+    int rc = 0;
+    if (s->v3_local_sid != 0 && s->v3_remote_sid != 0) {
+      uint8_t avps[64];
+      size_t ao = 0;
+      if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_CDN) != 0 ||
+          l2tp_avp_append_result(avps, sizeof(avps), &ao, 3, 0) != 0 ||
+          l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_LOCAL_SESSION_ID, s->v3_local_sid) != 0 ||
+          l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_REMOTE_SESSION_ID, s->v3_remote_sid) != 0 ||
+          send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0) {
+        rc = -1;
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tpv3 teardown: CDN send failed");
+      } else {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 teardown: CDN sent ccid=%u sid=%u",
+                          (unsigned)s->v3_remote_ccid, (unsigned)s->v3_remote_sid);
+      }
+    }
+    if (s->v3_local_ccid != 0) {
+      uint8_t avps[64];
+      size_t ao = 0;
+      if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_STOPCCN) != 0 ||
+          l2tp_avp_append_result(avps, sizeof(avps), &ao, 6, 0) != 0 ||
+          l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_ASSIGNED_CCID, s->v3_local_ccid) != 0 ||
+          send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0) {
+        rc = -1;
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tpv3 teardown: STOPCCN send failed");
+      } else {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 teardown: STOPCCN sent ccid=%u",
+                          (unsigned)s->v3_remote_ccid);
+      }
+    }
+    return rc;
+  }
+
+  if (s->tunnel_id == 0)
     return -1;
 
   int rc = 0;
@@ -426,7 +488,8 @@ int l2tp_send_teardown(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer,
 }
 
 int l2tp_send_hello(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s) {
-  if (esp == NULL || peer == NULL || s == NULL || s->tunnel_id == 0) {
+  if (esp == NULL || peer == NULL || s == NULL ||
+      (s->version == 3 ? s->v3_remote_ccid == 0u : s->tunnel_id == 0u)) {
     errno = EINVAL;
     return -1;
   }
@@ -439,8 +502,13 @@ int l2tp_send_hello(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, so
   if (send_ctrl(esp_fd, esp, peer, peer_len, &ctrl, avps, ao) != 0)
     return -1;
   s->send_ns = ctrl.send_ns;
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: sent HELLO keepalive tid=%u ns=%u", (unsigned)s->tunnel_id,
-                    (unsigned)(s->send_ns - 1u));
+  if (s->version == 3) {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3: sent HELLO keepalive ccid=%u ns=%u",
+                      (unsigned)s->v3_remote_ccid, (unsigned)(s->send_ns - 1u));
+  } else {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: sent HELLO keepalive tid=%u ns=%u", (unsigned)s->tunnel_id,
+                      (unsigned)(s->send_ns - 1u));
+  }
   return 0;
 }
 
@@ -453,6 +521,32 @@ static int new_tunnel_id(uint16_t *id) {
     if (n != sizeof(*id))
       return -1;
   } while (*id == 0);
+  return 0;
+}
+
+static int new_random_nonzero_u32(uint32_t *id) {
+  do {
+    ssize_t n;
+    do {
+      n = getrandom(id, sizeof(*id), 0);
+    } while (n < 0 && errno == EINTR);
+    if (n != sizeof(*id))
+      return -1;
+  } while (*id == 0u);
+  return 0;
+}
+
+static int new_random_bytes(uint8_t *buf, size_t len) {
+  size_t got = 0u;
+  while (got < len) {
+    ssize_t n = getrandom(buf + got, len - got, 0);
+    if (n < 0) {
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+    got += (size_t)n;
+  }
   return 0;
 }
 
@@ -486,12 +580,23 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp recv_ctrl: recv_plain failed/timeout ilen=%d", ilen);
       return -1;
     }
+    if (s != NULL && s->version == 3 && s->v3_ip_encap) {
+      if (ilen < 4 || util_read_be32(in) != 0u)
+        continue;
+      ilen -= 4;
+      memmove(in, in + 4, (size_t)ilen);
+    }
     if (ilen < 2)
       continue;
     uint16_t flags = util_read_be16(in);
-    /* RFC 2661 control messages must set both T (0x8000) and L (0x4000). Skip stale/early data frames (T=0). */
+    /* RFC 2661 / RFC 3931 control messages must set both T (0x8000) and L (0x4000). Skip non-control frames. */
     if ((flags & 0xc000u) != 0xc000u) {
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring non-control packet flags=0x%04x ilen=%d",
+                        (unsigned)flags, ilen);
+      continue;
+    }
+    if (s != NULL && s->version == 3 && (flags & 0x000fu) != 3u) {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 recv_ctrl: ignoring non-v3 packet flags=0x%04x ilen=%d",
                         (unsigned)flags, ilen);
       continue;
     }
@@ -507,31 +612,44 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
     }
     uint16_t pkt_tid = util_read_be16(in + 4);
     uint16_t pkt_sid = util_read_be16(in + 6);
-    if (s != NULL && s->peer_tunnel_id != 0u && pkt_tid != 0u && pkt_tid != s->peer_tunnel_id) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong tid=%u want=%u",
-                        (unsigned)pkt_tid, (unsigned)s->peer_tunnel_id);
-      continue;
-    }
-    if (s != NULL && s->peer_session_id != 0u && pkt_sid != 0u && pkt_sid != s->peer_session_id) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong sid=%u want=%u",
-                        (unsigned)pkt_sid, (unsigned)s->peer_session_id);
-      continue;
+    if (s != NULL && s->version == 3) {
+      uint32_t pkt_ccid = util_read_be32(in + 4);
+      if (s->v3_local_ccid != 0u && pkt_ccid != 0u && pkt_ccid != s->v3_local_ccid) {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                          "l2tpv3 recv_ctrl: ignoring control packet for wrong ccid=%u want=%u",
+                          (unsigned)pkt_ccid, (unsigned)s->v3_local_ccid);
+        continue;
+      }
+    } else {
+      if (s != NULL && s->peer_tunnel_id != 0u && pkt_tid != 0u && pkt_tid != s->peer_tunnel_id) {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong tid=%u want=%u",
+                          (unsigned)pkt_tid, (unsigned)s->peer_tunnel_id);
+        continue;
+      }
+      if (s != NULL && s->peer_session_id != 0u && pkt_sid != 0u && pkt_sid != s->peer_session_id) {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong sid=%u want=%u",
+                          (unsigned)pkt_sid, (unsigned)s->peer_session_id);
+        continue;
+      }
     }
     uint16_t peer_ns, peer_nr;
     if (l2tp_ctrl_get_ns_nr(in, (size_t)ilen, &peer_ns, &peer_nr) != 0)
       continue;
-    if (ilen > (int)L2TP_CTRL_HDR && (s == NULL || peer_ns == s->recv_nr_expected))
+    uint16_t parsed_mt = 0;
+    int has_mt = (l2tp_ctrl_msg_type(in, (size_t)ilen, &parsed_mt) == 0);
+    if (ilen > (int)L2TP_CTRL_HDR && (!has_mt || parsed_mt != L2TP_MSG_ACK) &&
+        (s == NULL || peer_ns == s->recv_nr_expected)) {
       ingest_peer_ns(s, peer_ns);
+    }
     if (l2tp_ctrl_result_ok(in, (size_t)ilen) != 0) {
       if (out_result_err != NULL)
         *out_result_err = 1;
-      uint16_t mt_dbg = 0;
+      uint16_t mt_dbg = has_mt ? parsed_mt : 0;
       uint16_t result_code = 0;
       uint16_t error_code = 0;
       char error_msg[128];
       error_msg[0] = '\0';
       int details = l2tp_ctrl_result_details(in, (size_t)ilen, &result_code, &error_code, error_msg, sizeof(error_msg));
-      (void)l2tp_ctrl_msg_type(in, (size_t)ilen, &mt_dbg);
       if (details == 0 && (mt_dbg == 4 || mt_dbg == 14))
         tunnel_set_failure(mt_dbg == 4 ? 2 : 3, result_code, error_code);
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
@@ -545,7 +663,7 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
     if (out_nr != NULL)
       *out_nr = peer_nr;
     if (out_mt) {
-      if (l2tp_ctrl_msg_type(in, (size_t)ilen, out_mt) != 0) {
+      if (!has_mt) {
         // ZLB/ACK control packets may have no Message Type AVP.
         *out_mt = 0;
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
@@ -554,6 +672,7 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
                           ilen, (unsigned)flags, (unsigned)peer_ns, (unsigned)peer_nr,
                           s != NULL ? (unsigned)s->recv_nr_expected : 0u);
       } else {
+        *out_mt = parsed_mt;
         tunnel_engine_log(
             ANDROID_LOG_DEBUG, LOG_TAG,
             "l2tp ctrl recv: mt=%u ilen=%d flags=0x%04x peer_tid=%u peer_sid=%u peer_ns=%u peer_nr=%u local_nr_now=%u",
@@ -574,8 +693,8 @@ static int recv_until_mt(int esp_fd, esp_keys_t *esp, const struct sockaddr *pee
       return -1;
     if (mt == want_mt)
       return ilen;
-    if (mt == 0) {
-      // ZLB or control ack with no Message Type AVP.
+    if (mt == 0 || mt == L2TP_MSG_ACK) {
+      // ZLB or explicit ACK (RFC 3931 sec 3.2.1).
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "l2tp ctrl recv: zlb/ack while waiting want=%u iter=%d send_ns=%u recv_nr=%u",
                         (unsigned)want_mt, i, (unsigned)s->send_ns, (unsigned)s->recv_nr_expected);
@@ -638,9 +757,78 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
  *
  * @return 0 when ICCN is sent and session is ready; -1 on timeout, parse, or send failure.
  */
+static int recv_sccrp_with_esp_fallback(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
+                                        l2tp_session_t *s, const uint8_t *avps, size_t ao, uint8_t *in, size_t in_cap,
+                                        uint16_t *out_mt) {
+  uint16_t mt = 0;
+  /* First SCCRP can be slow on loaded xl2tpd / lossy Wi-Fi; runtime saw rx=0 @ 8s with no decrypt attempts. */
+  int ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, in_cap, 15000, s, &mt, NULL, NULL, NULL);
+  if (ilen < 0) {
+    struct profile_try {
+      int swap_direction;
+      int swap_split_order;
+      const char *name;
+    };
+    static const struct profile_try tries[] = {
+        {1, 0, "alt-direction"},
+    };
+    /* SCCRP missing: some peers only decrypt when SPI/key direction matches; try prepared variant. */
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                      "l2tp: SCCRP wait failed after primary profile; trying ESP profile fallbacks");
+    for (size_t ti = 0; ti < sizeof(tries) / sizeof(tries[0]) && ilen < 0; ti++) {
+      esp_keys_t esp_alt;
+      if (esp_prepare_profile_variant(esp, &esp_alt, tries[ti].swap_direction, tries[ti].swap_split_order) != 0) {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: fallback profile unavailable (%s)", tries[ti].name);
+        continue;
+      }
+      if (send_ctrl(esp_fd, &esp_alt, peer, peer_len, s, avps, ao) != 0) {
+        esp_keys_cleanup(&esp_alt);
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
+        continue;
+      }
+      int used_alt = 0;
+      ilen = recv_ctrl_update_nr(esp_fd, esp, &esp_alt, in, in_cap, 15000, s, &mt, NULL, NULL, &used_alt);
+      if (ilen >= 0) {
+        if (used_alt) {
+          esp_keys_cleanup(esp);
+          *esp = esp_alt;
+          esp_keys_reset_cache(&esp_alt);
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                            "l2tp: SCCRP received with fallback profile=%s spi_out=%08x spi_in=%08x", tries[ti].name,
+                            (unsigned)esp->spi_i, (unsigned)esp->spi_r);
+        } else {
+          tunnel_engine_log(
+              ANDROID_LOG_DEBUG, LOG_TAG,
+              "l2tp: SCCRP received while fallback active, using primary profile spi_out=%08x spi_in=%08x",
+              (unsigned)esp->spi_i, (unsigned)esp->spi_r);
+        }
+      } else {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
+                          tries[ti].name);
+      }
+      esp_keys_cleanup(&esp_alt);
+    }
+  }
+  if (ilen < 0)
+    return -1;
+  if (mt == 0 || mt == L2TP_MSG_ACK) {
+    ilen = recv_until_mt(esp_fd, esp, peer, peer_len, in, in_cap, s, L2TP_MSG_SCCRP);
+    if (ilen < 0)
+      return -1;
+    mt = L2TP_MSG_SCCRP;
+  }
+  if (mt != L2TP_MSG_SCCRP) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tp: expected SCCRP got %u", (unsigned)mt);
+    return -1;
+  }
+  *out_mt = mt;
+  return ilen;
+}
+
 static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                                 l2tp_session_t *s) {
   memset(s, 0, sizeof(*s));
+  s->version = 2;
   s_recv_plain_info_budget = 64;
   esp_reset_drop_counters();
 
@@ -675,66 +863,9 @@ static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockad
 
   uint8_t in[4096];
   uint16_t mt = 0;
-  /* First SCCRP can be slow on loaded xl2tpd / lossy Wi-Fi; runtime saw rx=0 @ 8s with no decrypt attempts. */
-  int ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, sizeof(in), 15000, s, &mt, NULL, NULL, NULL);
-  if (ilen < 0) {
-    struct profile_try {
-      int swap_direction;
-      int swap_split_order;
-      const char *name;
-    };
-    static const struct profile_try tries[] = {
-        {1, 0, "alt-direction"},
-    };
-    /* SCCRP missing: some peers only decrypt when SPI/key direction matches; try prepared variant. */
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
-                      "l2tp: SCCRP wait failed after primary profile; trying ESP profile fallbacks");
-    for (size_t ti = 0; ti < sizeof(tries) / sizeof(tries[0]) && ilen < 0; ti++) {
-      esp_keys_t esp_alt;
-      if (esp_prepare_profile_variant(esp, &esp_alt, tries[ti].swap_direction, tries[ti].swap_split_order) != 0) {
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: fallback profile unavailable (%s)", tries[ti].name);
-        continue;
-      }
-      if (send_ctrl(esp_fd, &esp_alt, peer, peer_len, s, avps, ao) != 0) {
-        esp_keys_cleanup(&esp_alt);
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
-        continue;
-      }
-      int used_alt = 0;
-      ilen = recv_ctrl_update_nr(esp_fd, esp, &esp_alt, in, sizeof(in), 15000, s, &mt, NULL, NULL, &used_alt);
-      if (ilen >= 0) {
-        if (used_alt) {
-          esp_keys_cleanup(esp);
-          *esp = esp_alt;
-          esp_keys_reset_cache(&esp_alt);
-          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                            "l2tp: SCCRP received with fallback profile=%s spi_out=%08x spi_in=%08x", tries[ti].name,
-                            (unsigned)esp->spi_i, (unsigned)esp->spi_r);
-        } else {
-          tunnel_engine_log(
-              ANDROID_LOG_DEBUG, LOG_TAG,
-              "l2tp: SCCRP received while fallback active, using primary profile spi_out=%08x spi_in=%08x",
-              (unsigned)esp->spi_i, (unsigned)esp->spi_r);
-        }
-      } else {
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
-                          tries[ti].name);
-      }
-      esp_keys_cleanup(&esp_alt);
-    }
-  }
+  int ilen = recv_sccrp_with_esp_fallback(esp_fd, esp, peer, peer_len, s, avps, ao, in, sizeof(in), &mt);
   if (ilen < 0)
     return -1;
-  if (mt == 0) {
-    ilen = recv_until_mt(esp_fd, esp, peer, peer_len, in, sizeof(in), s, L2TP_MSG_SCCRP);
-    if (ilen < 0)
-      return -1;
-    mt = L2TP_MSG_SCCRP;
-  }
-  if (mt != L2TP_MSG_SCCRP) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tp: expected SCCRP got %u", (unsigned)mt);
-    return -1;
-  }
   uint16_t remote_tid = 0;
   if (l2tp_avp_first_u16(in, (size_t)ilen, L2TP_AVP_ASSIGNED_TUNNEL, &remote_tid) != 0 || remote_tid == 0)
     return -1;
@@ -783,9 +914,9 @@ static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockad
   /* RFC 2661 sec 6.8: ICCN MUST carry (Tx) Connect Speed (AVP 24) and Framing Type (AVP 19).
    * Strict LNS implementations (mpd5 on pfSense/FreeBSD) drop the tunnel with
    * "rec'd ICCN control message lacking required AVP #24" when they are missing. */
-  if (l2tp_avp_append_u32(avps, sizeof(avps), &ao, 24, 100000000u) != 0) /* Tx Connect Speed, bps */
+  if (l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_TX_CONNECT_SPEED, 100000000u) != 0)
     return -1;
-  if (l2tp_avp_append_u32(avps, sizeof(avps), &ao, 19, 1u) != 0) /* Framing Type: sync | async */
+  if (l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_FRAMING_TYPE, 1u) != 0)
     return -1;
   tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "l2tp ICCN: avp_len=%zu (tx_speed+framing included)", ao);
   if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
@@ -796,10 +927,174 @@ static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockad
   return 0;
 }
 
-/** Public entry: enables handshake trace budget then delegates to l2tp_handshake_inner(). */
+static uint32_t derive_v3_router_id(int esp_fd, uint32_t fallback_id) {
+  if (esp_fd >= 0) {
+    struct sockaddr_storage ss;
+    socklen_t sslen = (socklen_t)sizeof(ss);
+    if (getsockname(esp_fd, (struct sockaddr *)&ss, &sslen) == 0 && ss.ss_family == AF_INET &&
+        sslen >= (socklen_t)sizeof(struct sockaddr_in)) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)&ss;
+      uint32_t ip_be = 0u;
+      memcpy(&ip_be, &sin->sin_addr, 4u);
+      uint32_t host_ip = util_read_be32((const uint8_t *)&ip_be);
+      if (host_ip != 0u)
+        return host_ip;
+    }
+  }
+  return fallback_id != 0u ? fallback_id : 1u;
+}
+
+/** Run RFC 3931 (L2TPv3 over UDP) control-plane handshake (SCCRQ through ICCN) with PPP PW 0x0007. */
+static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
+                                  l2tp_session_t *s) {
+  int v3_ip_encap = (s != NULL && s->v3_ip_encap) ? 1 : 0;
+  memset(s, 0, sizeof(*s));
+  s->version = 3;
+  s->v3_ip_encap = v3_ip_encap;
+  s_recv_plain_info_budget = 64;
+  esp_reset_drop_counters();
+
+  uint32_t local_ccid = 0u;
+  uint32_t local_sid = 0u;
+  if (new_random_nonzero_u32(&local_ccid) != 0 || new_random_nonzero_u32(&local_sid) != 0)
+    return -1;
+  if (new_random_bytes(s->v3_rx_cookie, 8u) != 0)
+    return -1;
+  s->v3_rx_cookie_len = 8u;
+  s->v3_rx_l2ss = L2TP_L2SS_DEFAULT;
+  s->v3_local_ccid = local_ccid;
+  s->v3_local_sid = local_sid;
+
+  const uint32_t router_id = derive_v3_router_id(esp_fd, local_ccid);
+  const char host[] = "tunnel_forge";
+  uint8_t pw_caps[2];
+  util_write_be16(pw_caps, L2TP_PW_TYPE_PPP);
+
+  uint8_t avps[512];
+  size_t ao = 0u;
+  if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_SCCRQ) != 0 ||
+      l2tp_avp_append_bytes(avps, sizeof(avps), &ao, L2TP_AVP_HOST_NAME, host, strlen(host), 1) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_ROUTER_ID, router_id) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_ASSIGNED_CCID, local_ccid) != 0 ||
+      l2tp_avp_append_bytes(avps, sizeof(avps), &ao, L2TP_AVP_PW_CAP_LIST, pw_caps, sizeof(pw_caps), 1) != 0 ||
+      l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_RECV_WINDOW, 1024u) != 0) {
+    return -1;
+  }
+  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+    return -1;
+
+  uint8_t in[4096];
+  uint16_t mt = 0;
+  int ilen = recv_sccrp_with_esp_fallback(esp_fd, esp, peer, peer_len, s, avps, ao, in, sizeof(in), &mt);
+  if (ilen < 0)
+    return -1;
+
+  uint32_t remote_ccid = 0u;
+  if (l2tp_avp_first_u32(in, (size_t)ilen, L2TP_AVP_ASSIGNED_CCID, &remote_ccid) != 0 || remote_ccid == 0u) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: SCCRP missing Assigned Control Connection ID");
+    return -1;
+  }
+  if (l2tp_avp_pw_cap_contains(in, (size_t)ilen, L2TP_PW_TYPE_PPP) == -1) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: peer PW capabilities do not include PPP (0x0007)");
+    return -1;
+  }
+  uint16_t peer_rws = 0u;
+  (void)l2tp_avp_first_u16(in, (size_t)ilen, L2TP_AVP_RECV_WINDOW, &peer_rws);
+  s->v3_remote_ccid = remote_ccid;
+
+  if (build_scccn_avps(avps, sizeof(avps), &ao) != 0)
+    return -1;
+  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+    return -1;
+  if (peer_rws == 1u && wait_ctrl_ack(esp_fd, esp, peer, peer_len, s, s->send_ns, 1500) < 0)
+    return -1;
+
+  ao = 0u;
+  if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_ICRQ) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_LOCAL_SESSION_ID, local_sid) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_REMOTE_SESSION_ID, 0u) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_CALL_SERIAL, 1u) != 0 ||
+      l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_PW_TYPE, L2TP_PW_TYPE_PPP) != 0 ||
+      l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_L2_SPEC_SUBLAYER, L2TP_L2SS_DEFAULT) != 0 ||
+      l2tp_avp_append_bytes(avps, sizeof(avps), &ao, L2TP_AVP_ASSIGNED_COOKIE, s->v3_rx_cookie, s->v3_rx_cookie_len,
+                            0) != 0) {
+    return -1;
+  }
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                    "l2tpv3 icrq: local_sid=%u pw=0x%04x rx_l2ss=%u rx_cookie_len=%u", (unsigned)local_sid,
+                    (unsigned)L2TP_PW_TYPE_PPP, (unsigned)s->v3_rx_l2ss, (unsigned)s->v3_rx_cookie_len);
+  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+    return -1;
+
+  ilen = recv_until_mt(esp_fd, esp, peer, peer_len, in, sizeof(in), s, L2TP_MSG_ICRP);
+  if (ilen < 0)
+    return -1;
+
+  uint32_t remote_sid = 0u;
+  if (l2tp_avp_first_u32(in, (size_t)ilen, L2TP_AVP_LOCAL_SESSION_ID, &remote_sid) != 0 || remote_sid == 0u) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP missing Local Session ID");
+    return -1;
+  }
+  uint32_t echoed_local_sid = 0u;
+  if (l2tp_avp_first_u32(in, (size_t)ilen, L2TP_AVP_REMOTE_SESSION_ID, &echoed_local_sid) == 0 &&
+      echoed_local_sid != 0u && echoed_local_sid != local_sid) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP Remote Session ID mismatch got=%u want=%u",
+                      (unsigned)echoed_local_sid, (unsigned)local_sid);
+    return -1;
+  }
+  uint16_t peer_pw_type = L2TP_PW_TYPE_PPP;
+  if (l2tp_avp_first_u16(in, (size_t)ilen, L2TP_AVP_PW_TYPE, &peer_pw_type) == 0 && peer_pw_type != L2TP_PW_TYPE_PPP) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP unsupported PW type=0x%04x", (unsigned)peer_pw_type);
+    return -1;
+  }
+
+  size_t cookie_len = 0u;
+  int cookie_rc = l2tp_avp_first_bytes(in, (size_t)ilen, L2TP_AVP_ASSIGNED_COOKIE, s->v3_tx_cookie,
+                                       sizeof(s->v3_tx_cookie), &cookie_len);
+  if (cookie_rc < 0 || (cookie_rc == 0 && cookie_len != 0u && cookie_len != 4u && cookie_len != 8u)) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP invalid Assigned Cookie len=%zu rc=%d", cookie_len,
+                      cookie_rc);
+    return -1;
+  }
+  s->v3_tx_cookie_len = (cookie_rc == 0) ? (uint8_t)cookie_len : 0u;
+
+  uint16_t tx_l2ss = L2TP_L2SS_NONE;
+  if (l2tp_avp_first_u16(in, (size_t)ilen, L2TP_AVP_L2_SPEC_SUBLAYER, &tx_l2ss) == 0) {
+    if (tx_l2ss != L2TP_L2SS_NONE && tx_l2ss != L2TP_L2SS_DEFAULT) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP unsupported L2-Specific Sublayer=%u",
+                        (unsigned)tx_l2ss);
+      return -1;
+    }
+    s->v3_tx_l2ss = (uint8_t)tx_l2ss;
+  } else {
+    s->v3_tx_l2ss = L2TP_L2SS_NONE;
+  }
+  s->v3_remote_sid = remote_sid;
+
+  ao = 0u;
+  if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_ICCN) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_LOCAL_SESSION_ID, local_sid) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_REMOTE_SESSION_ID, remote_sid) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_TX_CONNECT_SPEED, 100000000u) != 0 ||
+      l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_FRAMING_TYPE, 1u) != 0) {
+    return -1;
+  }
+  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "l2tpv3 ICCN: avp_len=%zu tx_cookie_len=%u tx_l2ss=%u", ao,
+                    (unsigned)s->v3_tx_cookie_len, (unsigned)s->v3_tx_l2ss);
+  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+    return -1;
+
+  tunnel_log("l2tpv3 ok remote_ccid=%u remote_sid=%u local_ccid=%u local_sid=%u", (unsigned)s->v3_remote_ccid,
+             (unsigned)s->v3_remote_sid, (unsigned)s->v3_local_ccid, (unsigned)s->v3_local_sid);
+  return 0;
+}
+
+/** Public entry: enables handshake trace budget then delegates to v2 or v3 handshake. */
 int l2tp_handshake(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s) {
+  int requested_version = (s != NULL) ? s->version : 2;
   s_l2tp_hs_trace_rem = 128;
-  int r = l2tp_handshake_inner(esp_fd, esp, peer, peer_len, s);
+  int r = (requested_version == 3) ? l2tpv3_handshake_inner(esp_fd, esp, peer, peer_len, s)
+                                   : l2tp_handshake_inner(esp_fd, esp, peer, peer_len, s);
   s_l2tp_hs_trace_rem = 0;
   return r;
 }
@@ -812,13 +1107,17 @@ int l2tp_handshake(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, soc
 
 /** Rate-limited WARN for L2TP data PPP extract failures (dataplane diagnosis). */
 static void l2tp_warn_data_extract(const char *why, uint16_t flags, size_t plain_len, const l2tp_session_t *s,
-                                   uint16_t tid, uint16_t sid, int have_tid_sid) {
+                                   uint32_t tid, uint32_t sid, int have_tid_sid) {
   static time_t last;
   time_t now = time(NULL);
   if (now - last < 3)
     return;
   last = now;
-  if (have_tid_sid && s != NULL) {
+  if (have_tid_sid && s != NULL && s->version == 3) {
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                      "l2tpv3_data extract: %s len=%zu flags=0x%04x want_sid=%u got_sid=%u", why, plain_len,
+                      (unsigned)flags, (unsigned)s->v3_local_sid, (unsigned)sid);
+  } else if (have_tid_sid && s != NULL) {
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                       "l2tp_data extract: %s len=%zu flags=0x%04x want_tid=%u want_sid=%u got_tid=%u got_sid=%u", why,
                       plain_len, (unsigned)flags, (unsigned)s->peer_tunnel_id, (unsigned)s->peer_session_id,
@@ -830,12 +1129,10 @@ static void l2tp_warn_data_extract(const char *why, uint16_t flags, size_t plain
 }
 
 /**
- * Parse RFC 2661 L2TP Data Message header and return pointer/length of embedded PPP payload.
- *
- * Walks flags T/L/S/O optional fields, validates tunnel/session ids against @p s when non-NULL.
+ * Parse RFC 2661 (L2TPv2) or RFC 3931 (L2TPv3 over UDP) Data Message header and return embedded PPP payload.
  *
  * @param diag When non-zero, rate-limited WARN on validation failures.
- * @return 0 with outputs set on success; -1 on malformed header or tid/sid mismatch.
+ * @return 0 with outputs set on success; -1 on malformed header, version/id/cookie mismatch.
  */
 int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_session_t *s, const uint8_t **ppp_out,
                           size_t *ppp_len_out, int diag) {
@@ -844,12 +1141,64 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
       l2tp_warn_data_extract("bad_args_or_short", 0, plain_len, s, 0, 0, 0);
     return -1;
   }
+  if (s != NULL && s->version == 3) {
+    if (s->v3_rx_cookie_len > sizeof(s->v3_rx_cookie))
+      return -1;
+    size_t l2ss_len = (s->v3_rx_l2ss == L2TP_L2SS_DEFAULT) ? 4u : 0u;
+    size_t sid_off = s->v3_ip_encap ? 0u : 4u;
+    size_t base_hdr = s->v3_ip_encap ? 4u : 8u;
+    size_t hdr_len = base_hdr + (size_t)s->v3_rx_cookie_len + l2ss_len;
+    if (plain_len < hdr_len) {
+      if (diag)
+        l2tp_warn_data_extract("v3_short_hdr", 0u, plain_len, s, 0, 0, 0);
+      return -1;
+    }
+    if (!s->v3_ip_encap) {
+      uint16_t flags = util_read_be16(plain + 0);
+      if ((flags & L2TP_DATA_FLAG_T) != 0u) {
+        if (diag)
+          l2tp_warn_data_extract("type_T_not_data", flags, plain_len, s, 0, 0, 0);
+        return -1;
+      }
+      if ((flags & 0x000Fu) != 3u) {
+        if (diag)
+          l2tp_warn_data_extract("v3_version_mismatch", flags, plain_len, s, 0, 0, 0);
+        return -1;
+      }
+    }
+    uint32_t sid = util_read_be32(plain + sid_off);
+    if (sid == 0u) {
+      if (diag)
+        l2tp_warn_data_extract("type_T_not_data", 0u, plain_len, s, 0, 0, 0);
+      return -1;
+    }
+    if (sid != s->v3_local_sid) {
+      if (diag)
+        l2tp_warn_data_extract("v3_sid_mismatch", 0u, plain_len, s, 0u, sid, 1);
+      return -1;
+    }
+    if (s->v3_rx_cookie_len > 0u) {
+      uint8_t diff = 0u;
+      for (size_t i = 0u; i < (size_t)s->v3_rx_cookie_len; i++) {
+        diff |= (uint8_t)(plain[base_hdr + i] ^ s->v3_rx_cookie[i]);
+      }
+      if (diff != 0u) {
+        if (diag)
+          l2tp_warn_data_extract("v3_cookie_mismatch", 0u, plain_len, s, 0u, sid, 1);
+        return -1;
+      }
+    }
+    *ppp_out = plain + hdr_len;
+    *ppp_len_out = plain_len - hdr_len;
+    return 0;
+  }
   uint16_t flags = util_read_be16(plain + 0);
   if ((flags & L2TP_DATA_FLAG_T) != 0u) {
     if (diag)
       l2tp_warn_data_extract("type_T_not_data", flags, plain_len, s, 0, 0, 0);
     return -1;
   }
+
   /* Data message: optional L (length), required tunnel/session, optional S (Ns/Nr), optional O (offset). */
   size_t off = 2u;
   if ((flags & L2TP_DATA_FLAG_L) != 0u) {
@@ -909,6 +1258,35 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
 int l2tp_send_ppp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s,
                   const uint8_t *ppp, size_t ppp_len) {
   uint8_t pkt[4096];
+  if (s != NULL && s->version == 3) {
+    if (s->v3_tx_cookie_len > sizeof(s->v3_tx_cookie))
+      return -1;
+    size_t l2ss_len = (s->v3_tx_l2ss == L2TP_L2SS_DEFAULT) ? 4u : 0u;
+    size_t base_hdr = s->v3_ip_encap ? 4u : 8u;
+    size_t hdr_len = base_hdr + (size_t)s->v3_tx_cookie_len + l2ss_len;
+    size_t tot = hdr_len + ppp_len;
+    if (tot > sizeof(pkt))
+      return -1;
+    size_t off = 0u;
+    if (!s->v3_ip_encap) {
+      util_write_be16(pkt + 0u, 0x0003u);
+      util_write_be16(pkt + 2u, 0x0000u);
+      off = 4u;
+    }
+    util_write_be32(pkt + off, s->v3_remote_sid);
+    off += 4u;
+    if (s->v3_tx_cookie_len > 0u) {
+      memcpy(pkt + off, s->v3_tx_cookie, s->v3_tx_cookie_len);
+      off += (size_t)s->v3_tx_cookie_len;
+    }
+    if (l2ss_len > 0u) {
+      util_write_be32(pkt + off, 0u);
+      off += 4u;
+    }
+    memcpy(pkt + off, ppp, ppp_len);
+    return esp_encrypt_send(esp_fd, esp, peer, peer_len, pkt, tot);
+  }
+
   // RFC 2661 sec 3.6: L=1 length field (8-byte header). Observed: compact (L=0) + aligned LCP could still
   // be followed by peer control-only traffic; long header matches common xl2tpd transmit shape.
   size_t tot = 8u + ppp_len;
@@ -941,16 +1319,28 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
   if (s != NULL) {
     if (len < L2TP_CTRL_HDR)
       return L2TP_DISPATCH_ERROR;
-    uint16_t tid = util_read_be16(data + 4);
-    uint16_t sid = util_read_be16(data + 6);
-    if (tid != 0 && tid != s->peer_tunnel_id)
-      return L2TP_DISPATCH_OK;
-    if (sid != 0 && sid != s->peer_session_id)
-      return L2TP_DISPATCH_OK;
+    uint16_t flags = util_read_be16(data + 0);
+    if (s->version == 3) {
+      if ((flags & 0x000Fu) != 3u)
+        return L2TP_DISPATCH_OK;
+      uint32_t ccid = util_read_be32(data + 4);
+      if (ccid != 0u && ccid != s->v3_local_ccid)
+        return L2TP_DISPATCH_OK;
+    } else {
+      uint16_t tid = util_read_be16(data + 4);
+      uint16_t sid = util_read_be16(data + 6);
+      if (tid != 0 && tid != s->peer_tunnel_id)
+        return L2TP_DISPATCH_OK;
+      if (sid != 0 && sid != s->peer_session_id)
+        return L2TP_DISPATCH_OK;
+    }
   }
 
   uint16_t mt = 0;
   if (l2tp_ctrl_msg_type(data, len, &mt) != 0) {
+    return L2TP_DISPATCH_OK;
+  }
+  if (mt == L2TP_MSG_ACK) {
     return L2TP_DISPATCH_OK;
   }
 
@@ -974,7 +1364,20 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
     return L2TP_DISPATCH_OK;
   }
 
+  if (mt == L2TP_MSG_SLI) {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 ctrl dataplane: SLI acked peer_ns=%u peer_nr=%u",
+                      (unsigned)peer_ns, (unsigned)peer_nr);
+    return L2TP_DISPATCH_OK;
+  }
+
   if (mt == L2TP_MSG_STOPCCN || mt == L2TP_MSG_CDN) {
+    if (mt == L2TP_MSG_CDN && s != NULL && s->version == 3) {
+      uint32_t rsid = 0u;
+      if (l2tp_avp_first_u32(data, len, L2TP_AVP_REMOTE_SESSION_ID, &rsid) == 0 && rsid != 0u &&
+          rsid != s->v3_local_sid) {
+        return L2TP_DISPATCH_OK;
+      }
+    }
     {
       uint16_t rc = 0, ec = 0;
       char em[128];
@@ -998,14 +1401,23 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
   return L2TP_DISPATCH_OK;
 }
 
+int l2tp_is_control_packet(const l2tp_session_t *s, const uint8_t *data, size_t len) {
+  if (data == NULL)
+    return 0;
+  if (s != NULL && s->version == 3 && s->v3_ip_encap)
+    return (len >= 4u && util_read_be32(data) == 0u) ? 1 : 0;
+  return (len >= 2u && (util_read_be16(data) & 0x8000u) != 0u) ? 1 : 0;
+}
+
 int l2tp_dispatch_incoming(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                            l2tp_session_t *s, const uint8_t *data, size_t len, packet_endpoint_t *endpoint,
                            ppp_session_t *ppp) {
-  if (len < 2)
+  int ip115 = (s != NULL && s->version == 3 && s->v3_ip_encap) ? 1 : 0;
+  if (len < (ip115 ? 4u : 2u))
     return -1;
-  uint16_t flags = util_read_be16(data + 0);
-  if ((flags & 0x8000u) != 0) {
-    return l2tp_dispatch_control(esp_fd, esp, peer, peer_len, s, data, len);
+  if (l2tp_is_control_packet(s, data, len)) {
+    size_t off = ip115 ? 4u : 0u;
+    return l2tp_dispatch_control(esp_fd, esp, peer, peer_len, s, data + off, len - off);
   }
   const uint8_t *ppp_ptr = NULL;
   size_t ppp_len = 0;

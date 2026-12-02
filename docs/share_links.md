@@ -18,14 +18,14 @@ The grammar is `tf://<server>[?query]`.
 
 | Key | Meaning |
 | --- | --- |
-| `protocol` | `l2tp` by default. `pptp` selects PPTP. Values are case-insensitive. |
+| `protocol` | `l2tp` by default. `l2tpv3` selects L2TPv3 (RFC 3931 over UDP) and `pptp` selects PPTP. Values are case-insensitive. |
 | `displayName` | Optional profile name. Blank names use the app's fallback name rules. |
 | `user` | VPN username. |
 | `password` | VPN password. |
-| `psk` | L2TP/IPsec pre-shared key. PPTP ignores this value. |
+| `psk` | L2TP/L2TPv3 IPsec pre-shared key. PPTP ignores this value. |
 | `dns` | Repeatable manual DNS server. At most two unique values are kept. A bare host uses UDP. `tcp://`, `tls://`, and `https://` select DNS transports. No `dns` means automatic DNS. |
 | `mtu` | Optional integer MTU. When omitted, MTU is negotiated automatically via PPP LCP. Values are clamped to `576` through `1450`. |
-| `forceUserspaceVpn` | Optional L2TP flag (`1` or `true` to bypass the root kernel backend on rooted devices; `0` or `false` uses the default root-first behavior). Ignored for PPTP and omitted when disabled. |
+| `forceUserspaceVpn` | Optional L2TP/L2TPv3 flag (`1` or `true` to bypass the root kernel backend on rooted devices; `0` or `false` uses the default root-first behavior). Ignored for PPTP and omitted when disabled. |
 
 For HTTPS DNS, use `https://host/path` to preserve a DoH endpoint path. Query values are decoded once before validation.
 
@@ -35,6 +35,12 @@ An L2TP/IPsec link looks like this.
 
 ```text
 tf://vpn.example.com?protocol=l2tp&displayName=Office%20L2TP&user=alice&password=secret&psk=shared-secret
+```
+
+An L2TPv3/IPsec link looks like this.
+
+```text
+tf://vpn.example.com?protocol=l2tpv3&displayName=Office%20L2TPv3&user=alice&password=secret&psk=shared-secret
 ```
 
 A PPTP link looks like this.

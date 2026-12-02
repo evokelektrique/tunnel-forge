@@ -1182,5 +1182,61 @@ void main() {
         );
       },
     );
+
+    test(
+      'round-trips l2tpv3 with PSK and forceUserspaceVpn and isolates subscriptionMatchKey from l2tp',
+      () {
+        const v3Envelope = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tpv3,
+          displayName: 'Branch v3',
+          server: 'v3.example.com',
+          user: 'alice',
+          password: 'pw',
+          psk: 'shared-v3',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+          forceUserspaceVpn: true,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+        );
+
+        final uri = v3Envelope.toTfUri();
+        expect(uri, contains('protocol=l2tpv3'));
+        expect(uri, contains('psk=shared-v3'));
+        expect(uri, contains('forceUserspaceVpn=1'));
+        expect(uri, contains('l2tpv3Mode=ip115'));
+
+        final fromUri = ProfileTransferEnvelope.fromTfUri(uri);
+        expect(fromUri.protocol, TunnelProtocol.l2tpv3);
+        expect(fromUri.psk, 'shared-v3');
+        expect(fromUri.forceUserspaceVpn, isTrue);
+        expect(fromUri.l2tpv3Mode, L2tpv3Mode.ip115);
+
+        final fromFile = ProfileTransferEnvelope.fromFileJson(
+          v3Envelope.toFileJson(),
+        );
+        expect(fromFile.protocol, TunnelProtocol.l2tpv3);
+        expect(fromFile.psk, 'shared-v3');
+        expect(fromFile.forceUserspaceVpn, isTrue);
+        expect(fromFile.l2tpv3Mode, L2tpv3Mode.ip115);
+
+        expect(
+          ProfileStore.subscriptionMatchKey(
+            protocol: TunnelProtocol.l2tpv3,
+            server: 'v3.example.com',
+            user: 'alice',
+          ),
+          isNot(
+            ProfileStore.subscriptionMatchKey(
+              protocol: TunnelProtocol.l2tp,
+              server: 'v3.example.com',
+              user: 'alice',
+            ),
+          ),
+        );
+      },
+    );
   });
 }

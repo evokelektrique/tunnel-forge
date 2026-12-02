@@ -124,6 +124,7 @@ class ProfileTransferEnvelope {
     this.swCompression = PppSettingMode.auto,
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
+    this.l2tpv3Mode = L2tpv3Mode.udp1701,
     this.version = currentVersion,
   });
 
@@ -162,6 +163,7 @@ class ProfileTransferEnvelope {
   final DnsProtocol dns2Protocol;
   final int? mtu;
   final bool forceUserspaceVpn;
+  final L2tpv3Mode l2tpv3Mode;
 
   Profile toProfile(
     String id, {
@@ -194,6 +196,9 @@ class ProfileTransferEnvelope {
       favorite: favorite,
       subscriptionId: subscriptionId,
       forceUserspaceVpn: !protocol.isPptp && forceUserspaceVpn,
+      l2tpv3Mode: protocol == TunnelProtocol.l2tpv3
+          ? l2tpv3Mode
+          : L2tpv3Mode.udp1701,
     );
   }
 
@@ -220,6 +225,8 @@ class ProfileTransferEnvelope {
     'dns2Protocol': dns2Protocol.jsonValue,
     if (mtu != null) 'mtu': Profile.normalizeMtu(mtu!),
     if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': 1,
+    if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
+      'l2tpv3Mode': l2tpv3Mode.jsonValue,
   };
 
   String toFileJson() => const JsonEncoder.withIndent('  ').convert(toJson());
@@ -283,6 +290,9 @@ class ProfileTransferEnvelope {
     if (!protocol.isPptp && forceUserspaceVpn) {
       addParam('forceUserspaceVpn', '1');
     }
+    if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701) {
+      addParam('l2tpv3Mode', l2tpv3Mode.jsonValue);
+    }
     final base = '$uriScheme://${server.trim()}';
     return params.isEmpty ? base : '$base?${params.join('&')}';
   }
@@ -311,6 +321,9 @@ class ProfileTransferEnvelope {
       dns2Protocol: profile.dns2Protocol,
       mtu: profile.mtu,
       forceUserspaceVpn: !profile.protocol.isPptp && profile.forceUserspaceVpn,
+      l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
+          ? profile.l2tpv3Mode
+          : L2tpv3Mode.udp1701,
     );
   }
 
@@ -440,6 +453,7 @@ class ProfileTransferEnvelope {
     String? rawMultilink;
     String? rawMtu;
     String? rawForceUserspaceVpn;
+    String? rawL2tpv3Mode;
     final rawDnsValues = <String>[];
 
     for (final pair in queryPairs) {
@@ -468,6 +482,8 @@ class ProfileTransferEnvelope {
           rawMtu = pair.value;
         case 'forceUserspaceVpn':
           rawForceUserspaceVpn = pair.value;
+        case 'l2tpv3Mode':
+          rawL2tpv3Mode = pair.value;
         case 'dns':
           final trimmedDns = pair.value.trim();
           if (trimmedDns.isNotEmpty) {
@@ -566,6 +582,9 @@ class ProfileTransferEnvelope {
       'forceUserspaceVpn',
     );
     final forceUserspaceVpn = !protocol.isPptp && parsedForceUserspaceVpn;
+    final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
+        ? L2tpv3Mode.fromJson(rawL2tpv3Mode)
+        : L2tpv3Mode.udp1701;
 
     final dnsEntries = <DnsServerConfig>[];
     final seenDns = <String>{};
@@ -628,6 +647,7 @@ class ProfileTransferEnvelope {
       dns2Protocol: dns2?.protocol ?? DnsProtocol.dnsOverUdp,
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
+      l2tpv3Mode: l2tpv3Mode,
     );
   }
 
@@ -871,6 +891,9 @@ class ProfileTransferEnvelope {
     final forceUserspaceVpn =
         _parseOptionalFlag(map['forceUserspaceVpn'], 'forceUserspaceVpn') &&
         !protocol.isPptp;
+    final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
+        ? L2tpv3Mode.fromJson(_optionalStringField(map, 'l2tpv3Mode'))
+        : L2tpv3Mode.udp1701;
     if (server.trim().isEmpty) {
       throw const ProfileTransferFormatException(
         'Profile transfer server is required',
@@ -937,6 +960,7 @@ class ProfileTransferEnvelope {
       dns2Protocol: dns2Protocol,
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
+      l2tpv3Mode: l2tpv3Mode,
     );
   }
 

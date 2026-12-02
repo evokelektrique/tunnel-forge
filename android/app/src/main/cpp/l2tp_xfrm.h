@@ -28,6 +28,8 @@ typedef struct {
   uint8_t enc_key_len;
   uint8_t auth_key_len;
   uint8_t use4500;
+  /** Selector IP protocol: 0 or 17 = IPPROTO_UDP (L2TP port 1701); 115 = IPPROTO_L2TP (L2TPv3 over IP). */
+  uint8_t proto;
   uint8_t enc_key_out[32];
   uint8_t auth_key_out[32];
   uint8_t enc_key_in[32];

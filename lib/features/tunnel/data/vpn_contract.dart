@@ -42,6 +42,7 @@ abstract final class VpnContract {
   static const String argSwCompression = 'swCompression';
   static const String argMultilink = 'multilink';
   static const String argForceUserspaceVpn = 'forceUserspaceVpn';
+  static const String argL2tpv3Mode = 'l2tpv3Mode';
   static const String argDnsAutomatic = 'dnsAutomatic';
   static const String argDnsServers = 'dnsServers';
   static const String argDnsServerHost = 'host';
@@ -73,7 +74,10 @@ abstract final class VpnContract {
   static const String modeVpnTunnel = 'vpnTunnel';
   static const String modeProxyOnly = 'proxyOnly';
   static const String protocolL2tp = 'l2tp';
+  static const String protocolL2tpv3 = 'l2tpv3';
   static const String protocolPptp = 'pptp';
+  static const String l2tpv3ModeUdp1701 = 'udp1701';
+  static const String l2tpv3ModeIp115 = 'ip115';
   static const String pppAuthAuto = 'auto';
   static const String pppAuthMschapV2 = 'mschapv2';
   static const String pppAuthChapMd5 = 'chap-md5';

@@ -25,6 +25,9 @@
 #ifndef IPPROTO_ESP
 #define IPPROTO_ESP 50
 #endif
+#ifndef IPPROTO_L2TP
+#define IPPROTO_L2TP 115
+#endif
 
 static volatile sig_atomic_t g_helper_stop;
 
@@ -217,8 +220,8 @@ static int helper_open_udp_once(const uint8_t peer_ip[4], uint16_t remote_port, 
 
 static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *payload, size_t len, uint32_t flags,
                                uint32_t fwmark, const char *bind_iface, int *ike_fd, int *raw_fd,
-                               uint8_t raw_peer_ip[4], int *xfrm_installed, tf_l2tp_xfrm_spec_t *xfrm_spec,
-                               int *stream_mode, int *active_data_fd) {
+                               uint8_t *raw_proto, uint8_t raw_peer_ip[4], int *xfrm_installed,
+                               tf_l2tp_xfrm_spec_t *xfrm_spec, int *stream_mode, int *active_data_fd) {
   switch (cmd) {
   case TF_L2TP_CMD_OPEN_UDP: {
     if (len < 12u) {
@@ -363,11 +366,17 @@ static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *paylo
       close(*raw_fd);
       *raw_fd = -1;
     }
-    int fd = socket(AF_INET, SOCK_RAW, IPPROTO_ESP);
+    uint8_t want_proto = (status == (uint8_t)IPPROTO_L2TP) ? (uint8_t)IPPROTO_L2TP : (uint8_t)IPPROTO_ESP;
+    int fd = socket(AF_INET, SOCK_RAW, want_proto);
     if (fd < 0) {
       helper_send_err_reply(1u, (uint32_t)errno);
       return;
     }
+    int pmtud = IP_PMTUDISC_DONT;
+    (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtud, (socklen_t)sizeof(pmtud));
+    int sock_buf = 524288;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, (socklen_t)sizeof(sock_buf));
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, (socklen_t)sizeof(sock_buf));
     helper_protect_socket(fd, flags, fwmark, bind_iface);
     struct sockaddr_in peer;
     memset(&peer, 0, sizeof(peer));
@@ -379,9 +388,12 @@ static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *paylo
       helper_send_err_reply(1u, (uint32_t)err);
       return;
     }
+    *raw_proto = want_proto;
     memcpy(raw_peer_ip, payload, 4u);
     *raw_fd = fd;
-    helper_send_err_reply(0u, 0u);
+    uint8_t rep[12];
+    helper_fill_local_reply(fd, rep);
+    (void)helper_send_frame(STDOUT_FILENO, TF_L2TP_MSG_REPLY, 0u, rep, sizeof(rep));
     return;
   }
   case TF_L2TP_CMD_START_STREAM: {
@@ -443,6 +455,7 @@ int main(void) {
 
   int ike_fd = -1;
   int raw_fd = -1;
+  uint8_t raw_proto = IPPROTO_ESP;
   int active_data_fd = -1;
   int stream_mode = 0; /* 0 = ctrl RPC, 1 = UDP 4500 stream, 2 = SOCK_RAW ESP stream */
   int xfrm_installed = 0;
@@ -482,8 +495,8 @@ int main(void) {
     }
     if (plen > 0u && helper_read_exact(STDIN_FILENO, ctrl_buf, (size_t)plen) != 0)
       break;
-    helper_handle_ctrl(hdr[0], hdr[1], ctrl_buf, (size_t)plen, flags, fwmark, bind_iface, &ike_fd, &raw_fd, raw_peer_ip,
-                       &xfrm_installed, &xfrm_spec, &stream_mode, &active_data_fd);
+    helper_handle_ctrl(hdr[0], hdr[1], ctrl_buf, (size_t)plen, flags, fwmark, bind_iface, &ike_fd, &raw_fd, &raw_proto,
+                       raw_peer_ip, &xfrm_installed, &xfrm_spec, &stream_mode, &active_data_fd);
   }
 
   uint8_t pipe_rx[16384];
@@ -594,7 +607,7 @@ int main(void) {
           size_t ihl = (size_t)(raw_buf[0] & 0x0fu) * 4u;
           if (ihl < 20u || ihl >= (size_t)n)
             continue;
-          if (raw_buf[9] != (uint8_t)IPPROTO_ESP)
+          if (raw_buf[9] != raw_proto)
             continue;
           if (memcmp(raw_buf + 12u, raw_peer_ip, 4u) != 0)
             continue;

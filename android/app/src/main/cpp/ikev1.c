@@ -326,6 +326,52 @@ static int cleartext_l2tp(const char *server, ike_session_t *ike, esp_keys_t *es
   return 0;
 }
 
+static int cleartext_l2tp_ip115(const char *server, ike_session_t *ike, esp_keys_t *esp,
+                                const l2tp_root_config_t *root_cfg) {
+  memset(ike, 0, sizeof(*ike));
+  ike->esp_fd = -1;
+  memset(esp, 0, sizeof(*esp));
+  if (root_cfg == NULL || !root_cfg->use_root || root_cfg->helper_path[0] == '\0')
+    return -1;
+  if (resolve_udp(server, L2TP_PORT, &ike->peer, &ike->peer_len) != 0 || ike->peer.ss_family != AF_INET) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "cleartext_l2tp_ip115: resolve %s failed", server);
+    return -1;
+  }
+  const struct sockaddr_in *sin = (const struct sockaddr_in *)&ike->peer;
+  uint8_t ip_peer[4];
+  memcpy(ip_peer, &sin->sin_addr.s_addr, 4u);
+
+  l2tp_root_t *root = (l2tp_root_t *)calloc(1u, sizeof(l2tp_root_t));
+  if (root == NULL)
+    return -1;
+  l2tp_root_init(root);
+  int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface);
+  if (start_rc != TUNNEL_EXIT_OK) {
+    free(root);
+    return -1;
+  }
+  int err = 0;
+  if (l2tp_root_open_raw_proto(root, ip_peer, 115u, NULL, &err) != 0 ||
+      l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &err) != 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "L2TPv3 IP115 cleartext open failed errno=%d", err);
+    l2tp_root_stop(root);
+    free(root);
+    return -1;
+  }
+  esp->enc_key_len = 0u;
+  esp->udp_encap = 0;
+  esp->inner_proto = 115u;
+  esp->io_ctx = root;
+  esp->io_send = l2tp_root_stream_send;
+  esp->io_recv = l2tp_root_stream_recv_wait;
+  ike->esp_fd = -1;
+  ike->root = root;
+  ike->xfrm_max_tun_mtu = 1420;
+  tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                    "L2TPv3 IP protocol 115 without IPsec: plaintext raw IP/115 via root helper");
+  return 0;
+}
+
 static int prf_hmac_sha1(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen, uint8_t out[20]) {
   const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
   mbedtls_md_context_t ctx;
@@ -1799,10 +1845,73 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
 
 /* --- IKEv1 Main Mode + Quick Mode until ESP keys and udp_encap socket are ready --- */
 
-static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, const uint8_t ip_peer[4],
-                                       uint16_t ike_port_us_be, uint32_t spi_i, int use4500, ike_session_t *ike,
-                                       esp_keys_t *esp) {
-  struct sockaddr_storage peer_1701;
+static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, const uint8_t ip_us[4],
+                                       const uint8_t ip_peer[4], uint16_t ike_port_us_be, uint32_t spi_i, int use4500,
+                                       int v3_ip115, ike_session_t *ike, esp_keys_t *esp) {
+  if (v3_ip115) {
+    esp->inner_proto = 115u;
+    uint8_t l2tp_ip[4] = {0, 0, 0, 0};
+    int raw_err = 0;
+    if (l2tp_root_open_raw_proto(root, ip_peer, 115u, l2tp_ip, &raw_err) == 0) {
+      if ((l2tp_ip[0] | l2tp_ip[1] | l2tp_ip[2] | l2tp_ip[3]) == 0 && ip_us != NULL)
+        memcpy(l2tp_ip, ip_us, 4u);
+      tf_l2tp_xfrm_spec_t xspec;
+      memset(&xspec, 0, sizeof(xspec));
+      memcpy(xspec.local_ipv4, l2tp_ip, 4u);
+      memcpy(xspec.peer_ipv4, ip_peer, 4u);
+      xspec.ike_local_port_be = ike_port_us_be;
+      util_write_be32((uint8_t *)&xspec.spi_out_be, esp->spi_i);
+      util_write_be32((uint8_t *)&xspec.spi_in_be, esp->spi_r);
+      xspec.reqid = (spi_i & 0x7fffffffu) | 1u;
+      xspec.cipher = esp->cipher;
+      xspec.enc_key_len = (uint8_t)esp->enc_key_len;
+      xspec.auth_key_len = (uint8_t)esp->auth_key_len;
+      xspec.use4500 = use4500 ? 1u : 0u;
+      xspec.proto = 115u;
+      memcpy(xspec.enc_key_out, esp->enc_key, esp->enc_key_len);
+      memcpy(xspec.auth_key_out, esp->auth_key, esp->auth_key_len);
+      memcpy(xspec.enc_key_in, esp->enc_key + esp->enc_key_len, esp->enc_key_len);
+      memcpy(xspec.auth_key_in, esp->auth_key + 20u, esp->auth_key_len);
+
+      int encap_err = 0;
+      int xfrm_err = 0;
+      int stream_err = 0;
+      int encap_ok = (!use4500 || l2tp_root_set_encap(root, 2, &encap_err) == 0);
+      int xfrm_ok = (encap_ok && l2tp_root_xfrm_install(root, &xspec, &xfrm_err) == 0);
+      mbedtls_platform_zeroize(&xspec, sizeof(xspec));
+      if (xfrm_ok && l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &stream_err) == 0) {
+        uint32_t spi_i_keep = esp->spi_i;
+        uint32_t spi_r_keep = esp->spi_r;
+        mbedtls_platform_zeroize(esp->enc_key, sizeof(esp->enc_key));
+        mbedtls_platform_zeroize(esp->auth_key, sizeof(esp->auth_key));
+        esp->enc_key_len = 0u;
+        esp->auth_key_len = 0u;
+        esp->udp_encap = 0;
+        esp->spi_i = spi_i_keep;
+        esp->spi_r = spi_r_keep;
+        esp->io_ctx = root;
+        esp->io_send = l2tp_root_stream_send;
+        esp->io_recv = l2tp_root_stream_recv_wait;
+        ike->esp_fd = -1;
+        ike->xfrm_max_tun_mtu = 1400;
+        ike->root = root;
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                          "L2TPv3 IP115 root Tier 1 active: Kernel XFRM + SOCK_RAW(115) (nat_t=%d)", use4500);
+        return 0;
+      }
+      if (xfrm_ok)
+        l2tp_root_xfrm_delete(root);
+      if (encap_ok && use4500)
+        (void)l2tp_root_set_encap(root, 0, NULL);
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                        "L2TPv3 IP115 Kernel XFRM unavailable (encap=%d xfrm=%d stream=%d); trying Tier 2 fallback",
+                        encap_err, xfrm_err, stream_err);
+    } else {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                        "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback", raw_err);
+    }
+  } else {
+    struct sockaddr_storage peer_1701;
   socklen_t peer_1701_len = 0;
   memset(&peer_1701, 0, sizeof(peer_1701));
   if (resolve_udp(server, L2TP_PORT, &peer_1701, &peer_1701_len) == 0 && peer_1701.ss_family == AF_INET) {
@@ -1890,6 +1999,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
       close(l2tp_fd);
     }
   }
+  }
 
   int tier2_err = 0;
   if (!use4500) {
@@ -1939,7 +2049,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
  * @return 0 on success, -1 on negotiation failure or cancellation.
  */
 static int ipsec_negotiate_internal(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                                    l2tp_root_t *root) {
+                                    l2tp_root_t *root, int v3_ip115) {
   memset(ike, 0, sizeof(*ike));
   ike->esp_fd = -1;
   memset(esp, 0, sizeof(*esp));
@@ -2724,15 +2834,16 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   mbedtls_ctr_drbg_random(&ctr, ni_qm, sizeof(ni_qm));
 
   /* ID payloads: [ID_type=1(IPv4), Protocol, Port(BE), IPv4].
-   * l2tp-psk uses leftprotoport=17/1701 (server) and rightprotoport=17/%any (client). */
+   * l2tp-psk uses leftprotoport=17/1701 (server) and rightprotoport=17/%any (client);
+   * L2TPv3 over IP 115 uses protocol 115, port 0. */
   uint8_t id_ci[8], id_cr[8];
   id_ci[0] = 1;
-  id_ci[1] = 17;                 /* IPv4, UDP */
-  util_write_be16(id_ci + 2, 0); /* port = any */
+  id_ci[1] = v3_ip115 ? 115 : 17;
+  util_write_be16(id_ci + 2, 0);
   memcpy(id_ci + 4, ip_us, 4);
   id_cr[0] = 1;
-  id_cr[1] = 17;                    /* IPv4, UDP */
-  util_write_be16(id_cr + 2, 1701); /* L2TP port */
+  id_cr[1] = v3_ip115 ? 115 : 17;
+  util_write_be16(id_cr + 2, v3_ip115 ? 0 : 1701);
   memcpy(id_cr + 4, ip_peer, 4);
 
   // HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr) (RFC 2409 sec 5.5).
@@ -3180,7 +3291,8 @@ qm2_received:
   ike->nat_t = use4500 ? 1 : 0;
 
   if (root != NULL) {
-    int root_rc = ike_finalize_root_transport(root, server, ip_peer, port_us_be, spi_i, use4500, ike, esp);
+    int root_rc = ike_finalize_root_transport(root, server, ip_us, ip_peer, port_us_be, spi_i, use4500, v3_ip115, ike,
+                                              esp);
     if (root_rc != 0) {
       esp_keys_cleanup(esp);
       mbedtls_ctr_drbg_free(&ctr);
@@ -3218,8 +3330,13 @@ fail_early:
 
 int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
                      const l2tp_root_config_t *root_cfg) {
+  int v3_ip115 = (root_cfg != NULL && root_cfg->use_root && root_cfg->v3_ip_encap) ? 1 : 0;
   /* Empty PSK = L2TP-only (no IPsec). */
   if (psk == NULL || psk[0] == '\0') {
+    if (v3_ip115) {
+      tunnel_log("ikev1_connect: empty PSK -> cleartext L2TPv3 over IP 115 (no IPsec)");
+      return cleartext_l2tp_ip115(server, ike, esp, root_cfg);
+    }
     tunnel_log("ikev1_connect: empty PSK -> cleartext L2TP (no IPsec)");
     return cleartext_l2tp(server, ike, esp);
   }
@@ -3229,28 +3346,33 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
       l2tp_root_init(root);
       int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface);
       if (start_rc == TUNNEL_EXIT_OK) {
-        tunnel_log("ikev1_connect: trying root L2TP/IPsec backend");
-        int nrc = ipsec_negotiate_internal(server, psk, ike, esp, root);
+        tunnel_log("ikev1_connect: trying root L2TP/IPsec backend (ip115=%d)", v3_ip115);
+        int nrc = ipsec_negotiate_internal(server, psk, ike, esp, root, v3_ip115);
         if (nrc == 0)
           return 0;
         l2tp_root_stop(root);
         free(root);
-        if (nrc == IKE_ROOT_FALLBACK && !tunnel_should_stop()) {
+        if (!v3_ip115 && nrc == IKE_ROOT_FALLBACK && !tunnel_should_stop()) {
           tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                             "L2TP root backend failed before tunnel setup; falling back to default userspace VPN");
-          return ipsec_negotiate_internal(server, psk, ike, esp, NULL);
+          return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0);
         }
         return -1;
       }
       free(root);
       if (tunnel_should_stop())
         return -1;
+      if (v3_ip115) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                          "L2TPv3 IP115 requires root helper (start rc=%d)", start_rc);
+        return -1;
+      }
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                         "L2TP root helper unavailable (rc=%d); falling back to default userspace VPN", start_rc);
     }
   }
   tunnel_log("ikev1_connect: IPsec+IKE path psk_len=%zu", strlen(psk));
-  return ipsec_negotiate_internal(server, psk, ike, esp, NULL);
+  return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0);
 }
 
 int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp) {
