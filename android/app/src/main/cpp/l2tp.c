@@ -559,6 +559,9 @@ static uint16_t pick_local_id(uint16_t remote, uint16_t salt) {
   return x;
 }
 
+/**
+ * Receive the next matching L2TP control packet, updating sequence state and decoding Result Code errors.
+ */
 static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, uint8_t *in, size_t cap,
                                int timeout_ms, l2tp_session_t *s, uint16_t *out_mt, uint16_t *out_nr,
                                int *out_result_err, int *used_alt) {
@@ -567,6 +570,7 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
   struct timeval start;
   gettimeofday(&start, NULL);
   for (;;) {
+    /* Recompute remaining deadline each pass so stray datagrams cannot stretch total timeout. */
     struct timeval now;
     gettimeofday(&now, NULL);
     int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
@@ -580,6 +584,7 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp recv_ctrl: recv_plain failed/timeout ilen=%d", ilen);
       return -1;
     }
+    /* RFC 3931 IP protocol 115 prepends a 4-byte zero Session ID to control frames; strip before header parse. */
     if (s != NULL && s->version == 3 && s->v3_ip_encap) {
       if (ilen < 4 || util_read_be32(in) != 0u)
         continue;
@@ -610,6 +615,7 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
                         (unsigned)total, ilen, (unsigned)flags);
       continue;
     }
+    /* Filter mismatched tunnel/session IDs before mutating sequence numbers or reading AVPs. */
     uint16_t pkt_tid = util_read_be16(in + 4);
     uint16_t pkt_sid = util_read_be16(in + 6);
     if (s != NULL && s->version == 3) {
@@ -637,10 +643,12 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
       continue;
     uint16_t parsed_mt = 0;
     int has_mt = (l2tp_ctrl_msg_type(in, (size_t)ilen, &parsed_mt) == 0);
+    /* Advance recv_nr_expected only for in-order non-ZLB/non-ACK control packets. */
     if (ilen > (int)L2TP_CTRL_HDR && (!has_mt || parsed_mt != L2TP_MSG_ACK) &&
         (s == NULL || peer_ns == s->recv_nr_expected)) {
       ingest_peer_ns(s, peer_ns);
     }
+    /* Propagate peer StopCCN/CDN Result Code details so the UI shows the server failure reason. */
     if (l2tp_ctrl_result_ok(in, (size_t)ilen) != 0) {
       if (out_result_err != NULL)
         *out_result_err = 1;
@@ -944,9 +952,10 @@ static uint32_t derive_v3_router_id(int esp_fd, uint32_t fallback_id) {
   return fallback_id != 0u ? fallback_id : 1u;
 }
 
-/** Run RFC 3931 (L2TPv3 over UDP) control-plane handshake (SCCRQ through ICCN) with PPP PW 0x0007. */
+/** Run RFC 3931 (L2TPv3 over UDP or IP protocol 115) control-plane handshake (SCCRQ through ICCN) with PPP PW 0x0007. */
 static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                                   l2tp_session_t *s) {
+  /* Preserve caller-configured IP protocol 115 encapsulation flag across session struct zeroing. */
   int v3_ip_encap = (s != NULL && s->v3_ip_encap) ? 1 : 0;
   memset(s, 0, sizeof(*s));
   s->version = 3;
@@ -954,6 +963,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   s_recv_plain_info_budget = 64;
   esp_reset_drop_counters();
 
+  /* RFC 3931 requires non-zero 32-bit Control Connection ID, Session ID, and random RX cookie. */
   uint32_t local_ccid = 0u;
   uint32_t local_sid = 0u;
   if (new_random_nonzero_u32(&local_ccid) != 0 || new_random_nonzero_u32(&local_sid) != 0)
@@ -970,6 +980,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   uint8_t pw_caps[2];
   util_write_be16(pw_caps, L2TP_PW_TYPE_PPP);
 
+  /* Send SCCRQ with CCID=0 (remote unassigned yet) advertising PPP pseudowire capability. */
   uint8_t avps[512];
   size_t ao = 0u;
   if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_SCCRQ) != 0 ||
@@ -989,6 +1000,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   if (ilen < 0)
     return -1;
 
+  /* Validate peer SCCRP Assigned CCID and PPP pseudowire support before advancing control connection. */
   uint32_t remote_ccid = 0u;
   if (l2tp_avp_first_u32(in, (size_t)ilen, L2TP_AVP_ASSIGNED_CCID, &remote_ccid) != 0 || remote_ccid == 0u) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: SCCRP missing Assigned Control Connection ID");
@@ -1006,6 +1018,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
     return -1;
   if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
     return -1;
+  /* When peer Receive Window Size is 1, wait for SCCCN ACK before ICRQ so peer does not drop ICRQ. */
   if (peer_rws == 1u && wait_ctrl_ack(esp_fd, esp, peer, peer_len, s, s->send_ns, 1500) < 0)
     return -1;
 
@@ -1030,6 +1043,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   if (ilen < 0)
     return -1;
 
+  /* Verify peer ICRP session IDs, PW type, TX cookie length (0/4/8), and L2-Specific Sublayer. */
   uint32_t remote_sid = 0u;
   if (l2tp_avp_first_u32(in, (size_t)ilen, L2TP_AVP_LOCAL_SESSION_ID, &remote_sid) != 0 || remote_sid == 0u) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tpv3: ICRP missing Local Session ID");
@@ -1071,6 +1085,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   }
   s->v3_remote_sid = remote_sid;
 
+  /* Transmit ICCN to transition session to established before PPP negotiation begins. */
   ao = 0u;
   if (l2tp_avp_append_u16(avps, sizeof(avps), &ao, L2TP_AVP_MSG_TYPE, L2TP_MSG_ICCN) != 0 ||
       l2tp_avp_append_u32(avps, sizeof(avps), &ao, L2TP_AVP_LOCAL_SESSION_ID, local_sid) != 0 ||
@@ -1144,6 +1159,7 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
   if (s != NULL && s->version == 3) {
     if (s->v3_rx_cookie_len > sizeof(s->v3_rx_cookie))
       return -1;
+    /* RFC 3931 IP115 omits the 4-byte UDP flags/reserved header, placing Session ID at offset 0. */
     size_t l2ss_len = (s->v3_rx_l2ss == L2TP_L2SS_DEFAULT) ? 4u : 0u;
     size_t sid_off = s->v3_ip_encap ? 0u : 4u;
     size_t base_hdr = s->v3_ip_encap ? 4u : 8u;
@@ -1153,6 +1169,7 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
         l2tp_warn_data_extract("v3_short_hdr", 0u, plain_len, s, 0, 0, 0);
       return -1;
     }
+    /* UDP-encapsulated L2TPv3 data frames carry T=0 and version=3 in the leading 16-bit flags field. */
     if (!s->v3_ip_encap) {
       uint16_t flags = util_read_be16(plain + 0);
       if ((flags & L2TP_DATA_FLAG_T) != 0u) {
@@ -1166,6 +1183,7 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
         return -1;
       }
     }
+    /* Session ID 0 is reserved for control messages and never valid for data payloads. */
     uint32_t sid = util_read_be32(plain + sid_off);
     if (sid == 0u) {
       if (diag)
@@ -1177,6 +1195,7 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
         l2tp_warn_data_extract("v3_sid_mismatch", 0u, plain_len, s, 0u, sid, 1);
       return -1;
     }
+    /* Constant-time cookie comparison prevents blind spoofing on unencrypted or misrouted frames. */
     if (s->v3_rx_cookie_len > 0u) {
       uint8_t diff = 0u;
       for (size_t i = 0u; i < (size_t)s->v3_rx_cookie_len; i++) {
@@ -1240,6 +1259,7 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
     }
     off += (size_t)osize;
   }
+  /* Drop stale or misrouted L2TPv2 data frames whose tunnel or session IDs do not match active peer IDs. */
   if (s != NULL && (tid != s->peer_tunnel_id || sid != s->peer_session_id)) {
     if (diag)
       l2tp_warn_data_extract("tid_sid_mismatch", flags, plain_len, s, tid, sid, 1);

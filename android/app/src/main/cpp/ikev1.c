@@ -1845,10 +1845,14 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
 
 /* --- IKEv1 Main Mode + Quick Mode until ESP keys and udp_encap socket are ready --- */
 
+/**
+ * Configure root-privileged transport (Tier 1 Kernel XFRM or Tier 2 raw ESP / UDP-4500 stream) after Quick Mode.
+ */
 static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, const uint8_t ip_us[4],
                                        const uint8_t ip_peer[4], uint16_t ike_port_us_be, uint32_t spi_i, int use4500,
                                        int v3_ip115, ike_session_t *ike, esp_keys_t *esp) {
   if (v3_ip115) {
+    /* L2TPv3 IP115 uses raw IP protocol 115 socket + kernel XFRM policy (Tier 1) without UDP/1701. */
     esp->inner_proto = 115u;
     uint8_t l2tp_ip[4] = {0, 0, 0, 0};
     int raw_err = 0;
@@ -1880,6 +1884,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
       int xfrm_ok = (encap_ok && l2tp_root_xfrm_install(root, &xspec, &xfrm_err) == 0);
       mbedtls_platform_zeroize(&xspec, sizeof(xspec));
       if (xfrm_ok && l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &stream_err) == 0) {
+        /* Wipe userspace ESP keys because the kernel handles encryption, while keeping SPIs for rekey/logs. */
         uint32_t spi_i_keep = esp->spi_i;
         uint32_t spi_r_keep = esp->spi_r;
         mbedtls_platform_zeroize(esp->enc_key, sizeof(esp->enc_key));
@@ -1899,6 +1904,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
                           "L2TPv3 IP115 root Tier 1 active: Kernel XFRM + SOCK_RAW(115) (nat_t=%d)", use4500);
         return 0;
       }
+      /* Roll back partial XFRM/encap state before falling through to Tier 2 userspace ESP. */
       if (xfrm_ok)
         l2tp_root_xfrm_delete(root);
       if (encap_ok && use4500)
@@ -1911,6 +1917,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
                         "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback", raw_err);
     }
   } else {
+    /* UDP-encapsulated L2TP binds a connected UDP/1701 socket so kernel XFRM matches its 5-tuple. */
     struct sockaddr_storage peer_1701;
   socklen_t peer_1701_len = 0;
   memset(&peer_1701, 0, sizeof(peer_1701));
@@ -2001,6 +2008,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
   }
   }
 
+  /* Tier 2 fallback: tunnel ESP frames through the root helper via raw ESP (non-NAT) or UDP/4500. */
   int tier2_err = 0;
   if (!use4500) {
     if (l2tp_root_open_raw_esp(root, ip_peer, &tier2_err) == 0 &&
