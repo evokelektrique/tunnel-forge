@@ -137,6 +137,7 @@ class SubscriptionAutoUpdateWorker(
 
                 val messenger = engine.dartExecutor.binaryMessenger
                 SubscriptionChannelHandler.attachDiagnosticsForHeadless(messenger)
+                SubscriptionChannelHandler.attachAppInfoForHeadless(messenger)
                 val channel = MethodChannel(messenger, SubscriptionContract.METHOD_CHANNEL)
                 channel.setMethodCallHandler(
                     SubscriptionChannelHandler(

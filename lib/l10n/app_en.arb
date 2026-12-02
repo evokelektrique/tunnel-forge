@@ -1033,5 +1033,24 @@
   "tunnelFailureEngine18Title": "Software compression rejected",
   "tunnelFailureEngine18Explanation": "Software compression is set to On in this profile, but the server rejected PPP compression (CCP). Switch Enable software compression to Auto or Off and try again.",
   "tunnelFailureEngine19Title": "Multi-link PPP rejected",
-  "tunnelFailureEngine19Explanation": "Multi-link negotiation is set to On in this profile, but the server rejected RFC 1990 multi-link PPP. Switch Negotiate multi-link to Auto or Off and try again."
+  "tunnelFailureEngine19Explanation": "Multi-link negotiation is set to On in this profile, but the server rejected RFC 1990 multi-link PPP. Switch Negotiate multi-link to Auto or Off and try again.",
+  "importedProfileWithL2tpv3UdpFallback": "{importMessage}. Due to root being absent, it will now use L2TPv3 over UDP.",
+  "@importedProfileWithL2tpv3UdpFallback": {
+    "placeholders": {
+      "importMessage": {
+        "type": "String"
+      }
+    }
+  },
+  "importedProfilesWithL2tpv3UdpFallback": "{importMessage}. Due to root being absent, {affectedCount, plural, =1{1 profile} other{{affectedCount} profiles}} will now use L2TPv3 over UDP.",
+  "@importedProfilesWithL2tpv3UdpFallback": {
+    "placeholders": {
+      "importMessage": {
+        "type": "String"
+      },
+      "affectedCount": {
+        "type": "int"
+      }
+    }
+  }
 }

@@ -94,8 +94,14 @@ void main() {
         return route;
       });
       var diagnosticWrites = 0;
+      final loggedMessages = <String>[];
       messenger.setMockMethodCallHandler(diagnostics, (call) async {
         expect(call.method, DiagnosticsContract.appendLogs);
+        final entries = call.arguments as List<Object?>;
+        for (final raw in entries) {
+          final map = raw as Map<Object?, Object?>;
+          loggedMessages.add(map[DiagnosticsContract.argMessage] as String);
+        }
         diagnosticWrites++;
         throw PlatformException(code: 'fixture-log-offline');
       });
@@ -108,6 +114,10 @@ void main() {
         SubscriptionContract.outcomeRetry,
       );
       expect(diagnosticWrites, greaterThan(0));
+      for (final msg in loggedMessages) {
+        expect(msg, isNot(contains('127.0.0.1:${server.port}')));
+        expect(msg, isNot(contains('/list')));
+      }
 
       route = null;
       expect(

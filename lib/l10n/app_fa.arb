@@ -550,5 +550,7 @@
   "tunnelFailureEngine18Title": "فشرده‌سازی نرم‌افزاری رد شد",
   "tunnelFailureEngine18Explanation": "فشرده‌سازی نرم‌افزاری در این پروفایل روشن است، اما سرور فشرده‌سازی PPP (CCP) را نپذیرفت. گزینه فعال‌سازی فشرده‌سازی نرم‌افزاری را روی خودکار یا خاموش بگذارید و دوباره امتحان کنید.",
   "tunnelFailureEngine19Title": "PPP چندپیوندی رد شد",
-  "tunnelFailureEngine19Explanation": "مذاکره چندپیوندی در این پروفایل روشن است، اما سرور PPP چندپیوندی RFC 1990 را نپذیرفت. گزینه مذاکره چندپیوندی را روی خودکار یا خاموش بگذارید و دوباره امتحان کنید."
+  "tunnelFailureEngine19Explanation": "مذاکره چندپیوندی در این پروفایل روشن است، اما سرور PPP چندپیوندی RFC 1990 را نپذیرفت. گزینه مذاکره چندپیوندی را روی خودکار یا خاموش بگذارید و دوباره امتحان کنید.",
+  "importedProfileWithL2tpv3UdpFallback": "{importMessage}. به دلیل نبود روت، این پروفایل اکنون از L2TPv3 روی UDP استفاده خواهد کرد.",
+  "importedProfilesWithL2tpv3UdpFallback": "{importMessage}. به دلیل نبود روت، {affectedCount, plural, =1{۱ پروفایل} other{{affectedCount} پروفایل}} اکنون از L2TPv3 روی UDP استفاده خواهد کرد."
 }

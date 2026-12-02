@@ -1,6 +1,8 @@
 package io.github.evokelektrique.tunnelforge
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
@@ -122,6 +124,21 @@ internal class SubscriptionChannelHandler(
                             }
                         }
                         result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
+        fun attachAppInfoForHeadless(messenger: BinaryMessenger) {
+            val mainHandler = Handler(Looper.getMainLooper())
+            MethodChannel(messenger, AppInfoContract.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+                when (call.method) {
+                    AppInfoContract.IS_ROOT_DETECTED -> {
+                        Thread {
+                            val detected = RootAccessDetector.isRootDetected()
+                            mainHandler.post { result.success(detected) }
+                        }.apply { isDaemon = true }.start()
                     }
                     else -> result.notImplemented()
                 }

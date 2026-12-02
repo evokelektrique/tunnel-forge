@@ -2,7 +2,9 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
@@ -167,6 +169,82 @@ void main() {
         final queued = await store.consumePendingSubscriptionSummaries();
         expect(queued, hasLength(1));
         expect(queued.single.importedCount, 1);
+      },
+    );
+
+    test(
+      'coerces L2TPv3 ip115 to udp1701 when unrooted (initial and update) and preserves ip115 when rooted',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final store = ProfileStore(
+          prefsOverride: await SharedPreferences.getInstance(),
+          secretsOverride: MemorySecretStore(),
+        );
+        final bridge = _FakeBridge();
+        const payload =
+            'tf://v3.example.com?protocol=l2tpv3&l2tpv3Mode=ip115&displayName=V3&user=u&password=p&psk=k';
+        final http = _FakeHttpClient((_, _) async => payload);
+        final logs = <(LogLevel, String)>[];
+
+        final unrootedSvc = SubscriptionSyncService(
+          profileStore: store,
+          bridge: bridge,
+          httpClient: http,
+          onLog: (level, message) => logs.add((level, message)),
+          isRootDetected: () async => false,
+        );
+        final subSummary = await unrootedSvc.addAndSyncSubscription(
+          name: 'V3 Sub',
+          url: 'https://example.com/v3',
+          autoUpdate: false,
+          updateIntervalMinutes: 60,
+          intervalUnit: SubscriptionIntervalUnit.hours,
+        );
+        expect(subSummary.importedCount, 1);
+        expect(
+          (await store.loadProfiles()).single.l2tpv3Mode,
+          L2tpv3Mode.udp1701,
+        );
+        expect(
+          logs.any(
+            (l) =>
+                l.$1 == LogLevel.info &&
+                l.$2.contains(
+                  'Subscription sync downgraded L2TPv3 IP115 to UDP1701',
+                ) &&
+                l.$2.contains('count=1 reason=root_absent'),
+          ),
+          isTrue,
+        );
+
+        // Rooted sync updates the same profile back to ip115.
+        final rootedSvc = SubscriptionSyncService(
+          profileStore: store,
+          bridge: bridge,
+          httpClient: http,
+          onLog: (level, message) => logs.add((level, message)),
+          isRootDetected: () async => true,
+        );
+        final rootedUpdate = await rootedSvc.syncSubscriptionById(
+          subSummary.subscriptionId,
+          trigger: SubscriptionSyncTrigger.manual,
+        );
+        expect(rootedUpdate!.updatedCount, 1);
+        expect(
+          (await store.loadProfiles()).single.l2tpv3Mode,
+          L2tpv3Mode.ip115,
+        );
+
+        // Unrooted sync coerces the stored ip115 profile back to udp1701 via _sameProfileFields.
+        final unrootedUpdate = await unrootedSvc.syncSubscriptionById(
+          subSummary.subscriptionId,
+          trigger: SubscriptionSyncTrigger.manual,
+        );
+        expect(unrootedUpdate!.updatedCount, 1);
+        expect(
+          (await store.loadProfiles()).single.l2tpv3Mode,
+          L2tpv3Mode.udp1701,
+        );
       },
     );
   });

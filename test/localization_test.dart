@@ -251,123 +251,146 @@ void main() {
     },
   );
 
-  test(
-    'logs remain strictly English when active UI locale is Persian',
-    () async {
-      SharedPreferences.setMockInitialValues({'app_language_v1': 'fa'});
-      final prefs = await SharedPreferences.getInstance();
-      final controller = AppLanguageController(prefsOverride: prefs);
-      await Future<void>.delayed(Duration.zero);
-      expect(AppL10n.current.localeName, 'fa');
+  test('logs remain strictly English when active UI locale is Persian', () async {
+    SharedPreferences.setMockInitialValues({'app_language_v1': 'fa'});
+    final prefs = await SharedPreferences.getInstance();
+    final controller = AppLanguageController(prefsOverride: prefs);
+    await Future<void>.delayed(Duration.zero);
+    expect(AppL10n.current.localeName, 'fa');
 
-      final logs = _InMemoryLogsRepository();
-      final store = ProfileStore(
-        prefsOverride: prefs,
-        secretsOverride: MemorySecretStore(),
-      );
-      final profilesRepo = ProfilesRepositoryImpl(store);
-      final settingsRepo = SettingsRepositoryImpl(store);
-      final tunnelRepo = _StubTunnelRepo();
+    final logs = _InMemoryLogsRepository();
+    final store = ProfileStore(
+      prefsOverride: prefs,
+      secretsOverride: MemorySecretStore(),
+    );
+    final profilesRepo = ProfilesRepositoryImpl(store);
+    final settingsRepo = SettingsRepositoryImpl(store);
+    final tunnelRepo = _StubTunnelRepo();
 
-      final profilesBloc = ProfilesBloc(
-        profilesRepo,
-        _StubTransferRepo(),
-        logsRepository: logs,
-      );
-      final tunnelBloc = TunnelBloc(tunnelRepo, logs);
-      final settingsBloc = SettingsBloc(
-        settingsRepo,
-        _StubVersionRepo(),
-        _FailingUpdateRepo(),
-        logs,
-        tunnelRepo,
-      );
-      final formBloc = ProfileFormBloc(profilesRepo, logsRepository: logs);
+    final profilesBloc = ProfilesBloc(
+      profilesRepo,
+      _StubTransferRepo(),
+      logsRepository: logs,
+      isRootDetected: () async => false,
+    );
+    final tunnelBloc = TunnelBloc(tunnelRepo, logs);
+    final settingsBloc = SettingsBloc(
+      settingsRepo,
+      _StubVersionRepo(),
+      _FailingUpdateRepo(),
+      logs,
+      tunnelRepo,
+    );
+    final formBloc = ProfileFormBloc(profilesRepo, logsRepository: logs);
 
-      profilesBloc.add(const ProfilesStarted());
-      tunnelBloc.add(const TunnelStarted());
-      settingsBloc.add(const SettingsStarted());
-      formBloc.add(const ProfileFormStarted(null));
-      await Future<void>.delayed(const Duration(milliseconds: 20));
+    profilesBloc.add(const ProfilesStarted());
+    tunnelBloc.add(const TunnelStarted());
+    settingsBloc.add(const SettingsStarted());
+    formBloc.add(const ProfileFormStarted(null));
+    await Future<void>.delayed(const Duration(milliseconds: 20));
 
-      profilesBloc.add(const ProfilesSelectionChanged('missing-id'));
-      profilesBloc.add(
-        const ProfilesImportRequested(
-          ImportTransferRequest(
-            transfer: IncomingProfileTransfer(
-              type: ProfileTransferContract.typeTfpJson,
-              data: '{"v":999}',
-              source: 'bad.tfp',
-            ),
+    profilesBloc.add(const ProfilesSelectionChanged('missing-id'));
+    profilesBloc.add(
+      const ProfilesImportRequested(
+        ImportTransferRequest(
+          transfer: IncomingProfileTransfer(
+            type: ProfileTransferContract.typeTfpJson,
+            data: '{"v":999}',
+            source: 'bad.tfp',
           ),
         ),
-      );
-      tunnelBloc.add(
-        const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: 'p1',
-            profileName: 'Work',
-            server: '',
-            user: 'u',
-            password: 'p',
-            psk: 'k',
-            dnsAutomatic: true,
-            dnsServers: [],
-            mtu: 1400,
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(),
+      ),
+    );
+    tunnelBloc.add(
+      const TunnelConnectRequested(
+        TunnelConnectRequest(
+          activeProfileId: 'p1',
+          profileName: 'Work',
+          server: '',
+          user: 'u',
+          password: 'p',
+          psk: 'k',
+          dnsAutomatic: true,
+          dnsServers: [],
+          mtu: 1400,
+          connectionMode: ConnectionMode.vpnTunnel,
+          splitTunnelSettings: SplitTunnelSettings(),
+          proxySettings: ProxySettings(),
+        ),
+      ),
+    );
+    tunnelBloc.add(
+      const TunnelHostStateReceived(
+        TunnelHostUpdate(
+          state: VpnTunnelState.failed,
+          detail: 'Authentication failed',
+          failure: TunnelFailure(
+            namespace: 'mschap',
+            code: '691',
+            detail: 'PPP failed',
           ),
         ),
-      );
-      tunnelBloc.add(
-        const TunnelHostStateReceived(
-          TunnelHostUpdate(
-            state: VpnTunnelState.failed,
-            detail: 'Authentication failed',
-            failure: TunnelFailure(
-              namespace: 'mschap',
-              code: '691',
-              detail: 'PPP failed',
-            ),
+      ),
+    );
+    settingsBloc.add(const SettingsVersionCheckConsentGranted());
+    settingsBloc.add(
+      const SettingsConnectivityCheckSettingsChanged(
+        ConnectivityCheckSettings(url: 'ftp://invalid.local', timeoutMs: 1000),
+      ),
+    );
+    formBloc.add(const ProfileFormServerChanged(''));
+    formBloc.add(const ProfileFormSaveRequested());
+
+    // Import L2TPv3 ip115 while unrooted and Persian locale active: localized toast, English logs.
+    const v3Ip115 = ProfileTransferEnvelope(
+      protocol: TunnelProtocol.l2tpv3,
+      l2tpv3Mode: L2tpv3Mode.ip115,
+      displayName: 'V3',
+      server: 'v3.example.com',
+      user: 'u',
+      password: 'p',
+      psk: 'k',
+      dnsAutomatic: true,
+      dns1Host: '',
+      dns1Protocol: DnsProtocol.dnsOverUdp,
+      dns2Host: '',
+      dns2Protocol: DnsProtocol.dnsOverUdp,
+    );
+    profilesBloc.add(
+      ProfilesImportRequested(
+        ImportTransferRequest(
+          transfer: IncomingProfileTransfer(
+            type: ProfileTransferContract.typeTfUri,
+            data: v3Ip115.toTfUri(),
+            source: 'link',
           ),
         ),
+      ),
+    );
+
+    await Future<void>.delayed(const Duration(milliseconds: 40));
+
+    expect(logs.entries, isNotEmpty);
+    final persianChars = RegExp(r'[\u0600-\u06FF]');
+    for (final entry in logs.entries) {
+      expect(
+        persianChars.hasMatch(entry.message),
+        isFalse,
+        reason: 'Non-English text leaked into log entry: ${entry.message}',
       );
-      settingsBloc.add(const SettingsVersionCheckConsentGranted());
-      settingsBloc.add(
-        const SettingsConnectivityCheckSettingsChanged(
-          ConnectivityCheckSettings(
-            url: 'ftp://invalid.local',
-            timeoutMs: 1000,
-          ),
-        ),
-      );
-      formBloc.add(const ProfileFormServerChanged(''));
-      formBloc.add(const ProfileFormSaveRequested());
+    }
 
-      await Future<void>.delayed(const Duration(milliseconds: 40));
+    // UI messages emitted while Persian is active ARE localized (including L2TPv3 UDP fallback toast).
+    expect(profilesBloc.state.message?.text, matches(persianChars));
+    expect(profilesBloc.state.message?.text, contains('L2TPv3 روی UDP'));
+    expect(formBloc.state.message, matches(persianChars));
 
-      expect(logs.entries, isNotEmpty);
-      final persianChars = RegExp(r'[\u0600-\u06FF]');
-      for (final entry in logs.entries) {
-        expect(
-          persianChars.hasMatch(entry.message),
-          isFalse,
-          reason: 'Non-English text leaked into log entry: ${entry.message}',
-        );
-      }
-
-      // UI error messages emitted while Persian is active ARE localized.
-      expect(profilesBloc.state.message?.text, matches(persianChars));
-      expect(formBloc.state.message, matches(persianChars));
-
-      await profilesBloc.close();
-      await tunnelBloc.close();
-      await settingsBloc.close();
-      await formBloc.close();
-      controller.dispose();
-    },
-  );
+    await profilesBloc.close();
+    await tunnelBloc.close();
+    await settingsBloc.close();
+    await formBloc.close();
+    controller.dispose();
+  });
 
   test(
     'TunnelFailure provides Persian UI text while keeping copyText strictly English',

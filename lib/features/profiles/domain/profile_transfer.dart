@@ -202,6 +202,56 @@ class ProfileTransferEnvelope {
     );
   }
 
+  bool get usesL2tpv3Ip115 =>
+      protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode == L2tpv3Mode.ip115;
+
+  ProfileTransferEnvelope _withL2tpv3Mode(L2tpv3Mode mode) {
+    return ProfileTransferEnvelope(
+      version: version,
+      protocol: protocol,
+      pppAuth: pppAuth,
+      mppeMode: mppeMode,
+      lcpExtensions: lcpExtensions,
+      swCompression: swCompression,
+      multilink: multilink,
+      displayName: displayName,
+      server: server,
+      user: user,
+      password: password,
+      psk: psk,
+      dnsAutomatic: dnsAutomatic,
+      dns1Host: dns1Host,
+      dns1Protocol: dns1Protocol,
+      dns2Host: dns2Host,
+      dns2Protocol: dns2Protocol,
+      mtu: mtu,
+      forceUserspaceVpn: forceUserspaceVpn,
+      l2tpv3Mode: protocol == TunnelProtocol.l2tpv3 ? mode : L2tpv3Mode.udp1701,
+    );
+  }
+
+  static ({List<ProfileTransferEnvelope> envelopes, int downgradedCount})
+  normalizeL2tpv3ModesForRoot(
+    List<ProfileTransferEnvelope> envelopes, {
+    required bool rootDetected,
+  }) {
+    if (rootDetected || !envelopes.any((e) => e.usesL2tpv3Ip115)) {
+      return (envelopes: envelopes, downgradedCount: 0);
+    }
+    var downgradedCount = 0;
+    final normalized = <ProfileTransferEnvelope>[
+      for (final envelope in envelopes)
+        if (envelope.usesL2tpv3Ip115)
+          (() {
+            downgradedCount += 1;
+            return envelope._withL2tpv3Mode(L2tpv3Mode.udp1701);
+          })()
+        else
+          envelope,
+    ];
+    return (envelopes: normalized, downgradedCount: downgradedCount);
+  }
+
   Map<String, Object?> toJson() => <String, Object?>{
     'v': version,
     'protocol': protocol.jsonValue,

@@ -759,7 +759,8 @@ class ProfileStore {
         a.dns2Protocol == b.dns2Protocol &&
         a.mtu == b.mtu &&
         a.subscriptionId == b.subscriptionId &&
-        a.forceUserspaceVpn == b.forceUserspaceVpn;
+        a.forceUserspaceVpn == b.forceUserspaceVpn &&
+        a.l2tpv3Mode == b.l2tpv3Mode;
   }
 
   Future<List<Subscription>> loadSubscriptions() async {
@@ -949,17 +950,29 @@ class ProfileStore {
           final existingPsk = matched.protocol.isPptp
               ? ''
               : await _readSecret(_pskKey(matched.id), matched.id, 'psk');
-          final secretsChanged =
-              existingPassword == null ||
-              existingPassword != envelope.password ||
-              (!candidate.protocol.isPptp &&
-                  (existingPsk == null || existingPsk != desiredPsk));
+          final passwordChanged =
+              existingPassword == null || existingPassword != envelope.password;
+          final pskChanged =
+              !candidate.protocol.isPptp &&
+              (existingPsk == null || existingPsk != desiredPsk);
+          final secretsChanged = passwordChanged || pskChanged;
           final fieldsChanged = !_sameProfileFields(matched, candidate);
           if (secretsChanged) {
             await _secrets.write(_passwordKey(matched.id), envelope.password);
             await _secrets.write(_pskKey(matched.id), desiredPsk);
           }
           if (fieldsChanged || secretsChanged) {
+            final changedFields = <String>[
+              ...Profile.changedFieldNames(matched, candidate),
+              if (passwordChanged) 'password',
+              if (pskChanged) 'psk',
+            ];
+            _onLog?.call(
+              LogLevel.debug,
+              'Subscription profile updated sub=${subscription.id} '
+              'profile=${candidate.id} changed=[${changedFields.join(',')}]'
+              '${candidate.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${candidate.l2tpv3Mode.jsonValue}' : ''}',
+            );
             updatedCount += 1;
             nextSubProfiles.add(candidate);
           } else {
@@ -978,6 +991,15 @@ class ProfileStore {
           // Write secrets before saving profile list so a failed keystore write never leaves a secretless profile.
           await _secrets.write(_passwordKey(newProfile.id), envelope.password);
           await _secrets.write(_pskKey(newProfile.id), desiredPsk);
+          _onLog?.call(
+            LogLevel.debug,
+            'Subscription profile added sub=${subscription.id} '
+            'profile=${newProfile.id} protocol=${newProfile.protocol.jsonValue}'
+            '${newProfile.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${newProfile.l2tpv3Mode.jsonValue}' : ''}'
+            ' forceUserspace=${newProfile.forceUserspaceVpn} '
+            'dnsAuto=${newProfile.dnsAutomatic} '
+            'mtu=${newProfile.mtu?.toString() ?? 'auto'}',
+          );
           nextSubProfiles.add(newProfile);
           importedCount += 1;
         }
@@ -995,6 +1017,13 @@ class ProfileStore {
       for (final id in removedIds) {
         await _secrets.delete(_passwordKey(id));
         await _secrets.delete(_pskKey(id));
+      }
+      if (removedIds.isNotEmpty) {
+        _onLog?.call(
+          LogLevel.debug,
+          'Subscription profiles removed sub=${subscription.id} '
+          'count=${removedIds.length} ids=${removedIds.join(',')}',
+        );
       }
 
       final lastId = await loadLastProfileId();

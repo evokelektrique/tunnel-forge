@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter/widgets.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_contract.dart';
@@ -27,7 +28,7 @@ Future<void> runSubscriptionBackgroundMain({
               DiagnosticsContract.argLevel: level.name,
               DiagnosticsContract.argSource: 'dart',
               DiagnosticsContract.argTag: 'SubscriptionBg',
-              DiagnosticsContract.argMessage: message,
+              DiagnosticsContract.argMessage: redactLogMessage(message),
             },
           ])
           .catchError((_) {}),

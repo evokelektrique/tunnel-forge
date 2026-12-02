@@ -5,7 +5,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 
 class _ThrowingReadSecretStore extends MemorySecretStore {
@@ -955,6 +957,130 @@ void main() {
           selectAsLastProfile: false,
         );
         expect(await store.loadLastProfileId(), 'p1');
+      },
+    );
+
+    test(
+      'applySubscriptionSync logs added, updated (including l2tpv3Mode and changed fields), and removed profiles without PII',
+      () async {
+        final logs = <(LogLevel, String)>[];
+        final loggedStore = ProfileStore(
+          prefsOverride: prefs,
+          secretsOverride: secrets,
+          onLog: (level, message) => logs.add((level, message)),
+        );
+        const sub = Subscription(
+          id: 'sub-1',
+          name: 'Secret Sub',
+          url: 'https://secret.sub.example/list',
+        );
+        await loggedStore.saveSubscription(sub);
+
+        const initialV3 = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tpv3,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+          displayName: 'Secret Node A',
+          server: 'a.secret.example',
+          user: 'secret-user-a',
+          password: 'secret-pw-a',
+          psk: 'secret-psk-a',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+        const initialL2tp = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tp,
+          displayName: 'Secret Node B',
+          server: 'b.secret.example',
+          user: 'secret-user-b',
+          password: 'secret-pw-b',
+          psk: 'secret-psk-b',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+
+        await loggedStore.applySubscriptionSync(
+          subscription: sub,
+          envelopes: const [initialV3, initialL2tp],
+          trigger: SubscriptionSyncTrigger.manual,
+          syncedAt: DateTime.utc(2026, 12, 1),
+        );
+
+        final savedAfterAdd = await loggedStore.loadProfiles();
+        expect(savedAfterAdd, hasLength(2));
+        expect(
+          logs.where((l) => l.$2.startsWith('Subscription profile added')),
+          hasLength(2),
+        );
+        expect(
+          logs.any(
+            (l) =>
+                l.$2.contains('protocol=l2tpv3') &&
+                l.$2.contains('l2tpv3Mode=ip115'),
+          ),
+          isTrue,
+        );
+
+        logs.clear();
+
+        // Second sync: coerce v3 node to udp1701 and drop Node B.
+        const updatedV3 = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tpv3,
+          l2tpv3Mode: L2tpv3Mode.udp1701,
+          displayName: 'Secret Node A',
+          server: 'a.secret.example',
+          user: 'secret-user-a',
+          password: 'secret-pw-a',
+          psk: 'secret-psk-a',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+        final updateSummary = await loggedStore.applySubscriptionSync(
+          subscription: sub,
+          envelopes: const [updatedV3],
+          trigger: SubscriptionSyncTrigger.manual,
+          syncedAt: DateTime.utc(2026, 12, 2),
+        );
+
+        expect(updateSummary.updatedCount, 1);
+        expect(updateSummary.removedCount, 1);
+        final v3Id = savedAfterAdd.first.id;
+        final removedId = savedAfterAdd.last.id;
+        expect(
+          logs.any(
+            (l) =>
+                l.$2.contains('Subscription profile updated sub=sub-1') &&
+                l.$2.contains('profile=$v3Id') &&
+                l.$2.contains('changed=[l2tpv3Mode]') &&
+                l.$2.contains('l2tpv3Mode=udp1701'),
+          ),
+          isTrue,
+        );
+        expect(
+          logs.any(
+            (l) =>
+                l.$2 ==
+                'Subscription profiles removed sub=sub-1 count=1 ids=$removedId',
+          ),
+          isTrue,
+        );
+
+        for (final (_, message) in logs) {
+          expect(message, isNot(contains('Secret Sub')));
+          expect(message, isNot(contains('Secret Node')));
+          expect(message, isNot(contains('secret.example')));
+          expect(message, isNot(contains('secret-user')));
+          expect(message, isNot(contains('secret-pw')));
+          expect(message, isNot(contains('secret-psk')));
+        }
       },
     );
   });

@@ -542,6 +542,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
   final bool Function()? _canSelectAsLastProfile;
   final Future<bool> Function() _isRootDetected;
   bool _isNewProfile = false;
+  Profile? _initialProfile;
+  String _initialPassword = '';
+  String _initialPsk = '';
 
   static Future<bool> _defaultRootDetector() =>
       AppInfoBridge().isRootDetected();
@@ -551,12 +554,30 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
   }
 
   void _logSaved(Profile profile, {bool afterReset = false}) {
+    if (state.protocol == TunnelProtocol.l2tpv3 &&
+        !state.rootDetected &&
+        state.l2tpv3Mode == L2tpv3Mode.ip115) {
+      _log(
+        LogLevel.info,
+        'Profile save coerced L2TPv3 IP115 to UDP1701 '
+        'profile=${profile.id} reason=root_absent',
+      );
+    }
     final action = _isNewProfile ? 'created' : 'updated';
     final suffix = afterReset ? ' after reset' : '';
+    final List<String>? changedFields =
+        (!_isNewProfile && _initialProfile != null)
+        ? <String>[
+            ...Profile.changedFieldNames(_initialProfile!, profile),
+            if (_initialPassword != state.password) 'password',
+            if (!profile.protocol.isPptp && _initialPsk != state.psk) 'psk',
+          ]
+        : null;
     _log(
       LogLevel.debug,
       'Profile $action$suffix profile=${profile.id} '
       'protocol=${profile.protocol.jsonValue} '
+      '${profile.protocol == TunnelProtocol.l2tpv3 ? 'l2tpv3Mode=${profile.l2tpv3Mode.jsonValue} ' : ''}'
       'pppAuth=${profile.pppAuth.jsonValue} '
       'mppe=${profile.mppeMode.jsonValue} '
       'lcpExt=${profile.lcpExtensions.jsonValue} '
@@ -564,9 +585,13 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       'multilink=${profile.multilink.jsonValue} '
       'forceUserspace=${profile.forceUserspaceVpn} '
       'name=${quoteLogValue(profile.displayName)} server=${profile.server} '
-      'dnsAuto=${profile.dnsAutomatic} mtu=${profile.mtu?.toString() ?? 'auto'}',
+      'dnsAuto=${profile.dnsAutomatic} mtu=${profile.mtu?.toString() ?? 'auto'}'
+      '${changedFields != null ? ' changed=[${changedFields.join(',')}]' : ''}',
     );
     _isNewProfile = false;
+    _initialProfile = profile;
+    _initialPassword = state.password;
+    _initialPsk = profile.protocol.isPptp ? '' : state.psk;
   }
 
   Future<void> _refreshRootDetection() async {
@@ -583,6 +608,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     final profileId = event.profileId;
     _isNewProfile = profileId == null;
     if (profileId == null) {
+      _initialProfile = null;
+      _initialPassword = '';
+      _initialPsk = '';
       final existing = await _profilesRepository.loadProfiles();
       final defaultName = ProfileStore.nextDefaultProfileName(
         existing.map((p) => p.displayName),
@@ -632,6 +660,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       return;
     }
     final profile = row.profile;
+    _initialProfile = profile;
+    _initialPassword = row.password;
+    _initialPsk = profile.protocol.isPptp ? '' : row.psk;
     emit(
       state.copyWith(
         profileId: profile.id,

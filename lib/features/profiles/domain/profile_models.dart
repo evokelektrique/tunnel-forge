@@ -830,6 +830,34 @@ class Profile {
         (pppAuth == PppAuthMethod.pap || pppAuth == PppAuthMethod.chapMd5);
   }
 
+  /// Returns ordered field names whose values differ between [previous] and [next].
+  static List<String> changedFieldNames(Profile previous, Profile next) {
+    return <String>[
+      if (previous.displayName != next.displayName) 'displayName',
+      if (previous.server != next.server) 'server',
+      if (previous.user != next.user) 'user',
+      if (previous.protocol != next.protocol) 'protocol',
+      if (previous.pppAuth != next.pppAuth) 'pppAuth',
+      if (previous.mppeMode != next.mppeMode) 'mppe',
+      if (previous.lcpExtensions != next.lcpExtensions) 'lcpExt',
+      if (previous.swCompression != next.swCompression) 'swComp',
+      if (previous.multilink != next.multilink) 'multilink',
+      if (previous.dnsAutomatic != next.dnsAutomatic) 'dnsAuto',
+      if (previous.dns1Host != next.dns1Host ||
+          previous.dns1Protocol != next.dns1Protocol)
+        'dns1',
+      if (previous.dns2Host != next.dns2Host ||
+          previous.dns2Protocol != next.dns2Protocol)
+        'dns2',
+      if (previous.mtu != next.mtu) 'mtu',
+      if (previous.favorite != next.favorite) 'favorite',
+      if (previous.subscriptionId != next.subscriptionId) 'subscriptionId',
+      if (previous.forceUserspaceVpn != next.forceUserspaceVpn)
+        'forceUserspace',
+      if (previous.l2tpv3Mode != next.l2tpv3Mode) 'l2tpv3Mode',
+    ];
+  }
+
   Profile copyWith({
     bool? favorite,
     TunnelProtocol? protocol,

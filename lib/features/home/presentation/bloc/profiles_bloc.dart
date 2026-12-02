@@ -4,6 +4,7 @@ import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
@@ -397,9 +398,11 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
     SubscriptionsRepository? subscriptionsRepository,
     LogsRepository? logsRepository,
     DateTime Function()? clock,
+    Future<bool> Function()? isRootDetected,
   }) : _subscriptionsRepository = subscriptionsRepository,
        _logsRepository = logsRepository,
        _clock = clock ?? DateTime.now,
+       _isRootDetected = isRootDetected ?? _defaultRootDetector,
        super(const ProfilesState()) {
     on<ProfilesStarted>(_onStarted);
     on<ProfilesSelectionChanged>(_onSelectionChanged);
@@ -432,10 +435,14 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
   final SubscriptionsRepository? _subscriptionsRepository;
   final LogsRepository? _logsRepository;
   final DateTime Function() _clock;
+  final Future<bool> Function() _isRootDetected;
   StreamSubscription<IncomingProfileTransfer>? _transferSub;
   int _messageId = 0;
   int _summaryEventId = 0;
   int _tunnelEffectId = 0;
+
+  static Future<bool> _defaultRootDetector() =>
+      AppInfoBridge().isRootDetected();
 
   void _log(LogLevel level, String message) {
     _logsRepository?.logDart(level, 'profiles', message);
@@ -448,6 +455,85 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
       return 'origin=file file=${quoteLogValue(source)}';
     }
     return 'origin=file';
+  }
+
+  Future<void> _importEnvelopes({
+    required List<ProfileTransferEnvelope> envelopes,
+    required bool selectAsLastProfile,
+    required Emitter<ProfilesState> emit,
+    required String summaryPrefix,
+    required String sourceDesc,
+    required String Function(int count, List<Profile> imported)
+    baseMessageBuilder,
+  }) async {
+    var normalizedEnvelopes = envelopes;
+    var downgradedCount = 0;
+    final downgradedIndices = <int>[];
+    if (envelopes.any((e) => e.usesL2tpv3Ip115)) {
+      final rootDetected = await _isRootDetected();
+      if (!rootDetected) {
+        for (var i = 0; i < envelopes.length; i++) {
+          if (envelopes[i].usesL2tpv3Ip115) {
+            downgradedIndices.add(i);
+          }
+        }
+        final result = ProfileTransferEnvelope.normalizeL2tpv3ModesForRoot(
+          envelopes,
+          rootDetected: false,
+        );
+        normalizedEnvelopes = result.envelopes;
+        downgradedCount = result.downgradedCount;
+      }
+    }
+    final imported = await _profilesRepository.saveImportedProfiles(
+      normalizedEnvelopes,
+      selectAsLastProfile: selectAsLastProfile,
+    );
+    for (final p in imported) {
+      _log(
+        LogLevel.debug,
+        'Imported profile profile=${p.id} '
+        'protocol=${p.protocol.jsonValue} '
+        '${p.protocol == TunnelProtocol.l2tpv3 ? 'l2tpv3Mode=${p.l2tpv3Mode.jsonValue} ' : ''}'
+        'forceUserspace=${p.forceUserspaceVpn} '
+        'name=${quoteLogValue(p.displayName)} server=${p.server} '
+        'dnsAuto=${p.dnsAutomatic} mtu=${p.mtu?.toString() ?? 'auto'}',
+      );
+    }
+    if (downgradedCount > 0) {
+      final downgradedIds = [
+        for (final idx in downgradedIndices)
+          if (idx < imported.length) imported[idx].id,
+      ];
+      _log(
+        LogLevel.info,
+        'Imported L2TPv3 IP115 downgraded to UDP1701 '
+        'count=$downgradedCount ids=${downgradedIds.join(',')} reason=root_absent',
+      );
+    }
+    _log(
+      LogLevel.debug,
+      '$summaryPrefix count=${imported.length} $sourceDesc '
+      'selected=$selectAsLastProfile '
+      'ids=${imported.map((p) => p.id).join(',')}',
+    );
+    await _reloadProfiles(
+      emit,
+      preferredActiveId: selectAsLastProfile && imported.isNotEmpty
+          ? imported.last.id
+          : null,
+    );
+    final t = AppL10n.current;
+    final baseMessage = baseMessageBuilder(imported.length, imported);
+    final message = downgradedCount > 0
+        ? (imported.length == 1
+              ? t.importedProfileWithL2tpv3UdpFallback(baseMessage)
+              : t.importedProfilesWithL2tpv3UdpFallback(
+                  baseMessage,
+                  downgradedCount,
+                ))
+        : baseMessage;
+    emit(state.copyWith(message: _nextMessage(message)));
   }
 
   Future<void> _onStarted(
@@ -549,23 +635,6 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
       final envelopes = ProfileTransferEnvelope.fromIncomingTransferList(
         transfer,
       );
-      final imported = await _profilesRepository.saveImportedProfiles(
-        envelopes,
-        selectAsLastProfile: event.request.selectAsLastProfile,
-      );
-      _log(
-        LogLevel.debug,
-        'Imported profiles count=${imported.length} $sourceDesc type=${transfer.type} '
-        'selected=${event.request.selectAsLastProfile} '
-        'ids=${imported.map((p) => p.id).join(',')}',
-      );
-      await _reloadProfiles(
-        emit,
-        preferredActiveId:
-            event.request.selectAsLastProfile && imported.isNotEmpty
-            ? imported.last.id
-            : null,
-      );
       final source = switch ((transfer.source, transfer.type)) {
         ('Clipboard', ProfileTransferContract.typeTfUri) =>
           t.importSourceClipboardLink,
@@ -573,18 +642,18 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         (_, ProfileTransferContract.typeTfUri) => t.importSourceShareLink,
         _ => t.importSourceTfpFile,
       };
-      final count = imported.length;
-      emit(
-        state.copyWith(
-          message: _nextMessage(
-            count == 1
-                ? t.importedProfileNamedFromSource(
-                    imported.single.displayName,
-                    source,
-                  )
-                : t.importedProfilesCountFromSource(count, source),
-          ),
-        ),
+      await _importEnvelopes(
+        envelopes: envelopes,
+        selectAsLastProfile: event.request.selectAsLastProfile,
+        emit: emit,
+        summaryPrefix: 'Imported profiles',
+        sourceDesc: '$sourceDesc type=${transfer.type}',
+        baseMessageBuilder: (count, imported) => count == 1
+            ? t.importedProfileNamedFromSource(
+                imported.single.displayName,
+                source,
+              )
+            : t.importedProfilesCountFromSource(count, source),
       );
     } on ProfileTransferFormatException catch (error) {
       _log(
@@ -635,33 +704,15 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         }
         envelopes.add(ProfileTransferEnvelope.fromIncomingTransfer(transfer));
       }
-      final imported = await _profilesRepository.saveImportedProfiles(
-        envelopes,
+      await _importEnvelopes(
+        envelopes: envelopes,
         selectAsLastProfile: event.selectAsLastProfile,
-      );
-      _log(
-        LogLevel.debug,
-        'Imported profiles batch count=${imported.length} origin=clipboard '
-        'selected=${event.selectAsLastProfile} '
-        'ids=${imported.map((p) => p.id).join(',')}',
-      );
-      await _reloadProfiles(
-        emit,
-        preferredActiveId: event.selectAsLastProfile && imported.isNotEmpty
-            ? imported.last.id
-            : null,
-      );
-      final count = imported.length;
-      emit(
-        state.copyWith(
-          message: _nextMessage(
-            count == 1
-                ? t.importedProfileNamedFromClipboard(
-                    imported.single.displayName,
-                  )
-                : t.importedProfilesCountFromClipboard(count),
-          ),
-        ),
+        emit: emit,
+        summaryPrefix: 'Imported profiles batch',
+        sourceDesc: 'origin=clipboard',
+        baseMessageBuilder: (count, imported) => count == 1
+            ? t.importedProfileNamedFromClipboard(imported.single.displayName)
+            : t.importedProfilesCountFromClipboard(count),
       );
     } on ProfileTransferFormatException catch (error) {
       _log(
@@ -1057,6 +1108,12 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         updateIntervalMinutes: event.updateIntervalMinutes,
         intervalUnit: event.intervalUnit,
       );
+      _log(
+        LogLevel.debug,
+        'Subscription added id=${summary.subscriptionId} '
+        'autoUpdate=${event.autoUpdate} '
+        'intervalMin=${event.updateIntervalMinutes}',
+      );
       await _reloadProfiles(
         emit,
         preferredActiveId: state.activeProfileId,
@@ -1073,6 +1130,10 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         ),
       );
     } on SubscriptionException catch (error) {
+      _log(
+        LogLevel.warning,
+        'Subscription add failed error=${error.runtimeType}',
+      );
       final msg = error.localizedMessage(t);
       emit(
         state.copyWith(
@@ -1082,7 +1143,11 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
           message: _nextMessage(msg, error: true),
         ),
       );
-    } catch (_) {
+    } catch (error) {
+      _log(
+        LogLevel.warning,
+        'Subscription add failed error=${error.runtimeType}',
+      );
       final msg = t.couldNotSaveSubscription;
       emit(
         state.copyWith(
@@ -1121,6 +1186,13 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
           trigger: SubscriptionSyncTrigger.manual,
         );
       }
+      _log(
+        LogLevel.debug,
+        'Subscription updated id=${event.subscription.id} '
+        'urlChanged=${event.urlChanged} '
+        'autoUpdate=${event.subscription.autoUpdate} '
+        'intervalMin=${event.subscription.updateIntervalMinutes}',
+      );
       final previousActiveId = state.activeProfileId;
       final previousActiveRow = state.activeProfileRow;
       await _reloadProfiles(
@@ -1151,6 +1223,10 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         ),
       );
     } on SubscriptionException catch (error) {
+      _log(
+        LogLevel.warning,
+        'Subscription update failed id=${event.subscription.id} error=${error.runtimeType}',
+      );
       await _reloadProfiles(
         emit,
         preferredActiveId: state.activeProfileId,
@@ -1165,7 +1241,11 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
           message: _nextMessage(msg, error: true),
         ),
       );
-    } catch (_) {
+    } catch (error) {
+      _log(
+        LogLevel.warning,
+        'Subscription update failed id=${event.subscription.id} error=${error.runtimeType}',
+      );
       final msg = t.couldNotSaveSubscription;
       emit(
         state.copyWith(

@@ -13,8 +13,33 @@ import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
+import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 
 import 'support/fake_diagnostics_bridge.dart';
+
+class _FakeSubBridge extends SubscriptionBridge {
+  @override
+  Future<void> syncSchedules(List<Subscription> subscriptions) async {}
+
+  @override
+  Future<bool> requestNotificationPermission() async => true;
+
+  @override
+  Future<SubscriptionFetchRoute> getActiveNetworkRoute() async =>
+      const SubscriptionFetchRoute.direct();
+}
+
+class _FakeSubHttpClient implements SubscriptionHttpClient {
+  @override
+  Future<String> fetchBody(
+    Uri uri, {
+    required SubscriptionFetchRoute route,
+  }) async =>
+      'tf://sub.secret.example?displayName=SubNode&user=alice&password=pw&psk=k';
+}
 
 class _FakeProfileTransferRepository implements ProfileTransferRepository {
   final StreamController<IncomingProfileTransfer> _controller =
@@ -519,6 +544,344 @@ void main() {
         bloc.state.pendingTunnelEffect?.id,
         greaterThan(effectIdBeforeNonActiveDelete),
       );
+    },
+  );
+
+  test(
+    'ProfileFormBloc logs l2tpv3Mode, changed fields on update, and unrooted ip115 coercion',
+    () async {
+      final bloc = ProfileFormBloc(
+        profilesRepository,
+        logsRepository: logsRepository,
+        isRootDetected: () async => false,
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const ProfileFormStarted(null));
+      await Future<void>.delayed(Duration.zero);
+      bloc.add(const ProfileFormDisplayNameChanged('Secret V3'));
+      bloc.add(const ProfileFormProtocolChanged(TunnelProtocol.l2tpv3));
+      bloc.add(const ProfileFormL2tpv3ModeChanged(L2tpv3Mode.ip115));
+      bloc.add(const ProfileFormServerChanged('v3.secret.example'));
+      bloc.add(const ProfileFormPasswordChanged('pw1'));
+      bloc.add(const ProfileFormSaveRequested());
+      await Future<void>.delayed(Duration.zero);
+
+      expect(bloc.state.saved, isTrue);
+      final savedProfile = (await store.loadProfiles()).single;
+      expect(savedProfile.l2tpv3Mode, L2tpv3Mode.udp1701);
+
+      expect(
+        logsRepository.entries.any(
+          (e) =>
+              e.level == LogLevel.info &&
+              e.message.contains(
+                'Profile save coerced L2TPv3 IP115 to UDP1701',
+              ) &&
+              e.message.contains('reason=root_absent'),
+        ),
+        isTrue,
+      );
+      final createLog = logsRepository.entries.last;
+      expect(createLog.message, startsWith('Profile created profile='));
+      expect(createLog.message, contains('l2tpv3Mode=udp1701'));
+
+      logsRepository.clear();
+
+      final editBloc = ProfileFormBloc(
+        profilesRepository,
+        logsRepository: logsRepository,
+        isRootDetected: () async => true,
+      );
+      addTearDown(editBloc.close);
+
+      editBloc.add(ProfileFormStarted(savedProfile.id));
+      await Future<void>.delayed(Duration.zero);
+      editBloc.add(const ProfileFormL2tpv3ModeChanged(L2tpv3Mode.ip115));
+      editBloc.add(const ProfileFormMtuChanged('1360'));
+      editBloc.add(const ProfileFormPasswordChanged('pw2'));
+      editBloc.add(const ProfileFormSaveRequested());
+      await Future<void>.delayed(Duration.zero);
+
+      final updateLog = logsRepository.entries.last;
+      expect(
+        updateLog.message,
+        startsWith('Profile updated profile=${savedProfile.id}'),
+      );
+      expect(updateLog.message, contains('l2tpv3Mode=ip115'));
+      expect(updateLog.message, contains('changed=[mtu,l2tpv3Mode,password]'));
+      expect(updateLog.message, isNot(contains('pw2')));
+      expect(updateLog.message, isNot(contains('Secret V3')));
+      expect(updateLog.message, isNot(contains('v3.secret.example')));
+    },
+  );
+
+  test(
+    'ProfilesBloc coerces unrooted L2TPv3 ip115 imports with combined toast and preserves ip115 when rooted',
+    () async {
+      const ip115Envelope = ProfileTransferEnvelope(
+        protocol: TunnelProtocol.l2tpv3,
+        l2tpv3Mode: L2tpv3Mode.ip115,
+        displayName: 'Branch V3',
+        server: 'branch.secret.example',
+        user: 'alice',
+        password: 'pw',
+        psk: 'psk',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+      const udpEnvelope = ProfileTransferEnvelope(
+        protocol: TunnelProtocol.l2tpv3,
+        l2tpv3Mode: L2tpv3Mode.udp1701,
+        displayName: 'Branch UDP',
+        server: 'udp.secret.example',
+        user: 'bob',
+        password: 'pw',
+        psk: 'psk',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+
+      final unrootedBloc = ProfilesBloc(
+        profilesRepository,
+        transferRepository,
+        logsRepository: logsRepository,
+        isRootDetected: () async => false,
+      );
+      addTearDown(unrootedBloc.close);
+
+      unrootedBloc.add(const ProfilesStarted());
+      await Future<void>.delayed(Duration.zero);
+
+      // 1. Single .tfp import on unrooted device.
+      unrootedBloc.add(
+        ProfilesImportRequested(
+          ImportTransferRequest(
+            transfer: IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: ip115Envelope.toFileJson(),
+              source: 'branch.tfp',
+            ),
+            selectAsLastProfile: true,
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(unrootedBloc.state.message?.error, isFalse);
+      expect(
+        unrootedBloc.state.message?.text,
+        'Imported profile "Branch V3" from a .tfp file. Due to root being absent, it will now use L2TPv3 over UDP.',
+      );
+      expect((await store.loadProfiles()).last.l2tpv3Mode, L2tpv3Mode.udp1701);
+      expect(
+        logsRepository.entries.any(
+          (e) =>
+              e.level == LogLevel.info &&
+              e.message.contains(
+                'Imported L2TPv3 IP115 downgraded to UDP1701 count=1',
+              ) &&
+              e.message.contains('reason=root_absent'),
+        ),
+        isTrue,
+      );
+      expect(
+        logsRepository.entries.last.message,
+        contains('Imported profiles count=1'),
+      );
+
+      // 2. Single tf:// import on unrooted device.
+      unrootedBloc.add(
+        ProfilesImportRequested(
+          ImportTransferRequest(
+            transfer: IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfUri,
+              data: ip115Envelope.toTfUri(),
+              source: 'Clipboard',
+            ),
+            selectAsLastProfile: false,
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(unrootedBloc.state.message?.error, isFalse);
+      expect(
+        unrootedBloc.state.message?.text,
+        'Imported profile "Branch V3" from a clipboard share link. Due to root being absent, it will now use L2TPv3 over UDP.',
+      );
+      expect((await store.loadProfiles()).last.l2tpv3Mode, L2tpv3Mode.udp1701);
+
+      // 3. Multi-profile bundle import (2 ip115 + 1 udp1701).
+      unrootedBloc.add(
+        ProfilesImportRequested(
+          ImportTransferRequest(
+            transfer: IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: ProfileTransferEnvelope.toBundleFileJson([
+                ip115Envelope,
+                udpEnvelope,
+                ip115Envelope,
+              ]),
+              source: 'bundle.tfp',
+            ),
+            selectAsLastProfile: false,
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(unrootedBloc.state.message?.error, isFalse);
+      expect(
+        unrootedBloc.state.message?.text,
+        'Imported 3 profiles from a .tfp file. Due to root being absent, 2 profiles will now use L2TPv3 over UDP.',
+      );
+
+      // 4. Clipboard batch import (1 ip115 + 1 udp1701).
+      unrootedBloc.add(
+        ProfilesImportBatchRequested([
+          IncomingProfileTransfer(
+            type: ProfileTransferContract.typeTfUri,
+            data: ip115Envelope.toTfUri(),
+            source: 'Clipboard',
+          ),
+          IncomingProfileTransfer(
+            type: ProfileTransferContract.typeTfUri,
+            data: udpEnvelope.toTfUri(),
+            source: 'Clipboard',
+          ),
+        ], selectAsLastProfile: false),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(unrootedBloc.state.message?.error, isFalse);
+      expect(
+        unrootedBloc.state.message?.text,
+        'Imported 2 profiles from the clipboard. Due to root being absent, 1 profile will now use L2TPv3 over UDP.',
+      );
+      for (final p in await store.loadProfiles()) {
+        expect(p.l2tpv3Mode, L2tpv3Mode.udp1701);
+      }
+
+      // 5. Rooted device preserves ip115 and shows normal toast.
+      final rootedBloc = ProfilesBloc(
+        profilesRepository,
+        transferRepository,
+        logsRepository: logsRepository,
+        isRootDetected: () async => true,
+      );
+      addTearDown(rootedBloc.close);
+      rootedBloc.add(const ProfilesStarted());
+      await Future<void>.delayed(Duration.zero);
+
+      rootedBloc.add(
+        ProfilesImportRequested(
+          ImportTransferRequest(
+            transfer: IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfUri,
+              data: ip115Envelope.toTfUri(),
+              source: 'link',
+            ),
+            selectAsLastProfile: false,
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(rootedBloc.state.message?.error, isFalse);
+      expect(
+        rootedBloc.state.message?.text,
+        'Imported profile "Branch V3" from a share link',
+      );
+      expect((await store.loadProfiles()).last.l2tpv3Mode, L2tpv3Mode.ip115);
+
+      for (final entry in logsRepository.entries) {
+        expect(entry.message, isNot(contains('Branch V3')));
+        expect(entry.message, isNot(contains('branch.secret.example')));
+      }
+    },
+  );
+
+  test(
+    'ProfilesBloc logs subscription add and edit without leaking URLs or names',
+    () async {
+      final subBridge = _FakeSubBridge();
+      final subHttp = _FakeSubHttpClient();
+      final syncService = SubscriptionSyncService(
+        profileStore: store,
+        bridge: subBridge,
+        httpClient: subHttp,
+      );
+      final subsRepo = SubscriptionsRepositoryImpl(
+        profileStore: store,
+        bridge: subBridge,
+        syncService: syncService,
+      );
+      final bloc = ProfilesBloc(
+        profilesRepository,
+        transferRepository,
+        subscriptionsRepository: subsRepo,
+        logsRepository: logsRepository,
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const ProfilesStarted());
+      await Future<void>.delayed(Duration.zero);
+
+      bloc.add(
+        const ProfilesSubscriptionAddRequested(
+          name: 'Secret Provider',
+          url: 'https://secret.sub.example/feed?token=abc',
+          autoUpdate: true,
+          updateIntervalMinutes: 60,
+          intervalUnit: SubscriptionIntervalUnit.hours,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      final subId = bloc.state.lastSavedSubscriptionId!;
+      expect(
+        logsRepository.entries.any(
+          (e) =>
+              e.level == LogLevel.debug &&
+              e.message.contains('Subscription added id=$subId') &&
+              e.message.contains('autoUpdate=true intervalMin=60'),
+        ),
+        isTrue,
+      );
+
+      final savedSub = (await store.loadSubscriptions()).single;
+      bloc.add(
+        ProfilesSubscriptionEditRequested(
+          subscription: savedSub.copyWith(
+            name: 'Updated Secret Provider',
+            autoUpdate: false,
+            updateIntervalMinutes: 120,
+          ),
+          urlChanged: false,
+          autoUpdateNewlyEnabled: false,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(
+        logsRepository.entries.any(
+          (e) =>
+              e.level == LogLevel.debug &&
+              e.message.contains('Subscription updated id=$subId') &&
+              e.message.contains(
+                'urlChanged=false autoUpdate=false intervalMin=120',
+              ),
+        ),
+        isTrue,
+      );
+
+      for (final entry in logsRepository.entries) {
+        expect(entry.message, isNot(contains('Secret Provider')));
+        expect(entry.message, isNot(contains('secret.sub.example')));
+        expect(entry.message, isNot(contains('token=abc')));
+      }
     },
   );
 }

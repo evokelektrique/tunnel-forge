@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/platform/app_info_contract.dart';
 import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_bridge.dart';
@@ -298,6 +299,84 @@ void main() {
 
       final restored = await store.loadProfiles();
       expect(restored.map((p) => p.displayName), ['Gamma', 'Alpha', 'Beta']);
+    },
+  );
+
+  testWidgets(
+    'incoming L2TPv3 ip115 transfer on unrooted device shows combined informational toast and saves udp1701',
+    (tester) async {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.clear();
+      final store = ProfileStore(
+        prefsOverride: prefs,
+        secretsOverride: MemorySecretStore(),
+      );
+
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(AppInfoContract.channel),
+            (call) async {
+              if (call.method == AppInfoContract.isRootDetected) return false;
+              return null;
+            },
+          );
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(ProfileTransferContract.channel),
+            (call) async => <Object?>[],
+          );
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(AppInfoContract.channel),
+              null,
+            );
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(ProfileTransferContract.channel),
+              null,
+            );
+      });
+
+      await pumpApp(tester, store);
+
+      const envelope = ProfileTransferEnvelope(
+        protocol: TunnelProtocol.l2tpv3,
+        l2tpv3Mode: L2tpv3Mode.ip115,
+        displayName: 'V3 Node',
+        server: 'v3.example.com',
+        user: 'alice',
+        password: 'pw',
+        psk: 'psk',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+      await sendHostTransfer(
+        tester,
+        type: ProfileTransferContract.typeTfUri,
+        data: envelope.toTfUri(),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      final toastFinder = find.byKey(const Key('app_toast'));
+      expect(toastFinder, findsOneWidget);
+      final toastMaterial = tester.widget<Material>(toastFinder);
+      final theme = Theme.of(tester.element(toastFinder));
+      expect(toastMaterial.color, theme.colorScheme.inverseSurface);
+      expect(
+        find.text(
+          'Imported profile "V3 Node" from a share link. Due to root being absent, it will now use L2TPv3 over UDP.',
+        ),
+        findsOneWidget,
+      );
+
+      final profiles = await store.loadProfiles();
+      expect(profiles, hasLength(1));
+      expect(profiles.single.l2tpv3Mode, L2tpv3Mode.udp1701);
     },
   );
 }

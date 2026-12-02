@@ -1,7 +1,9 @@
 import 'dart:async';
 
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_contract.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
@@ -18,11 +20,13 @@ class SubscriptionSyncService {
     SubscriptionHttpClient? httpClient,
     DateTime Function()? clock,
     SubscriptionSyncLog? onLog,
+    Future<bool> Function()? isRootDetected,
   }) : _store = profileStore,
        _bridge = bridge,
        _httpClient = httpClient ?? DartSubscriptionHttpClient(),
        _clock = clock ?? DateTime.now,
-       _onLog = onLog;
+       _onLog = onLog,
+       _isRootDetected = isRootDetected ?? _defaultRootDetector;
 
   static const Duration _progressNotifyThrottle = Duration(milliseconds: 200);
 
@@ -31,8 +35,12 @@ class SubscriptionSyncService {
   final SubscriptionHttpClient _httpClient;
   final DateTime Function() _clock;
   final SubscriptionSyncLog? _onLog;
+  final Future<bool> Function() _isRootDetected;
   final Map<String, Future<SubscriptionSyncSummary>> _inFlight =
       <String, Future<SubscriptionSyncSummary>>{};
+
+  static Future<bool> _defaultRootDetector() =>
+      AppInfoBridge().isRootDetected();
 
   /// Fetches and imports a brand-new subscription; persists only if fetch & parse succeed.
   Future<SubscriptionSyncSummary> addAndSyncSubscription({
@@ -158,11 +166,28 @@ class SubscriptionSyncService {
     try {
       final body = await _httpClient.fetchBody(uri, route: route);
       final parsed = SubscriptionParser.parse(body);
+      var envelopes = parsed.envelopes;
+      if (envelopes.any((e) => e.usesL2tpv3Ip115)) {
+        final rootDetected = await _isRootDetected();
+        final normalized = ProfileTransferEnvelope.normalizeL2tpv3ModesForRoot(
+          envelopes,
+          rootDetected: rootDetected,
+        );
+        envelopes = normalized.envelopes;
+        if (normalized.downgradedCount > 0) {
+          _onLog?.call(
+            LogLevel.info,
+            'Subscription sync downgraded L2TPv3 IP115 to UDP1701 '
+            'id=${subscription.id} count=${normalized.downgradedCount} '
+            'reason=root_absent',
+          );
+        }
+      }
 
       var lastNotifiedAt = DateTime.fromMillisecondsSinceEpoch(0);
       final summary = await _store.applySubscriptionSync(
         subscription: subscription,
-        envelopes: parsed.envelopes,
+        envelopes: envelopes,
         skippedInvalidLines: parsed.skippedInvalidLines,
         trigger: trigger,
         syncedAt: _clock(),

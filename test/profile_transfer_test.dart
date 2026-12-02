@@ -1238,5 +1238,83 @@ void main() {
         );
       },
     );
+
+    test(
+      'normalizeL2tpv3ModesForRoot preserves ip115 when rooted and coerces to udp1701 when unrooted',
+      () {
+        const l2tp = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tp,
+          displayName: 'Legacy L2TP',
+          server: 'l2tp.example.com',
+          user: 'u1',
+          password: 'p1',
+          psk: 'k1',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+        const v3Udp = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tpv3,
+          l2tpv3Mode: L2tpv3Mode.udp1701,
+          displayName: 'V3 UDP',
+          server: 'v3u.example.com',
+          user: 'u2',
+          password: 'p2',
+          psk: 'k2',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+        const v3Ip = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tpv3,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+          displayName: 'V3 IP115',
+          server: 'v3i.example.com',
+          user: 'u3',
+          password: 'p3',
+          psk: 'k3',
+          dnsAutomatic: false,
+          dns1Host: '1.1.1.1',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '8.8.8.8',
+          dns2Protocol: DnsProtocol.dnsOverTcp,
+          mtu: 1380,
+          forceUserspaceVpn: true,
+        );
+
+        final input = [l2tp, v3Udp, v3Ip, v3Ip];
+        final rooted = ProfileTransferEnvelope.normalizeL2tpv3ModesForRoot(
+          input,
+          rootDetected: true,
+        );
+        expect(rooted.downgradedCount, 0);
+        expect(identical(rooted.envelopes, input), isTrue);
+        expect(rooted.envelopes[2].l2tpv3Mode, L2tpv3Mode.ip115);
+
+        final unrooted = ProfileTransferEnvelope.normalizeL2tpv3ModesForRoot(
+          input,
+          rootDetected: false,
+        );
+        expect(unrooted.downgradedCount, 2);
+        expect(unrooted.envelopes[0].protocol, TunnelProtocol.l2tp);
+        expect(unrooted.envelopes[1].l2tpv3Mode, L2tpv3Mode.udp1701);
+        for (final coerced in [unrooted.envelopes[2], unrooted.envelopes[3]]) {
+          expect(coerced.l2tpv3Mode, L2tpv3Mode.udp1701);
+          expect(coerced.displayName, 'V3 IP115');
+          expect(coerced.server, 'v3i.example.com');
+          expect(coerced.user, 'u3');
+          expect(coerced.password, 'p3');
+          expect(coerced.psk, 'k3');
+          expect(coerced.dns1Host, '1.1.1.1');
+          expect(coerced.dns2Protocol, DnsProtocol.dnsOverTcp);
+          expect(coerced.mtu, 1380);
+          expect(coerced.forceUserspaceVpn, isTrue);
+        }
+      },
+    );
   });
 }
