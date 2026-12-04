@@ -75,21 +75,7 @@ jobs:
         with:
           languages: actions
           queries: security-extended,security-and-quality
-          config: |
-            paths-ignore:
-              - '.dart_tool/**'
-              - 'build/**'
-              - 'coverage/**'
-              - 'ios/**'
-              - 'linux/**'
-              - 'macos/**'
-              - 'web/**'
-              - 'windows/**'
-              - '**/_deps/**'
-              - '**/third_party/**'
-              - '**/thirdparty/**'
-              - '**/vendor/**'
-              - '**/external/**'
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@v4
@@ -121,23 +107,7 @@ jobs:
           build-mode: manual
           dependency-caching: false
           queries: security-extended,security-and-quality
-          config: |
-            paths:
-              - 'android/gvisor'
-            paths-ignore:
-              - '.dart_tool/**'
-              - 'build/**'
-              - 'coverage/**'
-              - 'ios/**'
-              - 'linux/**'
-              - 'macos/**'
-              - 'web/**'
-              - 'windows/**'
-              - '**/_deps/**'
-              - '**/third_party/**'
-              - '**/thirdparty/**'
-              - '**/vendor/**'
-              - '**/external/**'
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Download Android Go module dependencies
         working-directory: android/gvisor
@@ -186,21 +156,7 @@ jobs:
           build-mode: manual
           dependency-caching: true
           queries: security-extended,security-and-quality
-          config: |
-            paths-ignore:
-              - '.dart_tool/**'
-              - 'build/**'
-              - 'coverage/**'
-              - 'ios/**'
-              - 'linux/**'
-              - 'macos/**'
-              - 'web/**'
-              - 'windows/**'
-              - '**/_deps/**'
-              - '**/third_party/**'
-              - '**/thirdparty/**'
-              - '**/vendor/**'
-              - '**/external/**'
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Install Flutter dependencies
         run: flutter pub get
@@ -261,10 +217,7 @@ jobs:
           build-mode: manual
           dependency-caching: true
           queries: security-extended,security-and-quality
-          config: |
-            paths-ignore:
-              - 'build/**'
-              - '**/_deps/**'
+          config-file: ./.github/codeql/codeql-config.yml
 
       - name: Install native build tools
         id: install_native_tools

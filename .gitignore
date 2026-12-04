@@ -138,6 +138,7 @@ render.experimental.xml
 .codex/
 .opencode/
 .codegraph/
+.codeql/
 /AGENTS.md
 *.swp
 *.swo
