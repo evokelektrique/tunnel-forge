@@ -73,7 +73,14 @@ void main() {
     await tester.pumpAndSettle();
   }
 
-  testWidgets('invalid mtu blocks save with a clear toast', (tester) async {
+  Future<void> openTab(WidgetTester tester, Key tabKey) async {
+    await tester.tap(find.byKey(tabKey));
+    await tester.pumpAndSettle();
+  }
+
+  testWidgets('invalid mtu blocks save with a clear toast and auto-jumps', (
+    tester,
+  ) async {
     final store = await buildStore();
     const profile = Profile(
       id: 'profile-invalid-mtu-save',
@@ -90,13 +97,25 @@ void main() {
 
     await pumpHost(tester, store: store, profileId: profile.id);
 
+    await openTab(tester, const Key('profile_editor_tab_network'));
     await tester.enterText(
       find.byKey(const Key('mtu_field')),
       '${Profile.minVpnMtu - 1}',
     );
     await tester.pump();
+
+    // Switch back to General; Network tab keeps an error badge and Save jumps back.
+    await openTab(tester, const Key('profile_editor_tab_general'));
+    final networkBadge = tester.widget<Badge>(
+      find.descendant(
+        of: find.byKey(const Key('profile_editor_tab_network')),
+        matching: find.byType(Badge),
+      ),
+    );
+    expect(networkBadge.isLabelVisible, isTrue);
+
     await tester.tap(find.text('Save'));
-    await tester.pump();
+    await tester.pumpAndSettle();
 
     expect(find.byKey(const Key('app_toast')), findsOneWidget);
     expect(
@@ -105,6 +124,7 @@ void main() {
       ),
       findsWidgets,
     );
+    expect(find.byKey(const Key('mtu_field')), findsOneWidget);
   });
 
   testWidgets(
@@ -171,21 +191,29 @@ void main() {
 
     expect(find.byKey(const Key('protocol_dropdown')), findsOneWidget);
     expect(find.text('L2TP'), findsOneWidget);
-    expect(find.text('IPsec PSK'), findsOneWidget);
 
+    await openTab(tester, const Key('profile_editor_tab_security'));
+    expect(find.text('IPsec PSK'), findsOneWidget);
+    expect(find.byKey(const Key('mppe_dropdown')), findsNothing);
+
+    await openTab(tester, const Key('profile_editor_tab_general'));
     await tester.tap(find.byKey(const Key('protocol_dropdown')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('PPTP (root)').last);
     await tester.pumpAndSettle();
 
+    await openTab(tester, const Key('profile_editor_tab_security'));
     expect(find.text('IPsec PSK'), findsNothing);
+    expect(find.byKey(const Key('mppe_dropdown')), findsOneWidget);
 
     // Toggling back to L2TP before saving restores the in-memory PSK value.
+    await openTab(tester, const Key('profile_editor_tab_general'));
     await tester.tap(find.byKey(const Key('protocol_dropdown')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('L2TP').last);
     await tester.pumpAndSettle();
 
+    await openTab(tester, const Key('profile_editor_tab_security'));
     expect(find.text('IPsec PSK'), findsOneWidget);
     final pskField = tester.widget<TextField>(
       find.byWidgetPredicate(
@@ -195,6 +223,7 @@ void main() {
     expect(pskField.controller?.text, 'keep-me');
 
     // Switch back to PPTP (root) and save: protocol persists as PPTP with empty PSK.
+    await openTab(tester, const Key('profile_editor_tab_general'));
     await tester.tap(find.byKey(const Key('protocol_dropdown')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('PPTP (root)').last);
@@ -229,6 +258,7 @@ void main() {
     await tester.tap(find.text('L2TPv3').last);
     await tester.pumpAndSettle();
 
+    await openTab(tester, const Key('profile_editor_tab_security'));
     expect(find.text('IPsec PSK'), findsOneWidget);
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
@@ -238,4 +268,124 @@ void main() {
     expect(savedRow!.profile.protocol, TunnelProtocol.l2tpv3);
     expect(savedRow.psk, 'v3-psk');
   });
+
+  testWidgets('editor swipes between tabs and locks swipe while editing text', (
+    tester,
+  ) async {
+    final store = await buildStore();
+    const profile = Profile(
+      id: 'profile-tab-swipe',
+      displayName: 'Office',
+      server: 'vpn.example.com',
+      user: 'alice',
+    );
+    await store.upsertProfile(profile, password: 'pw', psk: 'psk');
+
+    await pumpHost(tester, store: store, profileId: profile.id);
+
+    expect(find.byKey(const Key('protocol_dropdown')), findsOneWidget);
+
+    // Dragging horizontally on an unfocused text field stays on General.
+    await tester.fling(
+      find.byWidgetPredicate(
+        (w) => w is TextField && w.decoration?.labelText == 'Server',
+      ),
+      const Offset(-300, 0),
+      1000,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('protocol_dropdown')), findsOneWidget);
+
+    // Swiping on non-input content switches General -> Security.
+    await tester.fling(
+      find.byKey(const Key('protocol_dropdown')),
+      const Offset(-300, 0),
+      1000,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('username_field')), findsOneWidget);
+
+    // Focusing a text field locks tab swipes across the whole content area.
+    await tester.tap(find.byKey(const Key('username_field')));
+    await tester.pump();
+    await tester.fling(
+      find.byKey(const Key('ppp_auth_dropdown')),
+      const Offset(-300, 0),
+      1000,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('username_field')), findsOneWidget);
+    expect(find.byKey(const Key('mtu_field')), findsNothing);
+  });
+
+  testWidgets(
+    'network tab renders DNS, Tunnel, and PPP dropdowns and saves changes',
+    (tester) async {
+      final store = await buildStore();
+      const profile = Profile(
+        id: 'profile-network-ppp',
+        displayName: 'Branch',
+        server: 'vpn.example.com',
+        user: 'alice',
+      );
+      await store.upsertProfile(profile, password: 'pw', psk: 'psk');
+
+      await pumpHost(tester, store: store, profileId: profile.id);
+      await openTab(tester, const Key('profile_editor_tab_network'));
+
+      expect(find.text('Automatic DNS'), findsOneWidget);
+      expect(find.text('Tunnel'), findsOneWidget);
+      expect(find.byKey(const Key('disable_ipv6_switch')), findsOneWidget);
+      expect(find.byKey(const Key('mtu_field')), findsOneWidget);
+
+      final networkScrollable = find.descendant(
+        of: find.byKey(const Key('profile_editor_tab_view')),
+        matching: find.byWidgetPredicate(
+          (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+        ),
+      );
+
+      final lcpTile = find.byKey(const Key('lcp_extensions_dropdown'));
+      await tester.scrollUntilVisible(
+        lcpTile,
+        200,
+        scrollable: networkScrollable,
+      );
+      await tester.tap(lcpTile);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Off').last);
+      await tester.pumpAndSettle();
+
+      final swCompTile = find.byKey(const Key('sw_compression_dropdown'));
+      await tester.scrollUntilVisible(
+        swCompTile,
+        200,
+        scrollable: networkScrollable,
+      );
+      await tester.tap(swCompTile);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('On').last);
+      await tester.pumpAndSettle();
+
+      final multilinkTile = find.byKey(const Key('multilink_dropdown'));
+      await tester.scrollUntilVisible(
+        multilinkTile,
+        200,
+        scrollable: networkScrollable,
+      );
+      await tester.tap(multilinkTile);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Off').last);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+
+      final savedRow = await store.loadProfileWithSecrets(profile.id);
+      expect(savedRow, isNotNull);
+      expect(savedRow!.profile.lcpExtensions, LcpExtensionsMode.off);
+      expect(savedRow.profile.swCompression, PppSettingMode.on);
+      expect(savedRow.profile.multilink, PppSettingMode.off);
+    },
+  );
 }

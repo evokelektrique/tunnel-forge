@@ -83,8 +83,17 @@ class ProfileEditorView extends StatefulWidget {
   State<ProfileEditorView> createState() => _ProfileEditorViewState();
 }
 
-class _ProfileEditorViewState extends State<ProfileEditorView> {
-  static const double _kDnsControlHeight = 56;
+class _ProfileEditorViewState extends State<ProfileEditorView>
+    with SingleTickerProviderStateMixin {
+  static const EdgeInsets _kSectionPadding = EdgeInsets.fromLTRB(
+    16,
+    16,
+    16,
+    20,
+  );
+  static const EdgeInsets _kTilePadding = EdgeInsets.fromLTRB(16, 12, 16, 12);
+
+  late final TabController _tabController;
   late final TextEditingController _displayNameController;
   late final TextEditingController _serverController;
   late final TextEditingController _userController;
@@ -93,6 +102,16 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
   late final TextEditingController _dns1Controller;
   late final TextEditingController _dns2Controller;
   late final TextEditingController _mtuController;
+  late final FocusNode _displayNameFocusNode;
+  late final FocusNode _serverFocusNode;
+  late final FocusNode _userFocusNode;
+  late final FocusNode _passwordFocusNode;
+  late final FocusNode _pskFocusNode;
+  late final FocusNode _dns1FocusNode;
+  late final FocusNode _dns2FocusNode;
+  late final FocusNode _mtuFocusNode;
+  late final List<FocusNode> _textInputFocusNodes;
+  bool _anyTextInputFocused = false;
   bool _passwordVisible = false;
   bool _pskVisible = false;
   int _lastMessageId = 0;
@@ -101,6 +120,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 3, vsync: this);
     _displayNameController = TextEditingController();
     _serverController = TextEditingController();
     _userController = TextEditingController();
@@ -109,10 +129,37 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
     _dns1Controller = TextEditingController();
     _dns2Controller = TextEditingController();
     _mtuController = TextEditingController();
+    _displayNameFocusNode = FocusNode();
+    _serverFocusNode = FocusNode();
+    _userFocusNode = FocusNode();
+    _passwordFocusNode = FocusNode();
+    _pskFocusNode = FocusNode();
+    _dns1FocusNode = FocusNode();
+    _dns2FocusNode = FocusNode();
+    _mtuFocusNode = FocusNode();
+    _textInputFocusNodes = [
+      _displayNameFocusNode,
+      _serverFocusNode,
+      _userFocusNode,
+      _passwordFocusNode,
+      _pskFocusNode,
+      _dns1FocusNode,
+      _dns2FocusNode,
+      _mtuFocusNode,
+    ];
+    for (final node in _textInputFocusNodes) {
+      node.addListener(_handleAnyTextInputFocusChanged);
+    }
   }
 
   @override
   void dispose() {
+    for (final node in _textInputFocusNodes) {
+      node
+        ..removeListener(_handleAnyTextInputFocusChanged)
+        ..dispose();
+    }
+    _tabController.dispose();
     _displayNameController.dispose();
     _serverController.dispose();
     _userController.dispose();
@@ -124,6 +171,12 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
     super.dispose();
   }
 
+  void _handleAnyTextInputFocusChanged() {
+    final focused = _textInputFocusNodes.any((node) => node.hasFocus);
+    if (focused == _anyTextInputFocused || !mounted) return;
+    setState(() => _anyTextInputFocused = focused);
+  }
+
   void _syncController(TextEditingController controller, String value) {
     if (controller.text == value) return;
     controller.value = TextEditingValue(
@@ -132,25 +185,58 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
     );
   }
 
-  InputDecoration _deco(BuildContext context, {String? label, String? hint}) {
-    final cs = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(8);
-    final border = OutlineInputBorder(borderRadius: radius);
-    return InputDecoration(
-      labelText: label,
-      hintText: hint,
-      border: border,
-      enabledBorder: border,
-      focusedBorder: border.copyWith(
-        borderSide: BorderSide(color: cs.primary, width: 2),
+  /// Absorbs horizontal drags on unfocused text fields so tab swipes never
+  /// interfere with text selection or horizontal cursor scrolling.
+  Widget _guardTextFieldFromTabSwipe({
+    required FocusNode focusNode,
+    required Widget child,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: focusNode.hasFocus ? null : (_) {},
+      onHorizontalDragUpdate: focusNode.hasFocus ? null : (_) {},
+      onHorizontalDragEnd: focusNode.hasFocus ? null : (_) {},
+      child: child,
+    );
+  }
+
+  Widget _sectionHeader(BuildContext context, String text) {
+    final theme = Theme.of(context);
+    return Text(
+      text,
+      style: theme.textTheme.labelLarge?.copyWith(
+        color: theme.colorScheme.primary,
+        fontWeight: FontWeight.w600,
+      ),
+    );
+  }
+
+  Widget _sectionTitle(BuildContext context, String text) {
+    return Text(
+      text,
+      style: Theme.of(
+        context,
+      ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+    );
+  }
+
+  Widget _sectionSubtitle(BuildContext context, String text) {
+    final theme = Theme.of(context);
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: Text(
+        text,
+        style: theme.textTheme.bodySmall?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
       ),
     );
   }
 
   Widget _secretField({
     Key? fieldKey,
-    required BuildContext context,
     required TextEditingController controller,
+    required FocusNode focusNode,
     required String label,
     String? hint,
     String? errorText,
@@ -161,34 +247,42 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
     required VoidCallback onToggle,
     required ValueChanged<String> onChanged,
   }) {
-    return TextField(
-      key: fieldKey,
-      controller: controller,
-      obscureText: !visible,
-      enableSuggestions: false,
-      autocorrect: false,
-      onChanged: onChanged,
-      decoration: _deco(context, label: label, hint: hint).copyWith(
-        errorText: errorText,
-        errorMaxLines: 2,
-        helperText: helperText,
-        helperMaxLines: 2,
-        suffixIcon: IconButton(
-          tooltip: visible ? hideTooltip : showTooltip,
-          icon: Icon(
-            visible ? Icons.visibility_off_outlined : Icons.visibility_outlined,
+    return _guardTextFieldFromTabSwipe(
+      focusNode: focusNode,
+      child: TextField(
+        key: fieldKey,
+        controller: controller,
+        focusNode: focusNode,
+        obscureText: !visible,
+        enableSuggestions: false,
+        autocorrect: false,
+        onChanged: onChanged,
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: hint,
+          errorText: errorText,
+          errorMaxLines: 2,
+          helperText: helperText,
+          helperMaxLines: 2,
+          suffixIcon: IconButton(
+            tooltip: visible ? hideTooltip : showTooltip,
+            icon: Icon(
+              visible
+                  ? Icons.visibility_off_outlined
+                  : Icons.visibility_outlined,
+            ),
+            onPressed: onToggle,
           ),
-          onPressed: onToggle,
         ),
       ),
     );
   }
 
-  Widget _pppSettingDropdown<T>({
-    required BuildContext context,
+  Widget _settingDropdown<T>({
     required Key dropdownKey,
     required String label,
-    required String helperText,
+    String? helperText,
+    String? errorText,
     required T value,
     required List<T> items,
     required String Function(T) labelOf,
@@ -197,10 +291,13 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
   }) {
     return InputDecorator(
       isEmpty: false,
-      decoration: _deco(context, label: label).copyWith(
+      decoration: InputDecoration(
+        labelText: label,
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
         helperText: helperText,
         helperMaxLines: 2,
+        errorText: errorText,
+        errorMaxLines: 2,
       ),
       child: DropdownButtonHideUnderline(
         child: DropdownButton<T>(
@@ -227,8 +324,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
   }
 
   Widget _dnsRow({
-    required BuildContext context,
     required TextEditingController controller,
+    required FocusNode focusNode,
     required DnsProtocol protocol,
     required bool dnsAutomatic,
     required String label,
@@ -241,32 +338,37 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Expanded(
-          child: TextField(
-            key: ValueKey('dns_input_$label'),
-            controller: controller,
-            enabled: !dnsAutomatic,
-            keyboardType: TextInputType.text,
-            onChanged: onChanged,
-            decoration: _deco(context, label: label, hint: hint).copyWith(
-              floatingLabelBehavior: FloatingLabelBehavior.always,
-              errorText: errorText,
-              errorMaxLines: 2,
+          child: _guardTextFieldFromTabSwipe(
+            focusNode: focusNode,
+            child: TextField(
+              key: ValueKey('dns_input_$label'),
+              controller: controller,
+              focusNode: focusNode,
+              enabled: !dnsAutomatic,
+              keyboardType: TextInputType.text,
+              onChanged: onChanged,
+              decoration: InputDecoration(
+                labelText: label,
+                hintText: hint,
+                floatingLabelBehavior: FloatingLabelBehavior.always,
+                errorText: errorText,
+                errorMaxLines: 2,
+              ),
             ),
           ),
         ),
         const SizedBox(width: 12),
         SizedBox(
           width: 118,
-          height: _kDnsControlHeight,
           child: InputDecorator(
             key: ValueKey('dns_protocol_$label'),
             isEmpty: false,
-            expands: false,
-            decoration: _deco(context).copyWith(
-              labelText: null,
-              hintText: null,
+            decoration: InputDecoration(
               enabled: !dnsAutomatic,
-              contentPadding: const EdgeInsets.symmetric(horizontal: 12),
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 12,
+                vertical: 2,
+              ),
             ),
             child: DropdownButtonHideUnderline(
               child: DropdownButton<DnsProtocol>(
@@ -314,8 +416,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
         ),
         const SizedBox(height: 12),
         _dnsRow(
-          context: context,
           controller: _dns1Controller,
+          focusNode: _dns1FocusNode,
           protocol: state.dns1Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 1',
@@ -328,10 +430,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
             ProfileFormDns1ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 14),
         _dnsRow(
-          context: context,
           controller: _dns2Controller,
+          focusNode: _dns2FocusNode,
           protocol: state.dns2Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 2',
@@ -342,6 +444,429 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
           ),
           onProtocolChanged: (value) => context.read<ProfileFormBloc>().add(
             ProfileFormDns2ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
+          ),
+        ),
+      ],
+    );
+  }
+
+  int _firstSaveErrorTabIndex(ProfileFormState state) {
+    if (Profile.normalizeServer(state.server).isEmpty ||
+        state.serverErrorText != null) {
+      return 0;
+    }
+    if (state.userErrorText != null || state.passwordErrorText != null) {
+      return 1;
+    }
+    if (state.mtuErrorText != null) {
+      return 2;
+    }
+    if (state.mppeErrorText != null) {
+      return 1;
+    }
+    if (!state.dnsAutomatic) {
+      if (state.dns1ErrorText != null ||
+          state.dns2ErrorText != null ||
+          Profile.orderedDnsServers(
+            dns1Host: state.dns1,
+            dns1Protocol: state.dns1Protocol,
+            dns2Host: state.dns2,
+            dns2Protocol: state.dns2Protocol,
+          ).isEmpty) {
+        return 2;
+      }
+    }
+    return _tabController.index;
+  }
+
+  Widget _buildTab({
+    required Key key,
+    required IconData icon,
+    required String label,
+    required bool hasError,
+    required Color errorColor,
+  }) {
+    return Tab(
+      key: key,
+      icon: Badge(
+        smallSize: 7,
+        backgroundColor: errorColor,
+        isLabelVisible: hasError,
+        child: Icon(icon),
+      ),
+      text: label,
+    );
+  }
+
+  Widget _buildTabList({
+    required List<Widget> items,
+    required double safeBottom,
+  }) {
+    final children = <Widget>[];
+    for (var i = 0; i < items.length; i++) {
+      if (i > 0) {
+        children.add(const Divider(height: 1, indent: 16, endIndent: 16));
+      }
+      children.add(items[i]);
+    }
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+      child: ListView(
+        keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+        padding: EdgeInsets.only(top: 4, bottom: 24 + safeBottom),
+        children: children,
+      ),
+    );
+  }
+
+  Widget _buildGeneralTab(
+    BuildContext context,
+    ProfileFormState state,
+    AppLocalizations t, {
+    required double safeBottom,
+  }) {
+    final enabled = !(state.loading || state.saving);
+    return _buildTabList(
+      safeBottom: safeBottom,
+      items: [
+        Padding(
+          padding: _kSectionPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _guardTextFieldFromTabSwipe(
+                focusNode: _displayNameFocusNode,
+                child: TextField(
+                  controller: _displayNameController,
+                  focusNode: _displayNameFocusNode,
+                  textInputAction: TextInputAction.next,
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormDisplayNameChanged(value),
+                  ),
+                  decoration: InputDecoration(
+                    labelText: t.name,
+                    hintText: t.nameHint,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _settingDropdown<TunnelProtocol>(
+                dropdownKey: const Key('protocol_dropdown'),
+                label: t.protocol,
+                value: state.protocol,
+                items: TunnelProtocol.orderedValues,
+                labelOf: (value) => value.localizedDropdownLabel(t),
+                enabled: enabled,
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormProtocolChanged(value),
+                ),
+              ),
+              if (state.protocol == TunnelProtocol.l2tpv3 &&
+                  state.rootDetected) ...[
+                const SizedBox(height: 14),
+                _settingDropdown<L2tpv3Mode>(
+                  dropdownKey: const Key('l2tpv3_mode_dropdown'),
+                  label: t.l2tpv3Mode,
+                  helperText: t.l2tpv3ModeHelp,
+                  value: state.l2tpv3Mode,
+                  items: L2tpv3Mode.orderedValues,
+                  labelOf: (value) => value.localizedDropdownLabel(t),
+                  enabled: enabled,
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormL2tpv3ModeChanged(value),
+                  ),
+                ),
+              ],
+              const SizedBox(height: 14),
+              _guardTextFieldFromTabSwipe(
+                focusNode: _serverFocusNode,
+                child: TextField(
+                  controller: _serverController,
+                  focusNode: _serverFocusNode,
+                  textInputAction: TextInputAction.next,
+                  keyboardType: TextInputType.url,
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormServerChanged(value),
+                  ),
+                  decoration: InputDecoration(
+                    labelText: t.server,
+                    hintText: t.serverHint,
+                    errorText: state.serverErrorText,
+                    errorMaxLines: 2,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSecurityTab(
+    BuildContext context,
+    ProfileFormState state,
+    AppLocalizations t, {
+    required double safeBottom,
+  }) {
+    final enabled = !(state.loading || state.saving);
+    return _buildTabList(
+      safeBottom: safeBottom,
+      items: [
+        Padding(
+          padding: _kSectionPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sectionHeader(context, t.authentication),
+              const SizedBox(height: 12),
+              _guardTextFieldFromTabSwipe(
+                focusNode: _userFocusNode,
+                child: TextField(
+                  key: const Key('username_field'),
+                  controller: _userController,
+                  focusNode: _userFocusNode,
+                  textInputAction: TextInputAction.next,
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormUserChanged(value),
+                  ),
+                  decoration: InputDecoration(
+                    labelText: t.username,
+                    errorText: state.userErrorText,
+                    errorMaxLines: 2,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _secretField(
+                fieldKey: const Key('password_field'),
+                controller: _passwordController,
+                focusNode: _passwordFocusNode,
+                label: t.password,
+                errorText: state.passwordErrorText,
+                helperText: state.passwordHelperText,
+                visible: _passwordVisible,
+                showTooltip: t.showPassword,
+                hideTooltip: t.hidePassword,
+                onToggle: () =>
+                    setState(() => _passwordVisible = !_passwordVisible),
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormPasswordChanged(value),
+                ),
+              ),
+              const SizedBox(height: 14),
+              _settingDropdown<PppAuthMethod>(
+                dropdownKey: const Key('ppp_auth_dropdown'),
+                label: t.pppAuthentication,
+                helperText: state.pppAuth.localizedHelperText(t),
+                value: state.pppAuth,
+                items: PppAuthMethod.orderedValues,
+                labelOf: (value) => value.localizedDropdownLabel(t),
+                enabled: enabled,
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormPppAuthChanged(value),
+                ),
+              ),
+            ],
+          ),
+        ),
+        if (!state.protocol.isPptp)
+          Padding(
+            padding: _kSectionPadding,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sectionHeader(context, 'IPsec'),
+                const SizedBox(height: 12),
+                _secretField(
+                  controller: _pskController,
+                  focusNode: _pskFocusNode,
+                  label: t.ipsecPsk,
+                  hint: t.ipsecPskHint,
+                  visible: _pskVisible,
+                  showTooltip: t.showIpsecPsk,
+                  hideTooltip: t.hideIpsecPsk,
+                  onToggle: () => setState(() => _pskVisible = !_pskVisible),
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormPskChanged(value),
+                  ),
+                ),
+              ],
+            ),
+          )
+        else
+          Padding(
+            padding: _kSectionPadding,
+            child: _settingDropdown<MppeMode>(
+              dropdownKey: const Key('mppe_dropdown'),
+              label: t.mppe,
+              helperText: state.mppeMode.localizedHelperText(t),
+              errorText: state.mppeErrorText,
+              value: state.mppeMode,
+              items: MppeMode.orderedValues,
+              labelOf: (value) => value.localizedDropdownLabel(t),
+              enabled: enabled,
+              onChanged: (value) => context.read<ProfileFormBloc>().add(
+                ProfileFormMppeModeChanged(value),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _buildNetworkTab(
+    BuildContext context,
+    ProfileFormState state,
+    ThemeData theme,
+    TextTheme tt,
+    AppLocalizations t, {
+    required String mtuHelper,
+    required double safeBottom,
+  }) {
+    final enabled = !(state.loading || state.saving);
+    return _buildTabList(
+      safeBottom: safeBottom,
+      items: [
+        Padding(
+          padding: _kSectionPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sectionHeader(context, 'DNS'),
+              const SizedBox(height: 4),
+              SwitchListTile(
+                key: const Key('dns_automatic_switch'),
+                value: state.dnsAutomatic,
+                contentPadding: EdgeInsets.zero,
+                title: _sectionTitle(context, t.automaticDns),
+                subtitle: _sectionSubtitle(context, t.automaticDnsHelp),
+                onChanged: state.loading || state.saving
+                    ? null
+                    : (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDnsAutomaticChanged(value),
+                      ),
+              ),
+              if (!state.dnsAutomatic) ...[
+                const SizedBox(height: 12),
+                _dnsSection(context, state, theme, tt),
+              ],
+            ],
+          ),
+        ),
+        Padding(
+          padding: const EdgeInsets.only(top: 16, bottom: 20),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: _sectionHeader(context, t.tunnel),
+              ),
+              const SizedBox(height: 4),
+              SwitchListTile(
+                key: const Key('disable_ipv6_switch'),
+                value: state.disableIpv6,
+                contentPadding: _kTilePadding,
+                title: _sectionTitle(context, t.disableIpv6Title),
+                subtitle: _sectionSubtitle(context, t.disableIpv6Help),
+                onChanged: !enabled
+                    ? null
+                    : (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDisableIpv6Changed(value),
+                      ),
+              ),
+              if (!state.protocol.isPptp && state.rootDetected)
+                SwitchListTile(
+                  key: const Key('force_userspace_vpn_switch'),
+                  value: state.forceUserspaceVpn,
+                  contentPadding: _kTilePadding,
+                  title: _sectionTitle(context, t.forceUserspaceVpnTitle),
+                  subtitle: _sectionSubtitle(context, t.forceUserspaceVpnHelp),
+                  onChanged: !enabled
+                      ? null
+                      : (value) => context.read<ProfileFormBloc>().add(
+                          ProfileFormForceUserspaceVpnChanged(value),
+                        ),
+                ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+                child: _guardTextFieldFromTabSwipe(
+                  focusNode: _mtuFocusNode,
+                  child: TextField(
+                    key: const Key('mtu_field'),
+                    controller: _mtuController,
+                    focusNode: _mtuFocusNode,
+                    keyboardType: TextInputType.number,
+                    inputFormatters: <TextInputFormatter>[
+                      FilteringTextInputFormatter.digitsOnly,
+                    ],
+                    onChanged: (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormMtuChanged(value),
+                    ),
+                    decoration: InputDecoration(
+                      labelText: 'MTU',
+                      hintText: t.mtuHint,
+                      errorText: state.mtuErrorText,
+                      errorMaxLines: 2,
+                      helperText: mtuHelper,
+                      helperMaxLines: 2,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        Padding(
+          key: const Key('ppp_settings_card'),
+          padding: _kSectionPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              _sectionHeader(context, t.pppSettings),
+              const SizedBox(height: 14),
+              _settingDropdown<LcpExtensionsMode>(
+                dropdownKey: const Key('lcp_extensions_dropdown'),
+                label: t.lcpExtensionsTitle,
+                helperText: state.lcpExtensions.localizedHelperText(t),
+                value: state.lcpExtensions,
+                items: LcpExtensionsMode.orderedValues,
+                labelOf: (v) => v.localizedDropdownLabel(t),
+                enabled: enabled,
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormLcpExtensionsChanged(value),
+                ),
+              ),
+              const SizedBox(height: 20),
+              _settingDropdown<PppSettingMode>(
+                dropdownKey: const Key('sw_compression_dropdown'),
+                label: t.swCompressionTitle,
+                helperText: state.swCompression
+                    .localizedSwCompressionHelperText(t),
+                value: state.swCompression,
+                items: PppSettingMode.orderedValues,
+                labelOf: (v) => v.localizedDropdownLabel(t),
+                enabled: enabled,
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormSwCompressionChanged(value),
+                ),
+              ),
+              const SizedBox(height: 20),
+              _settingDropdown<PppSettingMode>(
+                dropdownKey: const Key('multilink_dropdown'),
+                label: t.multilinkTitle,
+                helperText: state.multilink.localizedMultilinkHelperText(t),
+                value: state.multilink,
+                items: PppSettingMode.orderedValues,
+                labelOf: (v) => v.localizedDropdownLabel(t),
+                enabled: enabled,
+                onChanged: (value) => context.read<ProfileFormBloc>().add(
+                  ProfileFormMultilinkChanged(value),
+                ),
+              ),
+            ],
           ),
         ),
       ],
@@ -401,6 +926,13 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
         if (state.message != null && state.messageId != _lastMessageId) {
           _lastMessageId = state.messageId;
           showAppSnackBar(context, state.message!, error: true);
+          if (!state.secureStorageWriteFailed) {
+            final errorTab = _firstSaveErrorTabIndex(state);
+            if (errorTab != _tabController.index) {
+              FocusManager.instance.primaryFocus?.unfocus();
+              _tabController.animateTo(errorTab);
+            }
+          }
         }
         if (state.secureStorageWriteFailed) {
           _confirmResetSecureStorage(context);
@@ -438,6 +970,16 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
           );
         }
 
+        final generalHasError = state.serverErrorText != null;
+        final securityHasError =
+            state.userErrorText != null ||
+            state.passwordErrorText != null ||
+            state.mppeErrorText != null;
+        final networkHasError =
+            state.dns1ErrorText != null ||
+            state.dns2ErrorText != null ||
+            state.mtuErrorText != null;
+
         return AnimatedPadding(
           duration: const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
@@ -469,451 +1011,103 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
               ),
               body: state.loading
                   ? const Center(child: CircularProgressIndicator())
-                  : SingleChildScrollView(
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: EdgeInsets.fromLTRB(16, 8, 16, 24 + safeBottom),
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          TextField(
-                            controller: _displayNameController,
-                            textInputAction: TextInputAction.next,
-                            onChanged: (value) => context
-                                .read<ProfileFormBloc>()
-                                .add(ProfileFormDisplayNameChanged(value)),
-                            decoration: _deco(
-                              context,
-                              label: t.name,
-                              hint: t.nameHint,
+                  : Column(
+                      children: [
+                        TabBar(
+                          key: const Key('profile_editor_tab_bar'),
+                          controller: _tabController,
+                          onTap: (_) =>
+                              FocusManager.instance.primaryFocus?.unfocus(),
+                          tabs: [
+                            _buildTab(
+                              key: const Key('profile_editor_tab_general'),
+                              icon: Icons.tune_outlined,
+                              label: t.general,
+                              hasError: generalHasError,
+                              errorColor: theme.colorScheme.error,
                             ),
-                          ),
-                          const SizedBox(height: 12),
-                          InputDecorator(
-                            isEmpty: false,
-                            decoration: _deco(context, label: t.protocol)
-                                .copyWith(
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 4,
-                                  ),
-                                ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<TunnelProtocol>(
-                                key: const Key('protocol_dropdown'),
-                                value: state.protocol,
-                                isExpanded: true,
-                                borderRadius: BorderRadius.circular(12),
-                                onChanged: state.loading || state.saving
-                                    ? null
-                                    : (value) =>
-                                          context.read<ProfileFormBloc>().add(
-                                            ProfileFormProtocolChanged(
-                                              value ?? TunnelProtocol.l2tp,
-                                            ),
-                                          ),
-                                items: TunnelProtocol.orderedValues
-                                    .map(
-                                      (value) =>
-                                          DropdownMenuItem<TunnelProtocol>(
-                                            value: value,
-                                            child: Text(
-                                              value.localizedDropdownLabel(t),
-                                            ),
-                                          ),
-                                    )
-                                    .toList(growable: false),
-                              ),
+                            _buildTab(
+                              key: const Key('profile_editor_tab_security'),
+                              icon: Icons.shield_outlined,
+                              label: t.security,
+                              hasError: securityHasError,
+                              errorColor: theme.colorScheme.error,
                             ),
-                          ),
-                          if (state.protocol == TunnelProtocol.l2tpv3 &&
-                              state.rootDetected) ...[
-                            const SizedBox(height: 12),
-                            _pppSettingDropdown<L2tpv3Mode>(
-                              context: context,
-                              dropdownKey: const Key('l2tpv3_mode_dropdown'),
-                              label: t.l2tpv3Mode,
-                              helperText: t.l2tpv3ModeHelp,
-                              value: state.l2tpv3Mode,
-                              items: L2tpv3Mode.orderedValues,
-                              labelOf: (value) =>
-                                  value.localizedDropdownLabel(t),
-                              enabled: !state.loading && !state.saving,
-                              onChanged: (value) => context
-                                  .read<ProfileFormBloc>()
-                                  .add(ProfileFormL2tpv3ModeChanged(value)),
+                            _buildTab(
+                              key: const Key('profile_editor_tab_network'),
+                              icon: Icons.settings_ethernet_rounded,
+                              label: t.network,
+                              hasError: networkHasError,
+                              errorColor: theme.colorScheme.error,
                             ),
                           ],
-                          const SizedBox(height: 12),
-                          TextField(
-                            controller: _serverController,
-                            textInputAction: TextInputAction.next,
-                            keyboardType: TextInputType.url,
-                            onChanged: (value) => context
-                                .read<ProfileFormBloc>()
-                                .add(ProfileFormServerChanged(value)),
-                            decoration:
-                                _deco(
+                        ),
+                        Expanded(
+                          child: TabBarView(
+                            key: const Key('profile_editor_tab_view'),
+                            controller: _tabController,
+                            // Lock horizontal tab swipes while any text field is focused or selecting text.
+                            physics: _anyTextInputFocused
+                                ? const NeverScrollableScrollPhysics()
+                                : null,
+                            children: [
+                              _KeepAliveTabPage(
+                                child: _buildGeneralTab(
                                   context,
-                                  label: t.server,
-                                  hint: t.serverHint,
-                                ).copyWith(
-                                  errorText: state.serverErrorText,
-                                  errorMaxLines: 2,
+                                  state,
+                                  t,
+                                  safeBottom: safeBottom,
                                 ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('username_field'),
-                            controller: _userController,
-                            textInputAction: TextInputAction.next,
-                            onChanged: (value) => context
-                                .read<ProfileFormBloc>()
-                                .add(ProfileFormUserChanged(value)),
-                            decoration: _deco(context, label: t.username)
-                                .copyWith(
-                                  errorText: state.userErrorText,
-                                  errorMaxLines: 2,
+                              ),
+                              _KeepAliveTabPage(
+                                child: _buildSecurityTab(
+                                  context,
+                                  state,
+                                  t,
+                                  safeBottom: safeBottom,
                                 ),
-                          ),
-                          const SizedBox(height: 12),
-                          _secretField(
-                            fieldKey: const Key('password_field'),
-                            context: context,
-                            controller: _passwordController,
-                            label: t.password,
-                            errorText: state.passwordErrorText,
-                            helperText: state.passwordHelperText,
-                            visible: _passwordVisible,
-                            showTooltip: t.showPassword,
-                            hideTooltip: t.hidePassword,
-                            onToggle: () => setState(
-                              () => _passwordVisible = !_passwordVisible,
-                            ),
-                            onChanged: (value) => context
-                                .read<ProfileFormBloc>()
-                                .add(ProfileFormPasswordChanged(value)),
-                          ),
-                          if (!state.protocol.isPptp) ...[
-                            const SizedBox(height: 12),
-                            _secretField(
-                              context: context,
-                              controller: _pskController,
-                              label: t.ipsecPsk,
-                              hint: t.ipsecPskHint,
-                              visible: _pskVisible,
-                              showTooltip: t.showIpsecPsk,
-                              hideTooltip: t.hideIpsecPsk,
-                              onToggle: () =>
-                                  setState(() => _pskVisible = !_pskVisible),
-                              onChanged: (value) => context
-                                  .read<ProfileFormBloc>()
-                                  .add(ProfileFormPskChanged(value)),
-                            ),
-                          ],
-                          const SizedBox(height: 12),
-                          Material(
-                            color: Colors.transparent,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              side: BorderSide(
-                                color: theme.colorScheme.outlineVariant,
                               ),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Text('DNS', style: tt.titleSmall),
-                                  const SizedBox(height: 4),
-                                  CheckboxListTile(
-                                    value: state.dnsAutomatic,
-                                    controlAffinity:
-                                        ListTileControlAffinity.leading,
-                                    contentPadding: EdgeInsets.zero,
-                                    title: Text(t.automatic),
-                                    subtitle: Text(t.automaticDnsHelp),
-                                    onChanged: state.loading
-                                        ? null
-                                        : (value) => context
-                                              .read<ProfileFormBloc>()
-                                              .add(
-                                                ProfileFormDnsAutomaticChanged(
-                                                  value ?? true,
-                                                ),
-                                              ),
-                                  ),
-                                  if (!state.dnsAutomatic) ...[
-                                    const SizedBox(height: 8),
-                                    const Divider(height: 1),
-                                    const SizedBox(height: 12),
-                                    _dnsSection(context, state, theme, tt),
-                                  ],
-                                ],
+                              _KeepAliveTabPage(
+                                child: _buildNetworkTab(
+                                  context,
+                                  state,
+                                  theme,
+                                  tt,
+                                  t,
+                                  mtuHelper: mtuHelper,
+                                  safeBottom: safeBottom,
+                                ),
                               ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          TextField(
-                            key: const Key('mtu_field'),
-                            controller: _mtuController,
-                            keyboardType: TextInputType.number,
-                            inputFormatters: <TextInputFormatter>[
-                              FilteringTextInputFormatter.digitsOnly,
                             ],
-                            onChanged: (value) => context
-                                .read<ProfileFormBloc>()
-                                .add(ProfileFormMtuChanged(value)),
-                            decoration:
-                                _deco(
-                                  context,
-                                  label: 'MTU',
-                                  hint: t.mtuHint,
-                                ).copyWith(
-                                  errorText: state.mtuErrorText,
-                                  errorMaxLines: 2,
-                                  helperText: mtuHelper,
-                                  helperMaxLines: 2,
-                                ),
                           ),
-                          const SizedBox(height: 12),
-                          InputDecorator(
-                            isEmpty: false,
-                            decoration:
-                                _deco(
-                                  context,
-                                  label: t.pppAuthentication,
-                                ).copyWith(
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 4,
-                                  ),
-                                  helperText: state.pppAuth.localizedHelperText(
-                                    t,
-                                  ),
-                                  helperMaxLines: 2,
-                                ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<PppAuthMethod>(
-                                key: const Key('ppp_auth_dropdown'),
-                                value: state.pppAuth,
-                                isExpanded: true,
-                                borderRadius: BorderRadius.circular(12),
-                                onChanged: state.loading || state.saving
-                                    ? null
-                                    : (value) =>
-                                          context.read<ProfileFormBloc>().add(
-                                            ProfileFormPppAuthChanged(
-                                              value ?? PppAuthMethod.auto,
-                                            ),
-                                          ),
-                                items: PppAuthMethod.orderedValues
-                                    .map(
-                                      (value) =>
-                                          DropdownMenuItem<PppAuthMethod>(
-                                            value: value,
-                                            child: Text(
-                                              value.localizedDropdownLabel(t),
-                                            ),
-                                          ),
-                                    )
-                                    .toList(growable: false),
-                              ),
-                            ),
-                          ),
-                          if (state.protocol.isPptp) ...[
-                            const SizedBox(height: 12),
-                            InputDecorator(
-                              isEmpty: false,
-                              decoration: _deco(context, label: t.mppe)
-                                  .copyWith(
-                                    contentPadding: const EdgeInsets.symmetric(
-                                      horizontal: 12,
-                                      vertical: 4,
-                                    ),
-                                    helperText: state.mppeMode
-                                        .localizedHelperText(t),
-                                    helperMaxLines: 2,
-                                    errorText: state.mppeErrorText,
-                                    errorMaxLines: 2,
-                                  ),
-                              child: DropdownButtonHideUnderline(
-                                child: DropdownButton<MppeMode>(
-                                  key: const Key('mppe_dropdown'),
-                                  value: state.mppeMode,
-                                  isExpanded: true,
-                                  borderRadius: BorderRadius.circular(12),
-                                  onChanged: state.loading || state.saving
-                                      ? null
-                                      : (value) =>
-                                            context.read<ProfileFormBloc>().add(
-                                              ProfileFormMppeModeChanged(
-                                                value ?? MppeMode.auto,
-                                              ),
-                                            ),
-                                  items: MppeMode.orderedValues
-                                      .map(
-                                        (value) => DropdownMenuItem<MppeMode>(
-                                          value: value,
-                                          child: Text(
-                                            value.localizedDropdownLabel(t),
-                                          ),
-                                        ),
-                                      )
-                                      .toList(growable: false),
-                                ),
-                              ),
-                            ),
-                          ],
-                          const SizedBox(height: 12),
-                          Material(
-                            color: Colors.transparent,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              side: BorderSide(
-                                color: theme.colorScheme.outlineVariant,
-                              ),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: SwitchListTile(
-                              key: const Key('disable_ipv6_switch'),
-                              value: state.disableIpv6,
-                              contentPadding: const EdgeInsets.symmetric(
-                                horizontal: 12,
-                                vertical: 4,
-                              ),
-                              title: Text(t.disableIpv6Title),
-                              subtitle: Text(t.disableIpv6Help),
-                              onChanged: state.loading || state.saving
-                                  ? null
-                                  : (value) =>
-                                        context.read<ProfileFormBloc>().add(
-                                          ProfileFormDisableIpv6Changed(value),
-                                        ),
-                            ),
-                          ),
-                          if (!state.protocol.isPptp && state.rootDetected) ...[
-                            const SizedBox(height: 12),
-                            Material(
-                              color: Colors.transparent,
-                              shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(12),
-                                side: BorderSide(
-                                  color: theme.colorScheme.outlineVariant,
-                                ),
-                              ),
-                              clipBehavior: Clip.antiAlias,
-                              child: SwitchListTile(
-                                key: const Key('force_userspace_vpn_switch'),
-                                value: state.forceUserspaceVpn,
-                                contentPadding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 4,
-                                ),
-                                title: Text(t.forceUserspaceVpnTitle),
-                                subtitle: Text(t.forceUserspaceVpnHelp),
-                                onChanged: state.loading || state.saving
-                                    ? null
-                                    : (value) =>
-                                          context.read<ProfileFormBloc>().add(
-                                            ProfileFormForceUserspaceVpnChanged(
-                                              value,
-                                            ),
-                                          ),
-                              ),
-                            ),
-                          ],
-                          const SizedBox(height: 12),
-                          Material(
-                            key: const Key('ppp_settings_card'),
-                            color: Colors.transparent,
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(12),
-                              side: BorderSide(
-                                color: theme.colorScheme.outlineVariant,
-                              ),
-                            ),
-                            clipBehavior: Clip.antiAlias,
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.stretch,
-                                children: [
-                                  Text(
-                                    t.pppSettings,
-                                    style: theme.textTheme.titleSmall,
-                                  ),
-                                  const SizedBox(height: 12),
-                                  _pppSettingDropdown<LcpExtensionsMode>(
-                                    context: context,
-                                    dropdownKey: const Key(
-                                      'lcp_extensions_dropdown',
-                                    ),
-                                    label: t.lcpExtensionsTitle,
-                                    helperText: state.lcpExtensions
-                                        .localizedHelperText(t),
-                                    value: state.lcpExtensions,
-                                    items: LcpExtensionsMode.orderedValues,
-                                    labelOf: (v) => v.localizedDropdownLabel(t),
-                                    enabled: !(state.loading || state.saving),
-                                    onChanged: (value) =>
-                                        context.read<ProfileFormBloc>().add(
-                                          ProfileFormLcpExtensionsChanged(
-                                            value,
-                                          ),
-                                        ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  _pppSettingDropdown<PppSettingMode>(
-                                    context: context,
-                                    dropdownKey: const Key(
-                                      'sw_compression_dropdown',
-                                    ),
-                                    label: t.swCompressionTitle,
-                                    helperText: state.swCompression
-                                        .localizedSwCompressionHelperText(t),
-                                    value: state.swCompression,
-                                    items: PppSettingMode.orderedValues,
-                                    labelOf: (v) => v.localizedDropdownLabel(t),
-                                    enabled: !(state.loading || state.saving),
-                                    onChanged: (value) =>
-                                        context.read<ProfileFormBloc>().add(
-                                          ProfileFormSwCompressionChanged(
-                                            value,
-                                          ),
-                                        ),
-                                  ),
-                                  const SizedBox(height: 12),
-                                  _pppSettingDropdown<PppSettingMode>(
-                                    context: context,
-                                    dropdownKey: const Key(
-                                      'multilink_dropdown',
-                                    ),
-                                    label: t.multilinkTitle,
-                                    helperText: state.multilink
-                                        .localizedMultilinkHelperText(t),
-                                    value: state.multilink,
-                                    items: PppSettingMode.orderedValues,
-                                    labelOf: (v) => v.localizedDropdownLabel(t),
-                                    enabled: !(state.loading || state.saving),
-                                    onChanged: (value) =>
-                                        context.read<ProfileFormBloc>().add(
-                                          ProfileFormMultilinkChanged(value),
-                                        ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
+                        ),
+                      ],
                     ),
             ),
           ),
         );
       },
     );
+  }
+}
+
+class _KeepAliveTabPage extends StatefulWidget {
+  const _KeepAliveTabPage({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAliveTabPage> createState() => _KeepAliveTabPageState();
+}
+
+class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
 }
