@@ -531,38 +531,24 @@ class _SettingsPanelState extends State<SettingsPanel>
       );
     }
     children.add(
-      Padding(
+      ListTile(
         key: const Key('battery_optimization_card'),
-        padding: _kCardTilePadding,
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.center,
-          children: [
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  _cardTitle(t.batteryOptimization),
-                  _cardText(
-                    _batteryOptimizationSubtitle(t),
-                    color: _batteryOptimizationColor(),
-                  ),
-                ],
-              ),
-            ),
-            if (widget.batteryOptimizationStatus.canRequestExemption) ...[
-              const SizedBox(width: 12),
-              FilledButton.tonalIcon(
+        contentPadding: _kCardTilePadding,
+        title: _cardTitle(t.batteryOptimization),
+        subtitle: _cardText(
+          _batteryOptimizationSubtitle(t),
+          color: _batteryOptimizationColor(),
+        ),
+        trailing: widget.batteryOptimizationStatus.canRequestExemption
+            ? FilledButton.tonalIcon(
                 key: const Key('battery_optimization_request_button'),
                 onPressed: widget.batteryOptimizationBusy
                     ? null
                     : widget.onRequestBatteryOptimization,
                 icon: const Icon(Icons.shield_outlined),
                 label: Text(t.allowBackgroundVpn),
-              ),
-            ],
-          ],
-        ),
+              )
+            : null,
       ),
     );
     return _buildTabList(items: children);
