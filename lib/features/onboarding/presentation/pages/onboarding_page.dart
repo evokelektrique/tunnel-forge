@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
@@ -476,10 +475,6 @@ class _LanguageChoiceList extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = AppL10n.of(context);
     final locales = <Locale?>[null, ...AppLocalizations.supportedLocales];
-    final deviceResolved = AppLanguageController.resolveLocale(
-      null,
-      PlatformDispatcher.instance.locales,
-    );
     final selectedTag = selectedLocale == null
         ? null
         : AppLanguageController.localeTag(selectedLocale!);
@@ -490,9 +485,6 @@ class _LanguageChoiceList extends StatelessWidget {
           key: const Key('language_choice_system'),
           locale: null,
           title: t.systemDefaultLanguage,
-          subtitle: t.systemDefaultLanguageSummary(
-            AppLanguageController.nativeNameFor(deviceResolved),
-          ),
           selected: selectedTag == null,
           onTap: () => onLocaleChanged(null),
         );

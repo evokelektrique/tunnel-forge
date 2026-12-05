@@ -1,4 +1,3 @@
-import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'package:tunnel_forge/app/theme/app_theme.dart';
@@ -10,14 +9,12 @@ class LanguageChoiceTile extends StatelessWidget {
     super.key,
     required this.locale,
     required this.title,
-    this.subtitle,
     required this.selected,
     required this.onTap,
   });
 
   final Locale? locale;
   final String title;
-  final String? subtitle;
   final bool selected;
   final VoidCallback onTap;
 
@@ -49,6 +46,7 @@ class LanguageChoiceTile extends StatelessWidget {
           child: AnimatedContainer(
             duration: const Duration(milliseconds: 180),
             width: double.infinity,
+            alignment: Alignment.center,
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
             decoration: BoxDecoration(
               color: backgroundColor,
@@ -57,57 +55,12 @@ class LanguageChoiceTile extends StatelessWidget {
             ),
             child: Directionality(
               textDirection: direction,
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisSize: MainAxisSize.min,
-                      children: [
-                        Text(
-                          title,
-                          style: textTheme.titleMedium?.copyWith(
-                            fontWeight: FontWeight.w800,
-                          ),
-                        ),
-                        if (subtitle != null && subtitle!.isNotEmpty) ...[
-                          const SizedBox(height: 2),
-                          Text(
-                            subtitle!,
-                            style: textTheme.bodySmall?.copyWith(
-                              color: colorScheme.onSurfaceVariant,
-                            ),
-                          ),
-                        ],
-                      ],
-                    ),
-                  ),
-                  const SizedBox(width: 16),
-                  AnimatedContainer(
-                    duration: const Duration(milliseconds: 180),
-                    width: 26,
-                    height: 26,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: selected
-                          ? semanticColors.connected
-                          : Colors.transparent,
-                      border: Border.all(
-                        color: selected
-                            ? semanticColors.connected
-                            : colorScheme.outline,
-                        width: 2,
-                      ),
-                    ),
-                    child: selected
-                        ? Icon(
-                            Icons.check,
-                            size: 17,
-                            color: semanticColors.onConnected,
-                          )
-                        : null,
-                  ),
-                ],
+              child: Text(
+                title,
+                textAlign: TextAlign.center,
+                style: textTheme.titleMedium?.copyWith(
+                  fontWeight: FontWeight.w800,
+                ),
               ),
             ),
           ),
@@ -177,10 +130,6 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
     final locales = AppLocalizations.supportedLocales;
     final showSearch = widget.showSearchOverride ?? (locales.length >= 6);
     final normalizedQuery = _query.trim().toLowerCase();
-    final deviceResolved = AppLanguageController.resolveLocale(
-      null,
-      PlatformDispatcher.instance.locales,
-    );
     final showSystemDefault =
         normalizedQuery.isEmpty ||
         t.systemDefaultLanguage.toLowerCase().contains(normalizedQuery) ||
@@ -266,11 +215,6 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                               key: const Key('language_option_system'),
                               locale: null,
                               title: t.systemDefaultLanguage,
-                              subtitle: t.systemDefaultLanguageSummary(
-                                AppLanguageController.nativeNameFor(
-                                  deviceResolved,
-                                ),
-                              ),
                               selected: selectedTag == null,
                               onTap: () {
                                 widget.onSelected(null);
@@ -286,9 +230,6 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                               ),
                               locale: filteredLocales[i],
                               title: AppLanguageController.nativeNameFor(
-                                filteredLocales[i],
-                              ),
-                              subtitle: AppLanguageController.localeTag(
                                 filteredLocales[i],
                               ),
                               selected:
