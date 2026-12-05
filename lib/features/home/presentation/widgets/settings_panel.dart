@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
+import 'package:tunnel_forge/features/app_theme/presentation/widgets/appearance_picker_sheet.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
@@ -465,39 +466,28 @@ class _SettingsPanelState extends State<SettingsPanel>
     ];
 
     if (widget.themeMode != null && widget.onThemeModeChanged != null) {
+      final activeThemeMode = widget.themeMode!;
       children.add(
-        Padding(
-          padding: _kCardContentPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _cardTitle(t.appearance),
-              const SizedBox(height: 12),
-              SegmentedButton<ThemeMode>(
-                segments: [
-                  ButtonSegment<ThemeMode>(
-                    value: ThemeMode.system,
-                    label: Text(t.system),
-                    icon: const Icon(Icons.brightness_auto_outlined, size: 18),
-                  ),
-                  ButtonSegment<ThemeMode>(
-                    value: ThemeMode.light,
-                    label: Text(t.light),
-                    icon: const Icon(Icons.light_mode_outlined, size: 18),
-                  ),
-                  ButtonSegment<ThemeMode>(
-                    value: ThemeMode.dark,
-                    label: Text(t.dark),
-                    icon: const Icon(Icons.dark_mode_outlined, size: 18),
-                  ),
-                ],
-                selected: {widget.themeMode!},
-                onSelectionChanged: (next) {
-                  if (next.isEmpty) return;
-                  widget.onThemeModeChanged!(next.first);
-                },
-              ),
-            ],
+        ListTile(
+          key: const Key('settings_appearance_tile'),
+          contentPadding: _kCardTilePadding,
+          leading: Icon(
+            themeModeIcon(activeThemeMode),
+            color: widget.colorScheme.onSurfaceVariant,
+          ),
+          title: _cardTitle(t.appearance),
+          subtitle: _cardText(
+            themeModeLabel(t, activeThemeMode),
+            color: widget.colorScheme.onSurfaceVariant,
+          ),
+          trailing: Icon(
+            Icons.chevron_right,
+            color: widget.colorScheme.onSurfaceVariant,
+          ),
+          onTap: () => showAppearancePickerSheet(
+            context,
+            selectedMode: activeThemeMode,
+            onSelected: widget.onThemeModeChanged!,
           ),
         ),
       );
