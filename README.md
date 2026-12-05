@@ -256,9 +256,18 @@ build/app/outputs/flutter-apk/
 
 ## Translations
 
-Help make TunnelForge accessible to more people by contributing translations!
+Want to help make TunnelForge available in more languages? Contributions are always welcome! Help improve an existing translation or bring TunnelForge to a new language.
 
-<a href="https://hosted.weblate.org/engage/tunnel-forge/"><img src="https://hosted.weblate.org/widget/tunnel-forge/multi-auto.svg" alt="Translation status"></a>
+**[Contribute translations on Weblate](https://hosted.weblate.org/engage/tunnel-forge/)**
+
+<p align="center">
+  <a href="https://hosted.weblate.org/engage/tunnel-forge/">
+    <img
+      src="https://hosted.weblate.org/widget/tunnel-forge/multi-auto.svg"
+      alt="TunnelForge translation status"
+    >
+  </a>
+</p>
 
 ## Feedback
 
