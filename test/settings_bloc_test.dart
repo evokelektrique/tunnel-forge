@@ -1177,12 +1177,74 @@ void main() {
         expect(logs.appended.last.level, LogLevel.debug);
         expect(
           logs.appended.last.message,
-          'Connectivity check settings updated url=[REDACTED_URI] timeoutMs=4500',
+          'Connectivity check settings updated enabled=true url=[REDACTED_URI] timeoutMs=4500',
         );
         expect(
           logs.appended.last.message,
           isNot(contains('secret.example.com')),
         );
+
+        // Toggling enabled logs immediately and retains saved URL and timeout.
+        bloc.add(
+          const SettingsConnectivityCheckSettingsChanged(
+            ConnectivityCheckSettings(
+              enabled: false,
+              url: 'https://secret.example.com/health',
+              timeoutMs: 4500,
+            ),
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(logs.appended.last.level, LogLevel.debug);
+        expect(
+          logs.appended.last.message,
+          'Connectivity check settings updated enabled=false url=[REDACTED_URI] timeoutMs=4500',
+        );
+        expect(bloc.state.connectivityCheckSettings.enabled, isFalse);
+        expect(
+          bloc.state.connectivityCheckSettings.url,
+          'https://secret.example.com/health',
+        );
+        expect(bloc.state.connectivityCheckSettings.timeoutMs, 4500);
+        expect(settingsRepo.connectivityCheckSettings.enabled, isFalse);
+        expect(
+          settingsRepo.connectivityCheckSettings.url,
+          'https://secret.example.com/health',
+        );
+        expect(settingsRepo.connectivityCheckSettings.timeoutMs, 4500);
+
+        // Rejects timeoutMs=0 and invalid URLs without mutating saved settings.
+        for (final rejected in const <ConnectivityCheckSettings>[
+          ConnectivityCheckSettings(
+            enabled: false,
+            url: 'https://secret.example.com/health',
+            timeoutMs: 0,
+          ),
+          ConnectivityCheckSettings(
+            enabled: false,
+            url: 'https://abc',
+            timeoutMs: 4500,
+          ),
+          ConnectivityCheckSettings(enabled: false, url: '', timeoutMs: 4500),
+        ]) {
+          bloc.add(SettingsConnectivityCheckSettingsChanged(rejected));
+          await Future<void>.delayed(Duration.zero);
+          expect(logs.appended.last.level, LogLevel.warning);
+          expect(
+            logs.appended.last.message,
+            'Connectivity check settings rejected',
+          );
+          expect(
+            bloc.state.connectivityCheckSettings.url,
+            'https://secret.example.com/health',
+          );
+          expect(bloc.state.connectivityCheckSettings.timeoutMs, 4500);
+          expect(
+            settingsRepo.connectivityCheckSettings.url,
+            'https://secret.example.com/health',
+          );
+          expect(settingsRepo.connectivityCheckSettings.timeoutMs, 4500);
+        }
 
         bloc.add(const SettingsVersionCheckRequested());
         await Future<void>.delayed(Duration.zero);

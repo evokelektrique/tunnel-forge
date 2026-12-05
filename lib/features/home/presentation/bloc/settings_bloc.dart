@@ -659,8 +659,11 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       emit(state.copyWith(connectivityUrlError: urlError ?? timeoutError));
       return;
     }
+    final enabledChanged =
+        state.connectivityCheckSettings.enabled != event.settings.enabled;
     final settings = state.connectivityCheckSettings.copyWith(
-      url: event.settings.url,
+      enabled: event.settings.enabled,
+      url: event.settings.url.trim(),
       timeoutMs: event.settings.timeoutMs,
     );
     emit(
@@ -670,11 +673,15 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       ),
     );
     await _settingsRepository.saveConnectivityCheckSettings(settings);
-    _scheduleDebouncedDebugLog(
-      'connectivity',
-      'settings',
-      'Connectivity check settings updated url=${settings.url} timeoutMs=${settings.timeoutMs}',
-    );
+    final message =
+        'Connectivity check settings updated enabled=${settings.enabled} '
+        'url=${settings.url} timeoutMs=${settings.timeoutMs}';
+    if (enabledChanged) {
+      _debouncedLogTimers.remove('connectivity')?.cancel();
+      _appendLog(LogLevel.debug, message, tag: 'settings');
+    } else {
+      _scheduleDebouncedDebugLog('connectivity', 'settings', message);
+    }
   }
 
   Future<void> _onConnectionHapticsChanged(

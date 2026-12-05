@@ -11,8 +11,11 @@ void main() {
 
   Widget buildPanel({
     required ProxySettings proxySettings,
+    ConnectivityCheckSettings connectivityCheckSettings =
+        const ConnectivityCheckSettings(),
     bool updateCheckConsentGranted = true,
     ValueChanged<ProxySettings>? onProxySettingsChanged,
+    ValueChanged<ConnectivityCheckSettings>? onConnectivityCheckSettingsChanged,
     ProxyPortAvailabilityChecker? onCheckProxyPortAvailable,
     VoidCallback? onRefreshVersionCheck,
   }) {
@@ -27,7 +30,7 @@ void main() {
           connectionMode: ConnectionMode.proxyOnly,
           splitTunnelSettings: const SplitTunnelSettings(),
           proxySettings: proxySettings,
-          connectivityCheckSettings: const ConnectivityCheckSettings(),
+          connectivityCheckSettings: connectivityCheckSettings,
           batteryOptimizationStatus: const BatteryOptimizationStatus(
             state: BatteryOptimizationState.restricted,
           ),
@@ -36,7 +39,8 @@ void main() {
           onSplitTunnelSettingsChanged: (_) {},
           onProxySettingsChanged: onProxySettingsChanged ?? (_) {},
           onCheckProxyPortAvailable: onCheckProxyPortAvailable,
-          onConnectivityCheckSettingsChanged: (_) {},
+          onConnectivityCheckSettingsChanged:
+              onConnectivityCheckSettingsChanged ?? (_) {},
           onRequestBatteryOptimization: () {},
           onChooseApps: () {},
           installedVersion: '0.3.0+11',
@@ -315,4 +319,85 @@ void main() {
 
     expect(refreshCount, 1);
   });
+
+  testWidgets(
+    'connectivity URL and timeout validate live and commit only on blur, Done, or dispose',
+    (tester) async {
+      final emitted = <ConnectivityCheckSettings>[];
+      var current = const ConnectivityCheckSettings();
+      var unmounting = false;
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            return buildPanel(
+              proxySettings: const ProxySettings(),
+              connectivityCheckSettings: current,
+              onConnectivityCheckSettingsChanged: (next) {
+                emitted.add(next);
+                current = next;
+                if (!unmounting) setState(() {});
+              },
+            );
+          },
+        ),
+      );
+
+      final timeoutField = find.byKey(const Key('connectivity_timeout_field'));
+      final urlField = find.byKey(const Key('connectivity_url_field'));
+      await tester.scrollUntilVisible(
+        timeoutField,
+        250,
+        scrollable: settingsScrollView(),
+      );
+      await tester.ensureVisible(timeoutField);
+      await tester.pump();
+
+      // Simulate backspacing "5000" down to "" then entering "0":
+      // intermediate valid keystrokes ("500", "50", "5") must not commit.
+      for (final step in const ['500', '50', '5', '', '0']) {
+        await tester.enterText(timeoutField, step);
+        await tester.pump();
+        expect(emitted, isEmpty);
+      }
+      expect(find.text('Enter a timeout greater than 0 ms'), findsOneWidget);
+
+      // Pressing Done or tapping away while invalid keeps 5000 active.
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(emitted, isEmpty);
+
+      // Valid timeout commits on Done without committing during typing.
+      await tester.enterText(timeoutField, '3200');
+      await tester.pump();
+      expect(emitted, isEmpty);
+      await tester.testTextInput.receiveAction(TextInputAction.done);
+      await tester.pump();
+      expect(emitted, hasLength(1));
+      expect(emitted.last.timeoutMs, 3200);
+
+      // Valid URL commits on blur (moving focus to timeout field).
+      await tester.ensureVisible(urlField);
+      await tester.pump();
+      await tester.enterText(urlField, 'https://example.com/health');
+      await tester.pump();
+      expect(emitted, hasLength(1));
+      await tester.ensureVisible(timeoutField);
+      await tester.pump();
+      await tester.tap(timeoutField);
+      await tester.pump();
+      expect(emitted, hasLength(2));
+      expect(emitted.last.url, 'https://example.com/health');
+      expect(emitted.last.timeoutMs, 3200);
+
+      // Valid timeout edit commits on tab leave (dispose).
+      await tester.enterText(timeoutField, '4500');
+      await tester.pump();
+      expect(emitted, hasLength(2));
+      unmounting = true;
+      await tester.pumpWidget(const SizedBox.shrink());
+      expect(emitted, hasLength(3));
+      expect(emitted.last.timeoutMs, 4500);
+    },
+  );
 }

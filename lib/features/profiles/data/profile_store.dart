@@ -108,6 +108,8 @@ class ProfileStore {
       'split_tunnel_inclusive_packages_v1';
   static const prefsKeySplitTunnelExclusivePackages =
       'split_tunnel_exclusive_packages_v1';
+  static const prefsKeyConnectivityCheckEnabled =
+      'connectivity_check_enabled_v1';
   static const prefsKeyConnectivityCheckUrl = 'connectivity_check_url_v1';
   static const prefsKeyConnectivityCheckTimeoutMs =
       'connectivity_check_timeout_ms_v1';
@@ -450,6 +452,9 @@ class ProfileStore {
   Future<ConnectivityCheckSettings> loadConnectivityCheckSettings() async {
     final p = await _prefs();
     return ConnectivityCheckSettings(
+      enabled:
+          p.getBool(prefsKeyConnectivityCheckEnabled) ??
+          ConnectivityCheckSettings.defaultEnabled,
       url: ConnectivityCheckSettings.normalizeUrl(
         p.getString(prefsKeyConnectivityCheckUrl) ??
             ConnectivityCheckSettings.defaultUrl,
@@ -465,6 +470,7 @@ class ProfileStore {
     ConnectivityCheckSettings settings,
   ) async {
     final p = await _prefs();
+    await p.setBool(prefsKeyConnectivityCheckEnabled, settings.enabled);
     await p.setString(
       prefsKeyConnectivityCheckUrl,
       ConnectivityCheckSettings.normalizeUrl(settings.url),

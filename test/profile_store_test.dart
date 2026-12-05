@@ -421,19 +421,87 @@ void main() {
 
     test('persists global connectivity check settings', () async {
       final initial = await store.loadConnectivityCheckSettings();
+      expect(initial.enabled, isTrue);
       expect(initial.url, ConnectivityCheckSettings.defaultUrl);
       expect(initial.timeoutMs, ConnectivityCheckSettings.defaultTimeoutMs);
 
       await store.saveConnectivityCheckSettings(
         const ConnectivityCheckSettings(
+          enabled: false,
           url: 'https://example.com/health',
           timeoutMs: 3200,
         ),
       );
 
       final saved = await store.loadConnectivityCheckSettings();
+      expect(saved.enabled, isFalse);
       expect(saved.url, 'https://example.com/health');
       expect(saved.timeoutMs, 3200);
+    });
+
+    test('validates connectivity check timeout and preserves copyWith(0)', () {
+      expect(ConnectivityCheckSettings.parseTimeoutMs(''), isNull);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('0'), isNull);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('000'), isNull);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('-5'), isNull);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('abc'), isNull);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('1'), 1);
+      expect(ConnectivityCheckSettings.parseTimeoutMs('5000'), 5000);
+
+      expect(ConnectivityCheckSettings.validateTimeoutMs(''), isNotNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('0'), isNotNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('000'), isNotNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('-1'), isNotNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('abc'), isNotNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('1'), isNull);
+      expect(ConnectivityCheckSettings.validateTimeoutMs('5000'), isNull);
+
+      const base = ConnectivityCheckSettings();
+      final zeroed = base.copyWith(timeoutMs: 0);
+      expect(zeroed.timeoutMs, 0);
+    });
+
+    test('validates connectivity check URLs strictly', () {
+      const invalidUrls = <String>[
+        '',
+        '   ',
+        'https://abc',
+        'http://localhost',
+        'https://foo..bar',
+        'https://-a.com',
+        'https://.',
+        'http://256.256.256.256',
+        'http://999.1.1.1',
+        'https://example.com:0',
+        'https://example.com:99999',
+        'https://example.com:',
+        'https://example.com/foo bar',
+        'https://u:p@example.com',
+        'ftp://example.com',
+      ];
+      for (final url in invalidUrls) {
+        expect(
+          ConnectivityCheckSettings.validateUrl(url),
+          isNotNull,
+          reason: 'Expected invalid URL: $url',
+        );
+      }
+
+      const validUrls = <String>[
+        'https://www.gstatic.com/generate_204',
+        'https://example.com:8443/ping',
+        'https://sub.example.xn--p1ai/health',
+        'http://10.0.0.1/health',
+        'http://1.1.1.1:8080',
+        'http://[2606:4700:4700::1111]/',
+      ];
+      for (final url in validUrls) {
+        expect(
+          ConnectivityCheckSettings.validateUrl(url),
+          isNull,
+          reason: 'Expected valid URL: $url',
+        );
+      }
     });
 
     test('defaults connection haptics on and persists updates', () async {

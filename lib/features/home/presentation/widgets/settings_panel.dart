@@ -122,6 +122,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
   late final TextEditingController _proxyAuthPasswordController;
   late final TextEditingController _connectivityUrlController;
   late final TextEditingController _connectivityTimeoutController;
+  late final FocusNode _connectivityUrlFocusNode;
+  late final FocusNode _connectivityTimeoutFocusNode;
   bool _obscureProxyPassword = true;
   String? _connectivityUrlError;
   String? _connectivityTimeoutError;
@@ -150,6 +152,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
     _connectivityTimeoutController = TextEditingController(
       text: '${widget.connectivityCheckSettings.timeoutMs}',
     );
+    _connectivityUrlFocusNode = FocusNode()
+      ..addListener(_handleConnectivityUrlFocusChanged);
+    _connectivityTimeoutFocusNode = FocusNode()
+      ..addListener(_handleConnectivityTimeoutFocusChanged);
   }
 
   @override
@@ -190,30 +196,48 @@ class _SettingsPanelState extends State<SettingsPanel> {
             widget.proxySettings.authPassword) {
       _proxyAuthPasswordController.text = widget.proxySettings.authPassword;
     }
-    if (oldWidget.connectivityCheckSettings.url !=
-        widget.connectivityCheckSettings.url) {
-      final nextText = widget.connectivityCheckSettings.url;
-      if (_connectivityUrlController.text != nextText) {
-        _connectivityUrlController.text = nextText;
+    if (oldWidget.connectivityCheckSettings.enabled !=
+        widget.connectivityCheckSettings.enabled) {
+      _connectivityUrlController.text = widget.connectivityCheckSettings.url;
+      _connectivityTimeoutController.text =
+          '${widget.connectivityCheckSettings.timeoutMs}';
+      _connectivityUrlError = null;
+      _connectivityTimeoutError = null;
+    } else {
+      if (oldWidget.connectivityCheckSettings.url !=
+              widget.connectivityCheckSettings.url &&
+          !_connectivityUrlFocusNode.hasFocus) {
+        final nextText = widget.connectivityCheckSettings.url;
+        if (_connectivityUrlController.text != nextText) {
+          _connectivityUrlController.text = nextText;
+        }
+        if (_connectivityUrlError != null) {
+          _connectivityUrlError = null;
+        }
       }
-      if (_connectivityUrlError != null) {
-        _connectivityUrlError = null;
-      }
-    }
-    if (oldWidget.connectivityCheckSettings.timeoutMs !=
-        widget.connectivityCheckSettings.timeoutMs) {
-      final nextText = '${widget.connectivityCheckSettings.timeoutMs}';
-      if (_connectivityTimeoutController.text != nextText) {
-        _connectivityTimeoutController.text = nextText;
-      }
-      if (_connectivityTimeoutError != null) {
-        _connectivityTimeoutError = null;
+      if (oldWidget.connectivityCheckSettings.timeoutMs !=
+              widget.connectivityCheckSettings.timeoutMs &&
+          !_connectivityTimeoutFocusNode.hasFocus) {
+        final nextText = '${widget.connectivityCheckSettings.timeoutMs}';
+        if (_connectivityTimeoutController.text != nextText) {
+          _connectivityTimeoutController.text = nextText;
+        }
+        if (_connectivityTimeoutError != null) {
+          _connectivityTimeoutError = null;
+        }
       }
     }
   }
 
   @override
   void dispose() {
+    _commitConnectivitySettingsIfValid();
+    _connectivityUrlFocusNode
+      ..removeListener(_handleConnectivityUrlFocusChanged)
+      ..dispose();
+    _connectivityTimeoutFocusNode
+      ..removeListener(_handleConnectivityTimeoutFocusChanged)
+      ..dispose();
     _httpPortSlot.dispose();
     _socksPortSlot.dispose();
     _proxyAuthUsernameController.dispose();
@@ -668,79 +692,96 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ),
     );
     children.add(
-      Padding(
-        padding: _kCardContentPadding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cardTitle(t.connectivityCheck),
-            const SizedBox(height: 8),
-            _cardTitle(t.statusCheckUrl),
-            _cardText(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile(
+            key: const Key('connectivity_check_enabled_switch'),
+            contentPadding: _kCardTilePadding,
+            title: _cardTitle(t.connectivityCheck),
+            subtitle: _cardText(
               t.statusCheckHelp,
               color: widget.colorScheme.onSurfaceVariant,
             ),
-            const SizedBox(height: 14),
-            TextFormField(
-              key: const Key('connectivity_url_field'),
-              controller: _connectivityUrlController,
-              keyboardType: TextInputType.url,
-              decoration: InputDecoration(
-                labelText: t.connectivityUrl,
-                hintText: ConnectivityCheckSettings.defaultUrl,
-                errorText: _connectivityUrlError,
-              ),
-              onChanged: (value) {
-                final error = ConnectivityCheckSettings.validateUrl(
-                  value,
-                  l10n: t,
-                );
-                if (_connectivityUrlError != error) {
-                  setState(() => _connectivityUrlError = error);
-                }
-                if (error != null) return;
-                widget.onConnectivityCheckSettingsChanged(
-                  widget.connectivityCheckSettings.copyWith(url: value),
-                );
-              },
+            value: widget.connectivityCheckSettings.enabled,
+            onChanged: (enabled) => widget.onConnectivityCheckSettingsChanged(
+              _pendingValidConnectivitySettings(enabled: enabled),
             ),
-            const SizedBox(height: 14),
-            TextFormField(
-              key: const Key('connectivity_timeout_field'),
-              controller: _connectivityTimeoutController,
-              keyboardType: TextInputType.number,
-              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-              decoration: InputDecoration(
-                labelText: t.connectivityTimeout,
-                hintText: '${ConnectivityCheckSettings.defaultTimeoutMs}',
-                errorText: _connectivityTimeoutError,
-              ),
-              onChanged: (value) {
-                final error = ConnectivityCheckSettings.validateTimeoutMs(
-                  value,
-                  l10n: t,
-                );
-                if (_connectivityTimeoutError != error) {
-                  setState(() => _connectivityTimeoutError = error);
-                }
-                if (error != null) return;
-                final timeoutMs = ConnectivityCheckSettings.parseTimeoutMs(
-                  value,
-                );
-                if (timeoutMs == null) return;
-                widget.onConnectivityCheckSettingsChanged(
-                  widget.connectivityCheckSettings.copyWith(
-                    timeoutMs: timeoutMs,
+          ),
+          if (widget.connectivityCheckSettings.enabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextFormField(
+                    key: const Key('connectivity_url_field'),
+                    controller: _connectivityUrlController,
+                    focusNode: _connectivityUrlFocusNode,
+                    keyboardType: TextInputType.url,
+                    textInputAction: TextInputAction.done,
+                    decoration: InputDecoration(
+                      labelText: t.connectivityUrl,
+                      hintText: ConnectivityCheckSettings.defaultUrl,
+                      errorText: _connectivityUrlError,
+                      errorMaxLines: 2,
+                    ),
+                    onChanged: (value) {
+                      final error = ConnectivityCheckSettings.validateUrl(
+                        value,
+                        l10n: t,
+                      );
+                      if (_connectivityUrlError != error) {
+                        setState(() => _connectivityUrlError = error);
+                      }
+                    },
+                    onEditingComplete: () {
+                      if (_connectivityUrlFocusNode.hasFocus) {
+                        _connectivityUrlFocusNode.unfocus();
+                      } else {
+                        _commitConnectivitySettingsIfValid();
+                      }
+                    },
                   ),
-                );
-              },
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    key: const Key('connectivity_timeout_field'),
+                    controller: _connectivityTimeoutController,
+                    focusNode: _connectivityTimeoutFocusNode,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: InputDecoration(
+                      labelText: t.connectivityTimeout,
+                      hintText: '${ConnectivityCheckSettings.defaultTimeoutMs}',
+                      errorText: _connectivityTimeoutError,
+                      errorMaxLines: 2,
+                    ),
+                    onChanged: (value) {
+                      final error = ConnectivityCheckSettings.validateTimeoutMs(
+                        value,
+                        l10n: t,
+                      );
+                      if (_connectivityTimeoutError != error) {
+                        setState(() => _connectivityTimeoutError = error);
+                      }
+                    },
+                    onEditingComplete: () {
+                      if (_connectivityTimeoutFocusNode.hasFocus) {
+                        _connectivityTimeoutFocusNode.unfocus();
+                      } else {
+                        _commitConnectivitySettingsIfValid();
+                      }
+                    },
+                  ),
+                  _cardText(
+                    t.timeoutHelp,
+                    color: widget.colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
             ),
-            _cardText(
-              t.timeoutHelp,
-              color: widget.colorScheme.onSurfaceVariant,
-            ),
-          ],
-        ),
+        ],
       ),
     );
     return _groupCard(children);
@@ -1253,6 +1294,53 @@ class _SettingsPanelState extends State<SettingsPanel> {
       widget.onProxySettingsChanged(
         widget.proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
       );
+    }
+  }
+
+  void _handleConnectivityUrlFocusChanged() {
+    if (!_connectivityUrlFocusNode.hasFocus) {
+      _commitConnectivitySettingsIfValid();
+    }
+  }
+
+  void _handleConnectivityTimeoutFocusChanged() {
+    if (!_connectivityTimeoutFocusNode.hasFocus) {
+      _commitConnectivitySettingsIfValid();
+    }
+  }
+
+  ConnectivityCheckSettings _pendingValidConnectivitySettings({bool? enabled}) {
+    var next = widget.connectivityCheckSettings;
+    if (enabled != null) {
+      next = next.copyWith(enabled: enabled);
+    }
+    if (!widget.connectivityCheckSettings.enabled) {
+      return next;
+    }
+    final urlText = _connectivityUrlController.text.trim();
+    if (ConnectivityCheckSettings.validateUrl(urlText, l10n: AppL10n.current) ==
+        null) {
+      next = next.copyWith(url: urlText);
+    }
+    final timeoutText = _connectivityTimeoutController.text;
+    if (ConnectivityCheckSettings.validateTimeoutMs(
+          timeoutText,
+          l10n: AppL10n.current,
+        ) ==
+        null) {
+      final parsed = ConnectivityCheckSettings.parseTimeoutMs(timeoutText);
+      if (parsed != null) {
+        next = next.copyWith(timeoutMs: parsed);
+      }
+    }
+    return next;
+  }
+
+  void _commitConnectivitySettingsIfValid() {
+    if (!widget.connectivityCheckSettings.enabled) return;
+    final next = _pendingValidConnectivitySettings();
+    if (next != widget.connectivityCheckSettings) {
+      widget.onConnectivityCheckSettingsChanged(next);
     }
   }
 }

@@ -189,6 +189,7 @@ class ConnectionPanel extends StatelessWidget {
     required this.onUnavailablePrimaryTap,
     required this.connectivityBadgeState,
     required this.connectivityBadgeLabel,
+    this.connectivityCheckEnabled = true,
     this.connectivityCheckRunId = 0,
     required this.onConnectivityTap,
     required this.colorScheme,
@@ -210,6 +211,7 @@ class ConnectionPanel extends StatelessWidget {
   final VoidCallback onUnavailablePrimaryTap;
   final ConnectivityBadgeState connectivityBadgeState;
   final String connectivityBadgeLabel;
+  final bool connectivityCheckEnabled;
   final int connectivityCheckRunId;
   final VoidCallback onConnectivityTap;
   final ColorScheme colorScheme;
@@ -347,7 +349,10 @@ class ConnectionPanel extends StatelessWidget {
                         semanticColors.disconnect,
                     };
                     final showConnectivity =
-                        tunnelUp && !busy && !stopRequested;
+                        connectivityCheckEnabled &&
+                        tunnelUp &&
+                        !busy &&
+                        !stopRequested;
 
                     return Column(
                       children: [

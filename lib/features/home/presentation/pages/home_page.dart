@@ -378,24 +378,26 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         unawaited(_playConnectionHaptic(failure: false));
       }
       _connectionAttemptActive = false;
-      final activeDisableIpv6 =
-          context
-              .read<ProfilesBloc>()
-              .state
-              .activeProfileRow
-              ?.profile
-              .disableIpv6 ??
-          false;
-      context.read<ConnectivityBloc>().add(
-        ConnectivityRunRequested(
-          _connectivityPingRequest(
-            settingsState,
-            current,
-            disableIpv6: activeDisableIpv6,
+      if (settingsState.connectivityCheckSettings.enabled) {
+        final activeDisableIpv6 =
+            context
+                .read<ProfilesBloc>()
+                .state
+                .activeProfileRow
+                ?.profile
+                .disableIpv6 ??
+            false;
+        context.read<ConnectivityBloc>().add(
+          ConnectivityRunRequested(
+            _connectivityPingRequest(
+              settingsState,
+              current,
+              disableIpv6: activeDisableIpv6,
+            ),
+            retryOnTransientFailure: true,
           ),
-          retryOnTransientFailure: true,
-        ),
-      );
+        );
+      }
     } else if (_lastTunnelUp && !current.tunnelUp) {
       context.read<ConnectivityBloc>().add(const ConnectivityResetRequested());
     }
@@ -897,12 +899,19 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
               previous.loading != current.loading ||
               previous.connectionMode != current.connectionMode ||
               previous.splitTunnelSettings != current.splitTunnelSettings ||
-              previous.proxySettings != current.proxySettings,
+              previous.proxySettings != current.proxySettings ||
+              previous.connectivityCheckSettings.enabled !=
+                  current.connectivityCheckSettings.enabled,
           listener: (context, state) {
             final message = state.message;
             if (message != null && message.id != _lastSettingsMessageId) {
               _lastSettingsMessageId = message.id;
               _toast(message.text, error: message.error);
+            }
+            if (!state.connectivityCheckSettings.enabled) {
+              context.read<ConnectivityBloc>().add(
+                const ConnectivityResetRequested(),
+              );
             }
             _syncQuickSettings(context.read<ProfilesBloc>().state, state);
           },
@@ -1081,23 +1090,28 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                       ),
                       onUnavailablePrimaryTap: () =>
                           _handleMissingProfileTap(profilesState),
+                      connectivityCheckEnabled:
+                          settingsState.connectivityCheckSettings.enabled,
                       connectivityBadgeState: connectivityState.badgeState,
                       connectivityBadgeLabel: _connectivityBadgeLabel(
                         t,
                         connectivityState,
                       ),
                       connectivityCheckRunId: connectivityState.runId,
-                      onConnectivityTap: () =>
-                          context.read<ConnectivityBloc>().add(
-                            ConnectivityRunRequested(
-                              _connectivityPingRequest(
-                                settingsState,
-                                tunnelState,
-                                disableIpv6:
-                                    activeProfile?.disableIpv6 ?? false,
-                              ),
+                      onConnectivityTap: () {
+                        if (!settingsState.connectivityCheckSettings.enabled) {
+                          return;
+                        }
+                        context.read<ConnectivityBloc>().add(
+                          ConnectivityRunRequested(
+                            _connectivityPingRequest(
+                              settingsState,
+                              tunnelState,
+                              disableIpv6: activeProfile?.disableIpv6 ?? false,
                             ),
                           ),
+                        );
+                      },
                       colorScheme: Theme.of(context).colorScheme,
                       textTheme: Theme.of(context).textTheme,
                     ),
@@ -1147,10 +1161,12 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                               allowLanConnections: allowLan,
                             ),
                     proxyExposure: tunnelState.proxyExposure,
-                    onConnectivityCheckSettingsChanged: (settings) =>
-                        context.read<SettingsBloc>().add(
-                          SettingsConnectivityCheckSettingsChanged(settings),
-                        ),
+                    onConnectivityCheckSettingsChanged: (settings) {
+                      if (!mounted) return;
+                      context.read<SettingsBloc>().add(
+                        SettingsConnectivityCheckSettingsChanged(settings),
+                      );
+                    },
                     batteryOptimizationStatus:
                         settingsState.batteryOptimizationStatus,
                     batteryOptimizationBusy:
@@ -1205,6 +1221,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         bottomNavigationBar: NavigationBar(
           selectedIndex: navState.index,
           onDestinationSelected: (index) {
+            if (index != navState.index) {
+              FocusManager.instance.primaryFocus?.unfocus();
+            }
             context.read<HomeNavBloc>().add(HomeNavChanged(index));
             if (index == 1) _scheduleScrollLogsToEnd();
           },

@@ -683,13 +683,28 @@ class ProxyExposure {
 /// Global endpoint used by the connectivity badge for direct reachability checks.
 class ConnectivityCheckSettings {
   const ConnectivityCheckSettings({
+    this.enabled = defaultEnabled,
     this.url = defaultUrl,
     this.timeoutMs = defaultTimeoutMs,
   });
 
+  static const bool defaultEnabled = true;
   static const String defaultUrl = 'https://www.gstatic.com/generate_204';
   static const int defaultTimeoutMs = 5000;
 
+  static final RegExp _controlOrWhitespacePattern = RegExp(
+    r'[\x00-\x1f\x7f\s]',
+  );
+  static final RegExp _dnsLabelPattern = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
+  );
+  static final RegExp _tldPattern = RegExp(r'^[A-Za-z]{2,63}$');
+  static final RegExp _punycodeTldPattern = RegExp(
+    r'^xn--[A-Za-z0-9-]{2,59}$',
+    caseSensitive: false,
+  );
+
+  final bool enabled;
   final String url;
   final int timeoutMs;
 
@@ -704,7 +719,7 @@ class ConnectivityCheckSettings {
 
   static int? parseTimeoutMs(String text) {
     final trimmed = text.trim();
-    if (trimmed.isEmpty) return defaultTimeoutMs;
+    if (trimmed.isEmpty) return null;
     final value = int.tryParse(trimmed);
     if (value == null || value <= 0) return null;
     return value;
@@ -712,22 +727,121 @@ class ConnectivityCheckSettings {
 
   static String? validateUrl(String text, {AppLocalizations? l10n}) {
     final t = l10n ?? AppL10n.current;
-    final normalized = normalizeUrl(text);
-    final uri = Uri.tryParse(normalized);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty || _controlOrWhitespacePattern.hasMatch(trimmed)) {
+      return t.connectivityUrlInvalid;
+    }
+    final schemeSep = trimmed.indexOf('://');
+    if (schemeSep <= 0) {
+      return t.connectivityUrlInvalid;
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null ||
+        !uri.hasScheme ||
+        !uri.hasAuthority ||
+        uri.host.isEmpty) {
       return t.connectivityUrlInvalid;
     }
     final scheme = uri.scheme.toLowerCase();
     if (scheme != 'http' && scheme != 'https') {
       return t.connectivityUrlUnsupportedScheme;
     }
+
+    final afterScheme = trimmed.substring(schemeSep + 3);
+    final authorityEnd = afterScheme.indexOf(RegExp(r'[/?#]'));
+    final rawAuthority = authorityEnd >= 0
+        ? afterScheme.substring(0, authorityEnd)
+        : afterScheme;
+    if (rawAuthority.isEmpty || rawAuthority.contains('@')) {
+      return t.connectivityUrlInvalid;
+    }
+
+    final String rawHost;
+    final String? rawPort;
+    if (rawAuthority.startsWith('[')) {
+      final closeIdx = rawAuthority.indexOf(']');
+      if (closeIdx <= 1) {
+        return t.connectivityUrlInvalid;
+      }
+      rawHost = rawAuthority.substring(0, closeIdx + 1);
+      final rest = rawAuthority.substring(closeIdx + 1);
+      if (rest.isEmpty) {
+        rawPort = null;
+      } else if (rest.startsWith(':')) {
+        rawPort = rest.substring(1);
+      } else {
+        return t.connectivityUrlInvalid;
+      }
+    } else {
+      if (rawAuthority.contains('[') || rawAuthority.contains(']')) {
+        return t.connectivityUrlInvalid;
+      }
+      final colonIdx = rawAuthority.indexOf(':');
+      if (colonIdx >= 0) {
+        if (rawAuthority.indexOf(':', colonIdx + 1) >= 0) {
+          return t.connectivityUrlInvalid;
+        }
+        rawHost = rawAuthority.substring(0, colonIdx);
+        rawPort = rawAuthority.substring(colonIdx + 1);
+      } else {
+        rawHost = rawAuthority;
+        rawPort = null;
+      }
+    }
+
+    if (rawPort != null) {
+      if (!RegExp(r'^\d+$').hasMatch(rawPort)) {
+        return t.connectivityUrlInvalid;
+      }
+      final port = int.tryParse(rawPort);
+      if (port == null || port < 1 || port > 65535) {
+        return t.connectivityUrlInvalid;
+      }
+    }
+
+    if (!_isValidConnectivityHost(rawHost, uri.host)) {
+      return t.connectivityUrlInvalid;
+    }
     return null;
+  }
+
+  static bool _isValidConnectivityHost(
+    String rawAuthorityHost,
+    String parsedHost,
+  ) {
+    if (rawAuthorityHost.isEmpty || parsedHost.isEmpty) {
+      return false;
+    }
+    if (rawAuthorityHost.startsWith('[')) {
+      return parseIpv6Literal(rawAuthorityHost) != null &&
+          parseIpv6Literal(parsedHost) != null;
+    }
+    if (parseIpv4Literal(rawAuthorityHost) != null) {
+      return true;
+    }
+    if (rawAuthorityHost.length > 253) {
+      return false;
+    }
+    final labels = rawAuthorityHost.split('.');
+    if (labels.length < 2) {
+      return false;
+    }
+    for (final label in labels) {
+      if (!_dnsLabelPattern.hasMatch(label)) {
+        return false;
+      }
+    }
+    final tld = labels.last;
+    return _tldPattern.hasMatch(tld) || _punycodeTldPattern.hasMatch(tld);
   }
 
   static String? validateTimeoutMs(String text, {AppLocalizations? l10n}) {
     final t = l10n ?? AppL10n.current;
-    if (text.trim().isEmpty) return null;
-    final value = int.tryParse(text.trim());
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) {
+      return t.connectivityTimeoutPositive;
+    }
+    final value = int.tryParse(trimmed);
     if (value == null) {
       return t.connectivityTimeoutWholeNumber;
     }
@@ -737,22 +851,28 @@ class ConnectivityCheckSettings {
     return null;
   }
 
-  ConnectivityCheckSettings copyWith({String? url, int? timeoutMs}) {
+  ConnectivityCheckSettings copyWith({
+    bool? enabled,
+    String? url,
+    int? timeoutMs,
+  }) {
     return ConnectivityCheckSettings(
-      url: normalizeUrl(url ?? this.url),
-      timeoutMs: normalizeTimeoutMs(timeoutMs ?? this.timeoutMs),
+      enabled: enabled ?? this.enabled,
+      url: url ?? this.url,
+      timeoutMs: timeoutMs ?? this.timeoutMs,
     );
   }
 
   @override
   bool operator ==(Object other) {
     return other is ConnectivityCheckSettings &&
+        enabled == other.enabled &&
         url == other.url &&
         timeoutMs == other.timeoutMs;
   }
 
   @override
-  int get hashCode => Object.hash(url, timeoutMs);
+  int get hashCode => Object.hash(enabled, url, timeoutMs);
 }
 
 /// One launchable app row from [VpnClient.listVpnCandidateApps].
