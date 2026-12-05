@@ -808,15 +808,6 @@ class _SettingsPanelState extends State<SettingsPanel> {
       );
     }
     children.add(
-      Padding(
-        padding: _kCardContentPadding,
-        child: _cardText(
-          t.aboutText,
-          color: widget.colorScheme.onSurfaceVariant,
-        ),
-      ),
-    );
-    children.add(
       ListTile(
         key: const Key('settings_about_telegram_tile'),
         contentPadding: _kCardTilePadding,
@@ -881,6 +872,15 @@ class _SettingsPanelState extends State<SettingsPanel> {
               ],
             ),
           ],
+        ),
+      ),
+    );
+    children.add(
+      Padding(
+        padding: _kCardContentPadding,
+        child: _cardText(
+          t.aboutText,
+          color: widget.colorScheme.onSurfaceVariant,
         ),
       ),
     );
