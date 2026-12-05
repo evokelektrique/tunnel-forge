@@ -74,4 +74,14 @@ class AppUpdateInstallerTest {
         assertFalse(AppUpdateInstaller.verifyFileSha256(file, "0".repeat(64)))
         assertFalse(AppUpdateInstaller.verifyFileSha256(file, "not-hex"))
     }
+
+    @Test
+    fun `treats pending install timestamp as fresh only within window`() {
+        val now = 1_000_000L
+        assertTrue(AppUpdateInstaller.isPendingInstallFresh(now - 5_000L, now))
+        assertTrue(AppUpdateInstaller.isPendingInstallFresh(now, now))
+        assertFalse(AppUpdateInstaller.isPendingInstallFresh(0L, now))
+        assertFalse(AppUpdateInstaller.isPendingInstallFresh(now - 11L * 60L * 1000L, now))
+        assertFalse(AppUpdateInstaller.isPendingInstallFresh(now + 1_000L, now))
+    }
 }

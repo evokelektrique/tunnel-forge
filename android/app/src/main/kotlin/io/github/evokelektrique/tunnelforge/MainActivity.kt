@@ -195,16 +195,20 @@ class MainActivity : FlutterActivity() {
                                 return@setMethodCallHandler
                             }
                             try {
-                                result.success(AppUpdateInstaller.installApk(this, fileName))
-                            } catch (e: ActivityNotFoundException) {
-                                AppLog.w(TAG, "installApk no installer activity: ${e.message}")
-                                result.error("no_installer", e.message, null)
-                            } catch (e: SecurityException) {
-                                AppLog.w(TAG, "installApk security error: ${e.message}")
-                                result.error("install_security", e.message, null)
-                            } catch (e: Exception) {
-                                AppLog.w(TAG, "installApk failed: ${e.message}")
-                                result.error("install_failed", e.message, null)
+                                appUpdateExecutor.execute {
+                                    try {
+                                        val ok = AppUpdateInstaller.installApk(applicationContext, fileName)
+                                        mainHandler.post { result.success(ok) }
+                                    } catch (e: SecurityException) {
+                                        AppLog.w(TAG, "installApk security error: ${e.message}")
+                                        mainHandler.post { result.error("install_security", e.message, null) }
+                                    } catch (e: Exception) {
+                                        AppLog.w(TAG, "installApk failed: ${e.message}")
+                                        mainHandler.post { result.error("install_failed", e.message, null) }
+                                    }
+                                }
+                            } catch (e: RejectedExecutionException) {
+                                result.error("update_executor_unavailable", e.message, null)
                             }
                         }
                         AppUpdateContract.GET_DEBUG_SELF_APK_INFO -> {

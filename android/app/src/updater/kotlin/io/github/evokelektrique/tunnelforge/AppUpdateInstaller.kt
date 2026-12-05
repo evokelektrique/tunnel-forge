@@ -1,9 +1,18 @@
 package io.github.evokelektrique.tunnelforge
 
+import android.Manifest
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
-import androidx.core.content.FileProvider
+import android.content.pm.PackageInstaller
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
+import androidx.core.content.edit
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -25,9 +34,16 @@ internal data class DebugSelfApkInfo(
 
 internal object AppUpdateInstaller {
     const val UPDATER_ENABLED = true
+    const val ACTION_INSTALL_STATUS =
+        "io.github.evokelektrique.tunnelforge.action.APP_UPDATE_INSTALL_STATUS"
 
     private const val TAG = "AppUpdateInstaller"
     private const val UPDATES_DIR_NAME = "updates"
+    private const val UPDATE_PREFS_NAME = "tunnel_forge_app_update"
+    private const val KEY_PENDING_INSTALL_AT_MS = "pending_install_at_ms"
+    private const val PENDING_INSTALL_TTL_MS = 10L * 60L * 1000L
+    private const val UPDATE_NOTIFICATION_CHANNEL_ID = "tunnel_forge_updates"
+    private const val UPDATE_NOTIFICATION_ID = 7601
     private const val DEBUG_TEST_FILE_NAME = "tunnel-forge-update-test.apk"
     private const val BUFFER_SIZE = 64 * 1024
     private const val CONNECT_TIMEOUT_MS = 15_000
@@ -244,15 +260,111 @@ internal object AppUpdateInstaller {
         val updatesDir = File(context.cacheDir, UPDATES_DIR_NAME)
         val apkFile = resolveSafeUpdateFile(updatesDir, fileName) ?: return false
         if (!apkFile.isFile) return false
-        val authority = "${context.packageName}.update_file_provider"
-        val contentUri = FileProvider.getUriForFile(context, authority, apkFile)
-        val intent =
-            Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(contentUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
+        val appContext = context.applicationContext ?: context
+        val installer = appContext.packageManager.packageInstaller
+        val params =
+            PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL).apply {
+                // Installer rejects any staged APK whose package differs from this app.
+                setAppPackageName(appContext.packageName)
+                setSize(apkFile.length())
             }
-        context.startActivity(intent)
+        val sessionId = installer.createSession(params)
+        try {
+            installer.openSession(sessionId).use { session ->
+                FileInputStream(apkFile).use { input ->
+                    session.openWrite("base.apk", 0, apkFile.length()).use { output ->
+                        input.copyTo(output, BUFFER_SIZE)
+                        session.fsync(output)
+                    }
+                }
+                markPendingUpdateInstall(appContext)
+                // Mutable so the system can attach EXTRA_STATUS; explicit target keeps it private.
+                val statusIntent =
+                    PendingIntent.getBroadcast(
+                        appContext,
+                        sessionId,
+                        Intent(appContext, AppUpdateInstallReceiver::class.java).setAction(ACTION_INSTALL_STATUS),
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                    )
+                session.commit(statusIntent.intentSender)
+            }
+        } catch (e: Exception) {
+            clearPendingUpdateInstall(appContext)
+            runCatching { installer.abandonSession(sessionId) }
+            throw e
+        }
         return true
+    }
+
+    internal fun isPendingInstallFresh(requestedAtMs: Long, nowMs: Long): Boolean =
+        requestedAtMs > 0L && (nowMs - requestedAtMs) in 0L..PENDING_INSTALL_TTL_MS
+
+    internal fun clearPendingUpdateInstall(context: Context) {
+        val appContext = context.applicationContext ?: context
+        appContext.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) {
+            remove(KEY_PENDING_INSTALL_AT_MS)
+        }
+    }
+
+    internal fun onInstallCompleted(context: Context) {
+        val appContext = context.applicationContext ?: context
+        if (!consumePendingUpdateInstall(appContext)) return
+        cleanupCachedUpdates(appContext)
+        postInstallSuccessNotification(appContext)
+    }
+
+    private fun markPendingUpdateInstall(context: Context) {
+        context.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE).edit(commit = true) {
+            putLong(KEY_PENDING_INSTALL_AT_MS, System.currentTimeMillis())
+        }
+    }
+
+    private fun consumePendingUpdateInstall(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+        val requestedAtMs = prefs.getLong(KEY_PENDING_INSTALL_AT_MS, 0L)
+        if (requestedAtMs == 0L) return false
+        prefs.edit(commit = true) { remove(KEY_PENDING_INSTALL_AT_MS) }
+        return isPendingInstallFresh(requestedAtMs, System.currentTimeMillis())
+    }
+
+    private fun postInstallSuccessNotification(context: Context) {
+        val resContext = AppLocaleSupport.localizedContext(context)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(resContext, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val nm = resContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        nm.createNotificationChannel(
+            NotificationChannel(
+                UPDATE_NOTIFICATION_CHANNEL_ID,
+                resContext.getString(R.string.app_update_notification_channel_name),
+                NotificationManager.IMPORTANCE_DEFAULT,
+            ),
+        )
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        val pendingIntent =
+            PendingIntent.getActivity(
+                context,
+                UPDATE_NOTIFICATION_ID,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        val notification =
+            NotificationCompat.Builder(resContext, UPDATE_NOTIFICATION_CHANNEL_ID)
+                .setContentTitle(resContext.getString(R.string.app_update_notification_installed_title))
+                .setContentText(resContext.getString(R.string.app_update_notification_installed_body))
+                .setSmallIcon(R.drawable.ic_qs_tunnel)
+                .setContentIntent(pendingIntent)
+                .setAutoCancel(true)
+                .setCategory(NotificationCompat.CATEGORY_STATUS)
+                .build()
+        try {
+            nm.notify(UPDATE_NOTIFICATION_ID, notification)
+        } catch (_: SecurityException) {
+            // Permission may be revoked concurrently on Android 13+.
+        }
     }
 
     fun getDebugSelfApkInfo(context: Context): DebugSelfApkInfo? {

@@ -99,4 +99,8 @@
     <string name="subscription_notification_applying">در حال اعمال پروفایل‌ها (%1$d/%2$d)…</string>
     <string name="subscription_notification_updated_title">%1$s به‌روزرسانی شد</string>
     <string name="subscription_notification_summary">%1$d واردشده، %2$d به‌روزرسانی‌شده، %3$d حذف‌شده</string>
+
+    <string name="app_update_notification_channel_name">به‌روزرسانی‌های برنامه</string>
+    <string name="app_update_notification_installed_title">TunnelForge به‌روزرسانی شد</string>
+    <string name="app_update_notification_installed_body">برای باز کردن برنامه ضربه بزنید.</string>
 </resources>

@@ -107,4 +107,8 @@
     <string name="subscription_notification_applying">Applying profiles (%1$d/%2$d)…</string>
     <string name="subscription_notification_updated_title">%1$s updated</string>
     <string name="subscription_notification_summary" tools:ignore="PluralsCandidate">%1$d imported, %2$d updated, %3$d removed</string>
+
+    <string name="app_update_notification_channel_name">App updates</string>
+    <string name="app_update_notification_installed_title">TunnelForge updated</string>
+    <string name="app_update_notification_installed_body">Tap to open the app.</string>
 </resources>

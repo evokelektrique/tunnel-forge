@@ -370,9 +370,6 @@ configure<ApplicationExtension> {
         getByName("main") {
             jniLibs.directories.add(androidGoJniLibsDir.get().asFile.absolutePath)
             kotlin.directories.add(if (disableUpdater) "src/fdroid/kotlin" else "src/updater/kotlin")
-            if (!disableUpdater) {
-                res.directories.add("src/updater/res")
-            }
         }
         if (disableUpdater) {
             getByName("release").manifest.srcFile("src/fdroid/AndroidManifest.xml")
