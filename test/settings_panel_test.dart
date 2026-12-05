@@ -7,7 +7,15 @@ import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.d
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 
 void main() {
-  Finder settingsScrollView() => find.byType(Scrollable).first;
+  Finder settingsScrollView() => find.byWidgetPredicate(
+    (widget) =>
+        widget is Scrollable && widget.axisDirection == AxisDirection.down,
+  );
+
+  Future<void> openTab(WidgetTester tester, Key tabKey) async {
+    await tester.tap(find.byKey(tabKey));
+    await tester.pumpAndSettle();
+  }
 
   Widget buildPanel({
     required ProxySettings proxySettings,
@@ -70,6 +78,7 @@ void main() {
         },
       ),
     );
+    await openTab(tester, const Key('settings_tab_connection'));
 
     final httpField = find.byKey(const Key('proxy_http_port_field'));
     await tester.enterText(httpField, '80');
@@ -137,6 +146,7 @@ void main() {
         },
       ),
     );
+    await openTab(tester, const Key('settings_tab_connection'));
 
     await tester.enterText(
       find.byKey(const Key('proxy_http_port_field')),
@@ -182,6 +192,7 @@ void main() {
           },
         ),
       );
+      await openTab(tester, const Key('settings_tab_connection'));
 
       final httpField = find.byKey(const Key('proxy_http_port_field'));
       await tester.enterText(httpField, '19090');
@@ -228,6 +239,7 @@ void main() {
         },
       ),
     );
+    await openTab(tester, const Key('settings_tab_connection'));
 
     await tester.enterText(
       find.byKey(const Key('proxy_http_port_field')),
@@ -264,6 +276,7 @@ void main() {
         },
       ),
     );
+    await openTab(tester, const Key('settings_tab_connection'));
 
     final httpField = find.byKey(const Key('proxy_http_port_field'));
     await tester.enterText(httpField, '18082');
@@ -298,6 +311,7 @@ void main() {
         },
       ),
     );
+    await openTab(tester, const Key('settings_tab_about'));
 
     await tester.scrollUntilVisible(
       find.byKey(const Key('settings_update_refresh_button')),
@@ -342,6 +356,7 @@ void main() {
           },
         ),
       );
+      await openTab(tester, const Key('settings_tab_connection'));
 
       final timeoutField = find.byKey(const Key('connectivity_timeout_field'));
       final urlField = find.byKey(const Key('connectivity_url_field'));
@@ -398,6 +413,170 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       expect(emitted, hasLength(3));
       expect(emitted.last.timeoutMs, 4500);
+    },
+  );
+
+  testWidgets(
+    'defaults to General tab, renders flat options without group cards, and switches tabs by tap or content swipe only',
+    (tester) async {
+      await tester.pumpWidget(buildPanel(proxySettings: const ProxySettings()));
+
+      // Default tab is General; options from other tabs are not shown.
+      expect(find.byType(Card), findsNothing);
+      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+      expect(find.byKey(const Key('proxy_http_port_field')), findsNothing);
+      expect(
+        find.byKey(const Key('settings_update_refresh_button')),
+        findsNothing,
+      );
+
+      // Swiping horizontally on the top TabBar itself does not switch tabs.
+      await tester.fling(
+        find.byKey(const Key('settings_tab_bar')),
+        const Offset(-300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+
+      // Swiping horizontally on the content area switches General -> Connection -> About.
+      await tester.fling(
+        find.byKey(const Key('settings_tab_view')),
+        const Offset(-300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+      expect(find.byKey(const Key('settings_language_tile')), findsNothing);
+
+      await tester.fling(
+        find.text('Connection mode'),
+        const Offset(-300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('proxy_http_port_field')), findsNothing);
+
+      // Swiping right returns to Connection, and tapping General switches back.
+      await tester.fling(
+        find.byKey(const Key('settings_tab_view')),
+        const Offset(300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+
+      await openTab(tester, const Key('settings_tab_general'));
+      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'text field focus and horizontal drags suppress tab swiping while tab tap unfocuses and commits',
+    (tester) async {
+      final emitted = <ConnectivityCheckSettings>[];
+      var current = const ConnectivityCheckSettings();
+
+      await tester.pumpWidget(
+        StatefulBuilder(
+          builder: (context, setState) {
+            return buildPanel(
+              proxySettings: const ProxySettings(),
+              connectivityCheckSettings: current,
+              onConnectivityCheckSettingsChanged: (next) {
+                emitted.add(next);
+                current = next;
+                setState(() {});
+              },
+            );
+          },
+        ),
+      );
+      await openTab(tester, const Key('settings_tab_connection'));
+
+      final urlField = find.byKey(const Key('connectivity_url_field'));
+      await tester.scrollUntilVisible(
+        urlField,
+        250,
+        scrollable: settingsScrollView(),
+      );
+      await tester.ensureVisible(urlField);
+      await tester.pump();
+
+      // Horizontal drag starting on unfocused text field must not switch tabs.
+      await tester.fling(urlField, const Offset(-300, 0), 1000);
+      await tester.pumpAndSettle();
+      expect(urlField, findsOneWidget);
+
+      // Focusing and editing text suppresses content-area tab swipes.
+      await tester.tap(urlField);
+      await tester.pump();
+      await tester.enterText(urlField, 'https://example.com/probe');
+      await tester.pump();
+
+      await tester.fling(
+        find.byKey(const Key('settings_tab_view')),
+        const Offset(-300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+      expect(urlField, findsOneWidget);
+      expect(emitted, isEmpty);
+
+      // Tapping a top tab button switches tabs and commits valid pending edits.
+      await openTab(tester, const Key('settings_tab_about'));
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
+      expect(emitted, hasLength(1));
+      expect(emitted.last.url, 'https://example.com/probe');
+    },
+  );
+
+  testWidgets(
+    'scrolled Connection tab keeps vertical scroll position and zero field horizontal offset when swiping back from About',
+    (tester) async {
+      await tester.pumpWidget(buildPanel(proxySettings: const ProxySettings()));
+      await openTab(tester, const Key('settings_tab_connection'));
+
+      final urlField = find.byKey(const Key('connectivity_url_field'));
+      await tester.scrollUntilVisible(
+        urlField,
+        250,
+        scrollable: settingsScrollView(),
+      );
+      await tester.ensureVisible(urlField);
+      await tester.pumpAndSettle();
+
+      final listScrollable = tester.state<ScrollableState>(
+        settingsScrollView(),
+      );
+      final scrolledPixels = listScrollable.position.pixels;
+      expect(scrolledPixels, greaterThan(0));
+
+      await openTab(tester, const Key('settings_tab_about'));
+
+      await tester.fling(
+        find.byKey(const Key('settings_tab_view')),
+        const Offset(300, 0),
+        1000,
+      );
+      await tester.pumpAndSettle();
+
+      expect(urlField, findsOneWidget);
+      expect(
+        tester.state<ScrollableState>(settingsScrollView()).position.pixels,
+        scrolledPixels,
+      );
+      final editableScrollable = tester.state<ScrollableState>(
+        find.descendant(of: urlField, matching: find.byType(Scrollable)),
+      );
+      expect(editableScrollable.position.pixels, 0.0);
     },
   );
 }

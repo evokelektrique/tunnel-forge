@@ -13,7 +13,7 @@ import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 typedef ProxyPortAvailabilityChecker =
     Future<bool?> Function(int port, {required bool allowLan});
 
-/// Theme mode, connection mode, split tunneling, and global local-proxy settings.
+/// Tabbed application settings (General, Connection, About).
 class SettingsPanel extends StatefulWidget {
   const SettingsPanel({
     super.key,
@@ -101,9 +101,8 @@ class SettingsPanel extends StatefulWidget {
   State<SettingsPanel> createState() => _SettingsPanelState();
 }
 
-class _SettingsPanelState extends State<SettingsPanel> {
-  static const double _kSectionGap = 24;
-  static const double _kSectionHeaderGap = 8;
+class _SettingsPanelState extends State<SettingsPanel>
+    with SingleTickerProviderStateMixin {
   static const EdgeInsets _kCardTilePadding = EdgeInsets.fromLTRB(
     16,
     12,
@@ -120,10 +119,13 @@ class _SettingsPanelState extends State<SettingsPanel> {
   static const Duration _kPortCheckDebounce = Duration(milliseconds: 500);
   static const Duration _kPortCheckTimeout = Duration(seconds: 3);
 
+  late final TabController _tabController;
   late final _ProxyPortSlot _httpPortSlot;
   late final _ProxyPortSlot _socksPortSlot;
   late final TextEditingController _proxyAuthUsernameController;
   late final TextEditingController _proxyAuthPasswordController;
+  late final FocusNode _proxyAuthUsernameFocusNode;
+  late final FocusNode _proxyAuthPasswordFocusNode;
   late final TextEditingController _connectivityUrlController;
   late final TextEditingController _connectivityTimeoutController;
   late final FocusNode _connectivityUrlFocusNode;
@@ -132,6 +134,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
   late final TextEditingController _ipCheckTimeoutController;
   late final FocusNode _ipCheckUrlFocusNode;
   late final FocusNode _ipCheckTimeoutFocusNode;
+  late final List<FocusNode> _textInputFocusNodes;
+  bool _anyTextInputFocused = false;
   bool _obscureProxyPassword = true;
   String? _connectivityUrlError;
   String? _connectivityTimeoutError;
@@ -141,6 +145,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
   @override
   void initState() {
     super.initState();
+    _tabController = TabController(length: 3, vsync: this);
     _httpPortSlot = _ProxyPortSlot(
       initialPort: widget.proxySettings.httpPort,
       onBlur: () => _handlePortFieldBlur(_httpPortSlot),
@@ -156,6 +161,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
     _proxyAuthPasswordController = TextEditingController(
       text: widget.proxySettings.authPassword,
     );
+    _proxyAuthUsernameFocusNode = FocusNode();
+    _proxyAuthPasswordFocusNode = FocusNode();
     _connectivityUrlController = TextEditingController(
       text: widget.connectivityCheckSettings.url,
     );
@@ -176,6 +183,19 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ..addListener(_handleIpCheckUrlFocusChanged);
     _ipCheckTimeoutFocusNode = FocusNode()
       ..addListener(_handleIpCheckTimeoutFocusChanged);
+    _textInputFocusNodes = [
+      _httpPortSlot.focusNode,
+      _socksPortSlot.focusNode,
+      _proxyAuthUsernameFocusNode,
+      _proxyAuthPasswordFocusNode,
+      _connectivityUrlFocusNode,
+      _connectivityTimeoutFocusNode,
+      _ipCheckUrlFocusNode,
+      _ipCheckTimeoutFocusNode,
+    ];
+    for (final node in _textInputFocusNodes) {
+      node.addListener(_handleAnyTextInputFocusChanged);
+    }
   }
 
   @override
@@ -281,6 +301,12 @@ class _SettingsPanelState extends State<SettingsPanel> {
   void dispose() {
     _commitConnectivitySettingsIfValid();
     _commitIpCheckSettingsIfValid();
+    for (final node in _textInputFocusNodes) {
+      node.removeListener(_handleAnyTextInputFocusChanged);
+    }
+    _tabController.dispose();
+    _proxyAuthUsernameFocusNode.dispose();
+    _proxyAuthPasswordFocusNode.dispose();
     _connectivityUrlFocusNode
       ..removeListener(_handleConnectivityUrlFocusChanged)
       ..dispose();
@@ -302,6 +328,12 @@ class _SettingsPanelState extends State<SettingsPanel> {
     _ipCheckUrlController.dispose();
     _ipCheckTimeoutController.dispose();
     super.dispose();
+  }
+
+  void _handleAnyTextInputFocusChanged() {
+    final focused = _textInputFocusNodes.any((node) => node.hasFocus);
+    if (focused == _anyTextInputFocused || !mounted) return;
+    setState(() => _anyTextInputFocused = focused);
   }
 
   @override
@@ -347,31 +379,58 @@ class _SettingsPanelState extends State<SettingsPanel> {
       _ => t.lanDisabled,
     };
 
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 24),
+    return Column(
       children: [
-        _sectionTitle(t.general),
-        const SizedBox(height: _kSectionHeaderGap),
-        _buildGeneralGroup(t, languageSummary),
-        const SizedBox(height: _kSectionGap),
-        _sectionTitle(t.connection),
-        const SizedBox(height: _kSectionHeaderGap),
-        _buildConnectionGroup(
-          t,
-          proxyMode: proxyMode,
-          splitTunnelSettings: splitTunnelSettings,
-          isInclusive: isInclusive,
-          activePackagesEmpty: activePackagesEmpty,
-          splitTunnelSubtitle: splitTunnelSubtitle,
-          proxyDisplayHosts: proxyDisplayHosts,
-          proxyHttpPort: proxyHttpPort,
-          proxySocksPort: proxySocksPort,
-          proxyEndpointStatus: proxyEndpointStatus,
+        TabBar(
+          key: const Key('settings_tab_bar'),
+          controller: _tabController,
+          onTap: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+          tabs: [
+            Tab(
+              key: const Key('settings_tab_general'),
+              icon: const Icon(Icons.tune_outlined),
+              text: t.general,
+            ),
+            Tab(
+              key: const Key('settings_tab_connection'),
+              icon: const Icon(Icons.settings_ethernet_rounded),
+              text: t.connection,
+            ),
+            Tab(
+              key: const Key('settings_tab_about'),
+              icon: const Icon(Icons.info_outline),
+              text: t.about,
+            ),
+          ],
         ),
-        const SizedBox(height: _kSectionGap),
-        _sectionTitle(t.about),
-        const SizedBox(height: _kSectionHeaderGap),
-        _buildAboutGroup(t),
+        Expanded(
+          child: TabBarView(
+            key: const Key('settings_tab_view'),
+            controller: _tabController,
+            // Lock horizontal tab swipes while any text field is focused or selecting text.
+            physics: _anyTextInputFocused
+                ? const NeverScrollableScrollPhysics()
+                : null,
+            children: [
+              _KeepAliveTabPage(child: _buildGeneralTab(t, languageSummary)),
+              _KeepAliveTabPage(
+                child: _buildConnectionTab(
+                  t,
+                  proxyMode: proxyMode,
+                  splitTunnelSettings: splitTunnelSettings,
+                  isInclusive: isInclusive,
+                  activePackagesEmpty: activePackagesEmpty,
+                  splitTunnelSubtitle: splitTunnelSubtitle,
+                  proxyDisplayHosts: proxyDisplayHosts,
+                  proxyHttpPort: proxyHttpPort,
+                  proxySocksPort: proxySocksPort,
+                  proxyEndpointStatus: proxyEndpointStatus,
+                ),
+              ),
+              _KeepAliveTabPage(child: _buildAboutTab(t)),
+            ],
+          ),
+        ),
       ],
     );
   }
@@ -379,7 +438,7 @@ class _SettingsPanelState extends State<SettingsPanel> {
   String _formatProxyHostPort(String host, int port) =>
       formatHostPort(host, port);
 
-  Widget _buildGeneralGroup(AppLocalizations t, String languageSummary) {
+  Widget _buildGeneralTab(AppLocalizations t, String languageSummary) {
     final children = <Widget>[
       ListTile(
         key: const Key('settings_language_tile'),
@@ -492,10 +551,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
         ),
       ),
     );
-    return _groupCard(children);
+    return _buildTabList(items: children);
   }
 
-  Widget _buildConnectionGroup(
+  Widget _buildConnectionTab(
     AppLocalizations t, {
     required bool proxyMode,
     required SplitTunnelSettings splitTunnelSettings,
@@ -694,36 +753,44 @@ class _SettingsPanelState extends State<SettingsPanel> {
             ),
             if (widget.proxySettings.authEnabled) ...[
               const SizedBox(height: 12),
-              TextFormField(
-                key: const Key('proxy_auth_username_field'),
-                controller: _proxyAuthUsernameController,
-                enabled: !widget.routingLocked,
-                decoration: InputDecoration(labelText: t.proxyAuthUsername),
-                onChanged: (value) => widget.onProxySettingsChanged(
-                  widget.proxySettings.copyWith(authUsername: value),
+              _guardTextFieldFromTabSwipe(
+                focusNode: _proxyAuthUsernameFocusNode,
+                child: TextFormField(
+                  key: const Key('proxy_auth_username_field'),
+                  controller: _proxyAuthUsernameController,
+                  focusNode: _proxyAuthUsernameFocusNode,
+                  enabled: !widget.routingLocked,
+                  decoration: InputDecoration(labelText: t.proxyAuthUsername),
+                  onChanged: (value) => widget.onProxySettingsChanged(
+                    widget.proxySettings.copyWith(authUsername: value),
+                  ),
                 ),
               ),
               const SizedBox(height: 12),
-              TextFormField(
-                key: const Key('proxy_auth_password_field'),
-                controller: _proxyAuthPasswordController,
-                enabled: !widget.routingLocked,
-                obscureText: _obscureProxyPassword,
-                decoration: InputDecoration(
-                  labelText: t.proxyAuthPassword,
-                  suffixIcon: IconButton(
-                    icon: Icon(
-                      _obscureProxyPassword
-                          ? Icons.visibility
-                          : Icons.visibility_off,
-                    ),
-                    onPressed: () => setState(
-                      () => _obscureProxyPassword = !_obscureProxyPassword,
+              _guardTextFieldFromTabSwipe(
+                focusNode: _proxyAuthPasswordFocusNode,
+                child: TextFormField(
+                  key: const Key('proxy_auth_password_field'),
+                  controller: _proxyAuthPasswordController,
+                  focusNode: _proxyAuthPasswordFocusNode,
+                  enabled: !widget.routingLocked,
+                  obscureText: _obscureProxyPassword,
+                  decoration: InputDecoration(
+                    labelText: t.proxyAuthPassword,
+                    suffixIcon: IconButton(
+                      icon: Icon(
+                        _obscureProxyPassword
+                            ? Icons.visibility
+                            : Icons.visibility_off,
+                      ),
+                      onPressed: () => setState(
+                        () => _obscureProxyPassword = !_obscureProxyPassword,
+                      ),
                     ),
                   ),
-                ),
-                onChanged: (value) => widget.onProxySettingsChanged(
-                  widget.proxySettings.copyWith(authPassword: value),
+                  onChanged: (value) => widget.onProxySettingsChanged(
+                    widget.proxySettings.copyWith(authPassword: value),
+                  ),
                 ),
               ),
               if (!widget.proxySettings.hasCompleteAuthCredentials) ...[
@@ -771,65 +838,73 @@ class _SettingsPanelState extends State<SettingsPanel> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TextFormField(
-                    key: const Key('connectivity_url_field'),
-                    controller: _connectivityUrlController,
+                  _guardTextFieldFromTabSwipe(
                     focusNode: _connectivityUrlFocusNode,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.done,
-                    decoration: InputDecoration(
-                      labelText: t.connectivityUrl,
-                      hintText: ConnectivityCheckSettings.defaultUrl,
-                      errorText: _connectivityUrlError,
-                      errorMaxLines: 2,
+                    child: TextFormField(
+                      key: const Key('connectivity_url_field'),
+                      controller: _connectivityUrlController,
+                      focusNode: _connectivityUrlFocusNode,
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.done,
+                      decoration: InputDecoration(
+                        labelText: t.connectivityUrl,
+                        hintText: ConnectivityCheckSettings.defaultUrl,
+                        errorText: _connectivityUrlError,
+                        errorMaxLines: 2,
+                      ),
+                      onChanged: (value) {
+                        final error = ConnectivityCheckSettings.validateUrl(
+                          value,
+                          l10n: t,
+                        );
+                        if (_connectivityUrlError != error) {
+                          setState(() => _connectivityUrlError = error);
+                        }
+                      },
+                      onEditingComplete: () {
+                        if (_connectivityUrlFocusNode.hasFocus) {
+                          _connectivityUrlFocusNode.unfocus();
+                        } else {
+                          _commitConnectivitySettingsIfValid();
+                        }
+                      },
                     ),
-                    onChanged: (value) {
-                      final error = ConnectivityCheckSettings.validateUrl(
-                        value,
-                        l10n: t,
-                      );
-                      if (_connectivityUrlError != error) {
-                        setState(() => _connectivityUrlError = error);
-                      }
-                    },
-                    onEditingComplete: () {
-                      if (_connectivityUrlFocusNode.hasFocus) {
-                        _connectivityUrlFocusNode.unfocus();
-                      } else {
-                        _commitConnectivitySettingsIfValid();
-                      }
-                    },
                   ),
                   const SizedBox(height: 14),
-                  TextFormField(
-                    key: const Key('connectivity_timeout_field'),
-                    controller: _connectivityTimeoutController,
+                  _guardTextFieldFromTabSwipe(
                     focusNode: _connectivityTimeoutFocusNode,
-                    keyboardType: TextInputType.number,
-                    textInputAction: TextInputAction.done,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    decoration: InputDecoration(
-                      labelText: t.connectivityTimeout,
-                      hintText: '${ConnectivityCheckSettings.defaultTimeoutMs}',
-                      errorText: _connectivityTimeoutError,
-                      errorMaxLines: 2,
+                    child: TextFormField(
+                      key: const Key('connectivity_timeout_field'),
+                      controller: _connectivityTimeoutController,
+                      focusNode: _connectivityTimeoutFocusNode,
+                      keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.done,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: InputDecoration(
+                        labelText: t.connectivityTimeout,
+                        hintText:
+                            '${ConnectivityCheckSettings.defaultTimeoutMs}',
+                        errorText: _connectivityTimeoutError,
+                        errorMaxLines: 2,
+                      ),
+                      onChanged: (value) {
+                        final error =
+                            ConnectivityCheckSettings.validateTimeoutMs(
+                              value,
+                              l10n: t,
+                            );
+                        if (_connectivityTimeoutError != error) {
+                          setState(() => _connectivityTimeoutError = error);
+                        }
+                      },
+                      onEditingComplete: () {
+                        if (_connectivityTimeoutFocusNode.hasFocus) {
+                          _connectivityTimeoutFocusNode.unfocus();
+                        } else {
+                          _commitConnectivitySettingsIfValid();
+                        }
+                      },
                     ),
-                    onChanged: (value) {
-                      final error = ConnectivityCheckSettings.validateTimeoutMs(
-                        value,
-                        l10n: t,
-                      );
-                      if (_connectivityTimeoutError != error) {
-                        setState(() => _connectivityTimeoutError = error);
-                      }
-                    },
-                    onEditingComplete: () {
-                      if (_connectivityTimeoutFocusNode.hasFocus) {
-                        _connectivityTimeoutFocusNode.unfocus();
-                      } else {
-                        _commitConnectivitySettingsIfValid();
-                      }
-                    },
                   ),
                   _cardText(
                     t.timeoutHelp,
@@ -866,62 +941,71 @@ class _SettingsPanelState extends State<SettingsPanel> {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  TextFormField(
-                    key: const Key('ip_check_url_field'),
-                    controller: _ipCheckUrlController,
+                  _guardTextFieldFromTabSwipe(
                     focusNode: _ipCheckUrlFocusNode,
-                    keyboardType: TextInputType.url,
-                    textInputAction: TextInputAction.done,
-                    decoration: InputDecoration(
-                      labelText: t.ipCheckUrl,
-                      hintText: IpCheckSettings.defaultUrl,
-                      errorText: _ipCheckUrlError,
-                      errorMaxLines: 2,
+                    child: TextFormField(
+                      key: const Key('ip_check_url_field'),
+                      controller: _ipCheckUrlController,
+                      focusNode: _ipCheckUrlFocusNode,
+                      keyboardType: TextInputType.url,
+                      textInputAction: TextInputAction.done,
+                      decoration: InputDecoration(
+                        labelText: t.ipCheckUrl,
+                        hintText: IpCheckSettings.defaultUrl,
+                        errorText: _ipCheckUrlError,
+                        errorMaxLines: 2,
+                      ),
+                      onChanged: (value) {
+                        final error = IpCheckSettings.validateUrl(
+                          value,
+                          l10n: t,
+                        );
+                        if (_ipCheckUrlError != error) {
+                          setState(() => _ipCheckUrlError = error);
+                        }
+                      },
+                      onEditingComplete: () {
+                        if (_ipCheckUrlFocusNode.hasFocus) {
+                          _ipCheckUrlFocusNode.unfocus();
+                        } else {
+                          _commitIpCheckSettingsIfValid();
+                        }
+                      },
                     ),
-                    onChanged: (value) {
-                      final error = IpCheckSettings.validateUrl(value, l10n: t);
-                      if (_ipCheckUrlError != error) {
-                        setState(() => _ipCheckUrlError = error);
-                      }
-                    },
-                    onEditingComplete: () {
-                      if (_ipCheckUrlFocusNode.hasFocus) {
-                        _ipCheckUrlFocusNode.unfocus();
-                      } else {
-                        _commitIpCheckSettingsIfValid();
-                      }
-                    },
                   ),
                   const SizedBox(height: 14),
-                  TextFormField(
-                    key: const Key('ip_check_timeout_field'),
-                    controller: _ipCheckTimeoutController,
+                  _guardTextFieldFromTabSwipe(
                     focusNode: _ipCheckTimeoutFocusNode,
-                    keyboardType: TextInputType.number,
-                    textInputAction: TextInputAction.done,
-                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
-                    decoration: InputDecoration(
-                      labelText: t.ipCheckTimeout,
-                      hintText: '${IpCheckSettings.defaultTimeoutMs}',
-                      errorText: _ipCheckTimeoutError,
-                      errorMaxLines: 2,
+                    child: TextFormField(
+                      key: const Key('ip_check_timeout_field'),
+                      controller: _ipCheckTimeoutController,
+                      focusNode: _ipCheckTimeoutFocusNode,
+                      keyboardType: TextInputType.number,
+                      textInputAction: TextInputAction.done,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: InputDecoration(
+                        labelText: t.ipCheckTimeout,
+                        hintText: '${IpCheckSettings.defaultTimeoutMs}',
+                        errorText: _ipCheckTimeoutError,
+                        errorMaxLines: 2,
+                      ),
+                      onChanged: (value) {
+                        final error = IpCheckSettings.validateTimeoutMs(
+                          value,
+                          l10n: t,
+                        );
+                        if (_ipCheckTimeoutError != error) {
+                          setState(() => _ipCheckTimeoutError = error);
+                        }
+                      },
+                      onEditingComplete: () {
+                        if (_ipCheckTimeoutFocusNode.hasFocus) {
+                          _ipCheckTimeoutFocusNode.unfocus();
+                        } else {
+                          _commitIpCheckSettingsIfValid();
+                        }
+                      },
                     ),
-                    onChanged: (value) {
-                      final error = IpCheckSettings.validateTimeoutMs(
-                        value,
-                        l10n: t,
-                      );
-                      if (_ipCheckTimeoutError != error) {
-                        setState(() => _ipCheckTimeoutError = error);
-                      }
-                    },
-                    onEditingComplete: () {
-                      if (_ipCheckTimeoutFocusNode.hasFocus) {
-                        _ipCheckTimeoutFocusNode.unfocus();
-                      } else {
-                        _commitIpCheckSettingsIfValid();
-                      }
-                    },
                   ),
                   _cardText(
                     t.ipCheckTimeoutHelp,
@@ -933,10 +1017,10 @@ class _SettingsPanelState extends State<SettingsPanel> {
         ],
       ),
     );
-    return _groupCard(children);
+    return _buildTabList(items: children);
   }
 
-  Widget _buildAboutGroup(AppLocalizations t) {
+  Widget _buildAboutTab(AppLocalizations t) {
     final children = <Widget>[];
     if (widget.onOpenL2tpSecurityNotice != null) {
       children.add(
@@ -1048,32 +1132,39 @@ class _SettingsPanelState extends State<SettingsPanel> {
         ),
       ),
     );
-    return _groupCard(children, key: const Key('settings_about_card'));
+    return _buildTabList(items: children);
   }
 
-  Widget _groupCard(List<Widget> children, {Key? key}) {
-    final content = <Widget>[];
-    for (var i = 0; i < children.length; i++) {
-      if (i > 0) content.add(const Divider(height: 1));
-      content.add(children[i]);
+  Widget _buildTabList({required List<Widget> items}) {
+    final children = <Widget>[];
+    for (var i = 0; i < items.length; i++) {
+      if (i > 0) {
+        children.add(const Divider(height: 1, indent: 16, endIndent: 16));
+      }
+      children.add(items[i]);
     }
-    return Card(
-      key: key,
-      margin: EdgeInsets.zero,
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: content,
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+      child: ListView(
+        padding: const EdgeInsets.only(top: 4, bottom: 24),
+        children: children,
       ),
     );
   }
 
-  Widget _sectionTitle(String text) {
-    return Text(
-      text,
-      style: widget.textTheme.titleMedium?.copyWith(
-        fontWeight: FontWeight.w700,
-      ),
+  /// Absorbs horizontal drags that start on an unfocused text field so tab
+  /// swipes never fire when selecting or scrolling text inside an input.
+  Widget _guardTextFieldFromTabSwipe({
+    required FocusNode focusNode,
+    required Widget child,
+  }) {
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onHorizontalDragStart: focusNode.hasFocus ? null : (_) {},
+      onHorizontalDragUpdate: focusNode.hasFocus ? null : (_) {},
+      onHorizontalDragEnd: focusNode.hasFocus ? null : (_) {},
+      child: child,
     );
   }
 
@@ -1196,37 +1287,40 @@ class _SettingsPanelState extends State<SettingsPanel> {
     required String label,
     required _ProxyPortSlot slot,
   }) {
-    return TextFormField(
-      key: key,
-      controller: slot.controller,
+    return _guardTextFieldFromTabSwipe(
       focusNode: slot.focusNode,
-      enabled: !widget.routingLocked,
-      keyboardType: TextInputType.number,
-      inputFormatters: [
-        FilteringTextInputFormatter.digitsOnly,
-        LengthLimitingTextInputFormatter(5),
-      ],
-      decoration: InputDecoration(
-        labelText: label,
-        errorText: slot.errorText,
-        errorMaxLines: 2,
-        suffixIcon: slot.checking
-            ? const Padding(
-                padding: EdgeInsets.all(12),
-                child: SizedBox(
-                  width: 16,
-                  height: 16,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              )
-            : null,
-        suffixIconConstraints: const BoxConstraints(
-          minWidth: 40,
-          minHeight: 40,
+      child: TextFormField(
+        key: key,
+        controller: slot.controller,
+        focusNode: slot.focusNode,
+        enabled: !widget.routingLocked,
+        keyboardType: TextInputType.number,
+        inputFormatters: [
+          FilteringTextInputFormatter.digitsOnly,
+          LengthLimitingTextInputFormatter(5),
+        ],
+        decoration: InputDecoration(
+          labelText: label,
+          errorText: slot.errorText,
+          errorMaxLines: 2,
+          suffixIcon: slot.checking
+              ? const Padding(
+                  padding: EdgeInsets.all(12),
+                  child: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                )
+              : null,
+          suffixIconConstraints: const BoxConstraints(
+            minWidth: 40,
+            minHeight: 40,
+          ),
         ),
+        onChanged: (_) => _handlePortFieldChanged(slot),
+        onEditingComplete: () => _handlePortFieldBlur(slot),
       ),
-      onChanged: (_) => _handlePortFieldChanged(slot),
-      onEditingComplete: () => _handlePortFieldBlur(slot),
     );
   }
 
@@ -1536,6 +1630,27 @@ class _SettingsPanelState extends State<SettingsPanel> {
     if (next != widget.ipCheckSettings) {
       onChanged(next);
     }
+  }
+}
+
+class _KeepAliveTabPage extends StatefulWidget {
+  const _KeepAliveTabPage({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_KeepAliveTabPage> createState() => _KeepAliveTabPageState();
+}
+
+class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
+    with AutomaticKeepAliveClientMixin {
+  @override
+  bool get wantKeepAlive => true;
+
+  @override
+  Widget build(BuildContext context) {
+    super.build(context);
+    return widget.child;
   }
 }
 
