@@ -1,5 +1,4 @@
 import 'package:material_ui/material_ui.dart';
-import 'package:flutter/services.dart';
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
@@ -20,21 +19,6 @@ class TunnelErrorDialog extends StatefulWidget {
 
 class _TunnelErrorDialogState extends State<TunnelErrorDialog> {
   bool _exporting = false;
-
-  Future<void> _copy() async {
-    final t = AppL10n.of(context);
-    try {
-      // Clipboard copy stays strictly English for diagnostics and issue reports.
-      await Clipboard.setData(ClipboardData(text: widget.failure.copyText));
-      if (mounted) {
-        showAppSnackBar(context, t.errorDetailsCopied);
-      }
-    } catch (_) {
-      if (mounted) {
-        showAppSnackBar(context, t.couldNotCopyErrorDetails, error: true);
-      }
-    }
-  }
 
   Future<void> _export() async {
     final t = AppL10n.of(context);
@@ -98,25 +82,15 @@ class _TunnelErrorDialogState extends State<TunnelErrorDialog> {
               icon: const Icon(Icons.close_rounded),
               label: Text(t.close),
             ),
-            Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                IconButton(
-                  tooltip: t.copyErrorDetails,
-                  onPressed: _copy,
-                  icon: const Icon(Icons.copy_rounded),
-                ),
-                IconButton(
-                  tooltip: t.exportLogs,
-                  onPressed: _exporting ? null : _export,
-                  icon: _exporting
-                      ? const SizedBox.square(
-                          dimension: 20,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : const Icon(Icons.ios_share_rounded),
-                ),
-              ],
+            IconButton(
+              tooltip: t.exportLogs,
+              onPressed: _exporting ? null : _export,
+              icon: _exporting
+                  ? const SizedBox.square(
+                      dimension: 20,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.ios_share_rounded),
             ),
           ],
         ),
