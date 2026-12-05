@@ -35,12 +35,16 @@ internal object ExitReasonFormatter {
         }
 
     fun priorityForReason(reason: Int): Int =
-        if (reason == ApplicationExitInfo.REASON_USER_REQUESTED ||
-            reason == ApplicationExitInfo.REASON_USER_STOPPED
-        ) {
-            Log.INFO
-        } else {
-            Log.WARN
+        when (reason) {
+            ApplicationExitInfo.REASON_USER_REQUESTED,
+            ApplicationExitInfo.REASON_USER_STOPPED,
+            ApplicationExitInfo.REASON_EXIT_SELF,
+            ApplicationExitInfo.REASON_PACKAGE_UPDATED,
+            ApplicationExitInfo.REASON_PACKAGE_STATE_CHANGE,
+            ApplicationExitInfo.REASON_FREEZER,
+            ApplicationExitInfo.REASON_OTHER,
+            -> Log.INFO
+            else -> Log.WARN
         }
 
     fun formatSummary(

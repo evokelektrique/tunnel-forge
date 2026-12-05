@@ -722,7 +722,7 @@ class ProxyTunnelService : Service() {
             val haveIpv6 = rawHaveIpv6 && effectiveMtu >= 1280
             if (rawHaveIpv6 && effectiveMtu < 1280) {
                 VpnTunnelEvents.emitEngineLog(
-                    Log.WARN,
+                    Log.INFO,
                     TAG,
                     "${prefixAttempt(attemptId)}Skipping gVisor IPv6 because effectiveMtu=$effectiveMtu < 1280",
                 )

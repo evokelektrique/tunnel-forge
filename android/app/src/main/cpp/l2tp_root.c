@@ -265,7 +265,7 @@ int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, co
     close(in_pipe[1]);
     close(out_pipe[0]);
     close(err_pipe[0]);
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp root: su spawn failed rc=%d", spawn_rc);
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp root: su spawn failed rc=%d", spawn_rc);
     return (spawn_rc == ENOENT || su_path == NULL) ? TUNNEL_EXIT_ROOT_UNAVAILABLE : TUNNEL_EXIT_ROOT_DENIED;
   }
 

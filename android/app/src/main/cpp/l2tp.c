@@ -315,7 +315,7 @@ static int esp_prepare_profile_variant(const esp_keys_t *src, esp_keys_t *dst, i
   if (src->spi_i == 0 || src->spi_r == 0)
     return -1;
   if (swap_split_order) {
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: split-swap fallback disabled (known invalid enc/auth mapping)");
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: split-swap fallback disabled (known invalid enc/auth mapping)");
     return -1;
   }
 
@@ -782,17 +782,17 @@ static int recv_sccrp_with_esp_fallback(int esp_fd, esp_keys_t *esp, const struc
         {1, 0, "alt-direction"},
     };
     /* SCCRP missing: some peers only decrypt when SPI/key direction matches; try prepared variant. */
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                       "l2tp: SCCRP wait failed after primary profile; trying ESP profile fallbacks");
     for (size_t ti = 0; ti < sizeof(tries) / sizeof(tries[0]) && ilen < 0; ti++) {
       esp_keys_t esp_alt;
       if (esp_prepare_profile_variant(esp, &esp_alt, tries[ti].swap_direction, tries[ti].swap_split_order) != 0) {
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: fallback profile unavailable (%s)", tries[ti].name);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: fallback profile unavailable (%s)", tries[ti].name);
         continue;
       }
       if (send_ctrl(esp_fd, &esp_alt, peer, peer_len, s, avps, ao) != 0) {
         esp_keys_cleanup(&esp_alt);
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
         continue;
       }
       int used_alt = 0;
@@ -812,7 +812,7 @@ static int recv_sccrp_with_esp_fallback(int esp_fd, esp_keys_t *esp, const struc
               (unsigned)esp->spi_i, (unsigned)esp->spi_r);
         }
       } else {
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
                           tries[ti].name);
       }
       esp_keys_cleanup(&esp_alt);

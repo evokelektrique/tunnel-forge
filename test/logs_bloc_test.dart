@@ -105,6 +105,54 @@ void main() {
       expect(bloc.state.revision, 2);
     },
   );
+
+  test(
+    'visibleLogs filters strictly for info, warning, and error while debug shows all',
+    () {
+      LogEntry entry(LogLevel level) => LogEntry(
+        timestamp: DateTime.utc(2026, 1, 1),
+        level: level,
+        source: LogSource.dart,
+        tag: 't',
+        message: level.label,
+      );
+      final entries = [
+        entry(LogLevel.debug),
+        entry(LogLevel.info),
+        entry(LogLevel.warning),
+        entry(LogLevel.error),
+      ];
+
+      expect(
+        LogsState(
+          entries: entries,
+          level: LogDisplayLevel.info,
+        ).visibleLogs.map((e) => e.level),
+        [LogLevel.info],
+      );
+      expect(
+        LogsState(
+          entries: entries,
+          level: LogDisplayLevel.warning,
+        ).visibleLogs.map((e) => e.level),
+        [LogLevel.warning],
+      );
+      expect(
+        LogsState(
+          entries: entries,
+          level: LogDisplayLevel.error,
+        ).visibleLogs.map((e) => e.level),
+        [LogLevel.error],
+      );
+      expect(
+        LogsState(
+          entries: entries,
+          level: LogDisplayLevel.debug,
+        ).visibleLogs.map((e) => e.level),
+        [LogLevel.debug, LogLevel.info, LogLevel.warning, LogLevel.error],
+      );
+    },
+  );
 }
 
 class _RecordingLogsRepository implements LogsRepository {

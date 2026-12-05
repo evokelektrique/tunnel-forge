@@ -115,7 +115,7 @@ class _LogsPanelState extends State<LogsPanel> {
             color: switch (entry.level) {
               LogLevel.debug => cs.tertiary,
               LogLevel.info => cs.primary,
-              LogLevel.warning => cs.secondary,
+              LogLevel.warning => Colors.orange,
               LogLevel.error => cs.error,
             },
             fontWeight: FontWeight.w700,

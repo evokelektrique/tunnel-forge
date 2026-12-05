@@ -826,7 +826,7 @@ static int ppp_lcp_apply_peer_nak_or_reject(ppp_transport_t *transport, uint8_t 
     size_t lim = len < 40u ? len : 40u;
     for (size_t zi = 0; zi < lim; zi++)
       snprintf(hx + zi * 3, 4, "%02x ", p[zi]);
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp lcp: Configure-Reject id=%u len=%zu hex_prefix=%s", (unsigned)rid,
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: Configure-Reject id=%u len=%zu hex_prefix=%s", (unsigned)rid,
                       len, hx);
     if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len) {
       int had_mrru = cr_opts->include_mrru;
@@ -2840,7 +2840,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
   int ipv6_allowed =
       (transport == NULL || !transport->disable_ipv6) && (ppp != NULL && ppp->link_mtu >= 1280u) && bundle_mtu_ok;
   if (ppp != NULL && !ppp->disable_ipv6 && (ppp->link_mtu > 0u && (ppp->link_mtu < 1280u || !bundle_mtu_ok))) {
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                       "ppp ipv6: skipped because effective link_mtu=%u (bundle_ok=%d) < 1280", (unsigned)ppp->link_mtu,
                       bundle_mtu_ok);
   }
@@ -3158,7 +3158,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
         ipv6cp_last_send_ms = ppp_now_ms();
       } else if (v6code == 4u && v6rid == ipv6cp_id) {
         ipv6cp_rejected = 1;
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipv6cp: Configure-Reject id=%u; disabling IPv6",
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ipv6cp: Configure-Reject id=%u; disabling IPv6",
                           (unsigned)v6rid);
       } else if (v6code == 5u) {
         uint8_t tack[8];
@@ -3175,7 +3175,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
         to += 2u;
         (void)ppp_transport_send(transport, tack, to);
         ipv6cp_rejected = 1;
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipv6cp: peer Terminate-Request id=%u; disabling IPv6",
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ipv6cp: peer Terminate-Request id=%u; disabling IPv6",
                           (unsigned)v6rid);
       }
       continue;
@@ -3300,7 +3300,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
 
     /* Drop rejected options from the next request so negotiation can converge. */
     if (code == 4 && rid == id) {
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipcp: Configure-Reject id=%u", (unsigned)rid);
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp ipcp: Configure-Reject id=%u", (unsigned)rid);
       ipcp_apply_conf_reject_opts(ipcp_msg, ipcplen, &include_ip_opt, &include_primary_dns_opt,
                                   &include_secondary_dns_opt, &include_vj_opt);
       id++;
@@ -3381,7 +3381,7 @@ static int ppp_ipcp_negotiate_transport(ppp_transport_t *transport, ppp_session_
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp ipv6: autoconfig failed on IPv6-only link");
         return -1;
       }
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "ppp ipv6: autoconfig yielded no global address; falling back to IPv4-only");
     }
   }
@@ -3953,7 +3953,7 @@ static int ppp_dispatch_ppp_frame_internal(ppp_transport_t *transport, ppp_sessi
     time_t now_lcp = time(NULL);
     if (now_lcp - s_last_lcp_dataplane_warn >= 5) {
       s_last_lcp_dataplane_warn = now_lcp;
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "ppp dispatch LCP on data channel code=%u inner_len=%zu (echo handled if code=9)",
                         len >= 1 ? (unsigned)p[0] : 0u, len);
     }
@@ -3974,7 +3974,7 @@ static int ppp_dispatch_ppp_frame_internal(ppp_transport_t *transport, ppp_sessi
   /* IPv6CP is expected in IPv4-only mode and is too noisy to warn for every peer retry. */
   if (proto != 0x8281u && now - s_last_nonip_warn >= 3) {
     s_last_nonip_warn = now;
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                       "ppp dispatch non-ip proto=0x%04x frame_prefix=%02x%02x ppp_len=%zu (IPv4 0x0021 only)",
                       (unsigned)proto, (unsigned)log_b0, (unsigned)log_b1, log_frame_len);
   }

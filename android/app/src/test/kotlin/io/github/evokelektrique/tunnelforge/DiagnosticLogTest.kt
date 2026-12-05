@@ -1,5 +1,6 @@
 package io.github.evokelektrique.tunnelforge
 
+import android.app.ApplicationExitInfo
 import android.util.Log
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -113,5 +114,21 @@ class DiagnosticLogTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun exitReasonPriorityClassifiesRoutineExitsAsInfoAndFailuresAsWarn() {
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_USER_REQUESTED))
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_USER_STOPPED))
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_EXIT_SELF))
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_PACKAGE_UPDATED))
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_FREEZER))
+        assertEquals(Log.INFO, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_OTHER))
+
+        assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_CRASH))
+        assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_CRASH_NATIVE))
+        assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_ANR))
+        assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_LOW_MEMORY))
+        assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_SIGNALED))
     }
 }

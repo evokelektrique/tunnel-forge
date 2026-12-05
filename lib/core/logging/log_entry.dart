@@ -34,12 +34,8 @@ enum LogDisplayLevel {
 
   bool includes(LogLevel level) {
     return switch (this) {
-      LogDisplayLevel.info =>
-        level == LogLevel.info ||
-            level == LogLevel.warning ||
-            level == LogLevel.error,
-      LogDisplayLevel.warning =>
-        level == LogLevel.warning || level == LogLevel.error,
+      LogDisplayLevel.info => level == LogLevel.info,
+      LogDisplayLevel.warning => level == LogLevel.warning,
       LogDisplayLevel.error => level == LogLevel.error,
       LogDisplayLevel.debug => true,
     };

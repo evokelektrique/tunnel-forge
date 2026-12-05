@@ -720,7 +720,7 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
                         protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", effective_tun_mtu, xfrm_cap,
                         outer_is_v6);
     } else if (effective_tun_mtu > xfrm_cap) {
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "%s Kernel XFRM clamped tun_mtu=%d -> %d (avoid inner fragmentation)",
                         protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", effective_tun_mtu, xfrm_cap);
       effective_tun_mtu = xfrm_cap;

@@ -12,8 +12,8 @@ enum class EngineLogLevel(val wireValue: String) {
     fun includesPriority(priority: Int): Boolean {
         val level = fromAndroidPriority(priority)
         return when (this) {
-            INFO -> level == INFO || level == WARNING || level == ERROR
-            WARNING -> level == WARNING || level == ERROR
+            INFO -> level == INFO
+            WARNING -> level == WARNING
             ERROR -> level == ERROR
             DEBUG -> true
         }

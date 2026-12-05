@@ -72,9 +72,8 @@ internal object BatteryOptimizationDiagnostics {
         val state = stateName(context)
         if (!BatteryOptimizationLogPolicy.shared.shouldLog(state)) return
         val powerSaveMode = isPowerSaveMode(context)
-        val priority = if (state == STATE_RESTRICTED) Log.WARN else Log.INFO
         VpnTunnelEvents.emitEngineLog(
-            priority,
+            Log.INFO,
             tag,
             "${attemptPrefix}battery_optimization stage=$stage state=$state powerSaveMode=$powerSaveMode",
         )

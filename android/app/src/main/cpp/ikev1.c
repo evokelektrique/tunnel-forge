@@ -255,7 +255,7 @@ static void ike_disable_ipv4_pmtud(int fd) {
   int val = IP_PMTUDISC_DONT;
   if (setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &val, (socklen_t)sizeof(val)) != 0) {
     int err = errno;
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "IKE: setsockopt(IP_MTU_DISCOVER=DONT) errno=%d (%s)", err,
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: setsockopt(IP_MTU_DISCOVER=DONT) errno=%d (%s)", err,
                       strerror(err));
   } else {
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: setsockopt(IP_MTU_DISCOVER=DONT) ok fd=%d", fd);
@@ -350,7 +350,7 @@ static int ike_open_udp_socket_once(const struct sockaddr_storage *peer, socklen
       ike_log_endpoint(ep_label, (struct sockaddr *)&lss, lsl);
     } else {
       int err = errno;
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "IKE: getsockname(%s) errno=%d (%s)", label, err, strerror(err));
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: getsockname(%s) errno=%d (%s)", label, err, strerror(err));
     }
     return fd;
   }
@@ -376,7 +376,7 @@ static int ike_open_udp_socket(const struct sockaddr_storage *peer, socklen_t pe
   int connect_failed = 0;
   int fd = ike_open_udp_socket_once(peer, peer_len, bind_local_port, label, &err, &connect_failed);
   if (fd < 0 && connect_failed && bind_local_port != 0u && allow_ephemeral_fallback) {
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                       "IKE: connect(%s) after local port %u bind failed errno=%d (%s); retrying ephemeral", label,
                       (unsigned)bind_local_port, err, strerror(err));
     fd = ike_open_udp_socket_once(peer, peer_len, 0u, label, &err, &connect_failed);
@@ -415,7 +415,7 @@ static int cleartext_l2tp(const char *server, int disable_ipv6, ike_session_t *i
     return -1;
   ike->esp_fd = fd;
   esp->udp_encap = 0;
-  tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TP without IPsec: plaintext UDP to server (IPsec skipped)");
+  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "L2TP without IPsec: plaintext UDP to server (IPsec skipped)");
   return 0;
 }
 
@@ -482,7 +482,7 @@ static int cleartext_l2tp_ip115(const char *server, int disable_ipv6, ike_sessio
   ike->esp_fd = -1;
   ike->root = root;
   ike->xfrm_max_tun_mtu = (ike->peer.ss_family == AF_INET6) ? 1400 : 1420;
-  tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                     "L2TPv3 IP protocol 115 without IPsec: plaintext raw IP/115 via root helper");
   return 0;
 }
@@ -2060,11 +2060,11 @@ static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8
         l2tp_root_xfrm_delete(root);
       if (encap_ok && use4500)
         (void)l2tp_root_set_encap(root, 0, NULL);
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "L2TPv3 IP115 Kernel XFRM unavailable (encap=%d xfrm=%d stream=%d); trying Tier 2 fallback",
                         encap_err, xfrm_err, stream_err);
     } else {
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback",
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback",
                         raw_err);
     }
   } else {
@@ -2186,7 +2186,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8
                             "L2TP IPv6 UDP_ENCAP unsupported by kernel (errno=%d); falling back to Tier 2 ESP-UDP",
                             encap_err);
         } else {
-          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                             "L2TP Kernel XFRM unavailable (encap_err=%d xfrm_err=%d); trying Tier 2 fallback",
                             encap_err, xfrm_err);
         }
@@ -2210,7 +2210,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8
                         "L2TP root Tier 2a active: root SOCK_RAW IPPROTO_ESP over helper stream (af=%d)", ip_af);
       return 0;
     }
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TP root Tier 2a raw ESP failed errno=%d", tier2_err);
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "L2TP root Tier 2a raw ESP failed errno=%d", tier2_err);
     return IKE_ROOT_FALLBACK;
   }
 
@@ -2225,7 +2225,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8
                       "L2TP root Tier 2b active: userspace ESP-UDP 4500 over root socket (af=%d)", ip_af);
     return 0;
   }
-  tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TP root Tier 2b UDP 4500 stream failed errno=%d", tier2_err);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "L2TP root Tier 2b UDP 4500 stream failed errno=%d", tier2_err);
   return IKE_ROOT_FALLBACK;
 }
 
@@ -2498,7 +2498,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     /* Fallback: should not happen; use MM1 SA body */
     memcpy(sa2_body, sa_inner, sa_len);
     sa2_body_len = sa_len;
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "IKE MM2: SA payload not found, using MM1 SA for HASH_R");
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE MM2: SA payload not found, using MM1 SA for HASH_R");
   } else {
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE MM2: saved SA body %zu bytes for HASH_R", sa2_body_len);
   }
@@ -2951,7 +2951,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     }
     if (mm5_try + 1 < mm5_attempts &&
         (strcmp(retry_reason, "timeout") == 0 || strcmp(retry_reason, "invalid_hash_notify") == 0)) {
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "IKE MM msg5: retrying alternate SA hash source after %s (%s)",
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE MM msg5: retrying alternate SA hash source after %s (%s)",
                         retry_reason, sa_hash_tag);
       continue;
     }
@@ -3605,7 +3605,7 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
         l2tp_root_stop(root);
         free(root);
         if (!v3_ip115 && nrc == IKE_ROOT_FALLBACK && !tunnel_should_stop()) {
-          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                             "L2TP root backend failed before tunnel setup; falling back to default userspace VPN");
           return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0, disable_ipv6);
         }
@@ -3618,7 +3618,7 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "L2TPv3 IP115 requires root helper (start rc=%d)", start_rc);
         return -1;
       }
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "L2TP root helper unavailable (rc=%d); falling back to default userspace VPN", start_rc);
     }
   }

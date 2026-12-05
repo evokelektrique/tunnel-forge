@@ -18,23 +18,33 @@ class EngineLogLevelTest {
     }
 
     @Test
-    fun warningLevelMatchesRequestedLadder() {
-        EngineLogPolicy.update(EngineLogLevel.WARNING)
+    fun infoLevelForwardsOnlyInfo() {
+        EngineLogPolicy.update(EngineLogLevel.INFO)
 
-        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.INFO))
-        assertTrue(VpnTunnelEvents.shouldForwardEngineLog(Log.WARN))
-        assertTrue(VpnTunnelEvents.shouldForwardEngineLog(Log.ERROR))
         assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.DEBUG))
+        assertTrue(VpnTunnelEvents.shouldForwardEngineLog(Log.INFO))
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.WARN))
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.ERROR))
     }
 
     @Test
-    fun errorLevelIncludesInfoWarningAndErrorButNotDebug() {
+    fun warningLevelForwardsOnlyWarning() {
+        EngineLogPolicy.update(EngineLogLevel.WARNING)
+
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.DEBUG))
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.INFO))
+        assertTrue(VpnTunnelEvents.shouldForwardEngineLog(Log.WARN))
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.ERROR))
+    }
+
+    @Test
+    fun errorLevelForwardsOnlyError() {
         EngineLogPolicy.update(EngineLogLevel.ERROR)
 
+        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.DEBUG))
         assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.INFO))
         assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.WARN))
         assertTrue(VpnTunnelEvents.shouldForwardEngineLog(Log.ERROR))
-        assertFalse(VpnTunnelEvents.shouldForwardEngineLog(Log.DEBUG))
     }
 
     @Test
