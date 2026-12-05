@@ -12,9 +12,7 @@
   <a href="https://github.com/evokelektrique/tunnel-forge/actions/workflows/ci.yml" style="text-decoration: none;">
     <img alt="CI" src="https://img.shields.io/github/actions/workflow/status/evokelektrique/tunnel-forge/ci.yml?branch=main&label=CI">
   </a>
-  <a href="https://codecov.io/github/evokelektrique/tunnel-forge" style="text-decoration: none;">
-    <img alt="Coverage" src="https://codecov.io/github/evokelektrique/tunnel-forge/graph/badge.svg?token=2GKLO165LD">
-  </a>
+  <a href="https://hosted.weblate.org/engage/tunnel-forge/"><img src="https://hosted.weblate.org/widget/tunnel-forge/svg-badge.svg" alt="Translation status"></a>
   <a href="https://github.com/evokelektrique/tunnel-forge/actions/workflows/codeql.yml" style="text-decoration: none;">
     <img alt="CodeQL" src="https://img.shields.io/github/actions/workflow/status/evokelektrique/tunnel-forge/codeql.yml?branch=main&label=CodeQL">
   </a>
@@ -37,6 +35,9 @@
       height="80"
     >
   </a>
+</p>
+<p align="center">
+  <a href="https://hosted.weblate.org/engage/tunnel-forge/"><img src="https://hosted.weblate.org/widget/tunnel-forge/287x66-grey.png" alt="Translation status"></a>
 </p>
 
 <p align="center">
@@ -100,7 +101,6 @@ for manual installation.
 
 > TunnelForge is only the client; you still need access to a compatible
 L2TP/IPsec server.
-
 ## Development
 
 ### Requirements
@@ -108,8 +108,8 @@ L2TP/IPsec server.
 - Flutter with Dart `3.11+`
 - Go `1.25.9+` for the Android gVisor userspace networking module
 - Android SDK configured for Flutter Android builds
-- Android NDK and CMake, installed through Android Studio or `sdkmanager`
-- Android `minSdk 31` or newer for the app target
+- Android NDK and CMake
+- Android `minSdk 31` or newer
 
 ### Setup
 
@@ -128,26 +128,45 @@ flutter run
 
 Share-link grammar and subscription format are documented in [docs/share_links.md](docs/share_links.md).
 
-Linux prerequisites include Android Studio or `sdkmanager` for the Android NDK and CMake. Install Go and Ninja with your package manager.
+<details>
+<summary>Platform-specific prerequisites</summary>
 
-macOS prerequisites include Android Studio or `sdkmanager` for the Android NDK and CMake. Install the native tools with Homebrew:
+**Linux**
+
+Install Android Studio or `sdkmanager` for the Android NDK and CMake. Install Go and Ninja using your package manager.
+
+**macOS**
+
+Install Android Studio or `sdkmanager` for the Android NDK and CMake. Install native tools using Homebrew:
 
 ```sh
 brew install go cmake ninja
 ```
 
-Windows prerequisites include Android Studio SDK Manager for the Android NDK and CMake. Install Go with the installer or `winget install GoLang.Go`. Gradle runs native tasks without Make or Bash.
+**Windows**
+
+Install Android NDK and CMake through Android Studio SDK Manager. Install Go using the installer or:
+
+```powershell
+winget install GoLang.Go
+```
+
+Gradle runs native tasks without Make or Bash.
+
+</details>
 
 ### Common Workflows
 
 Run Dart and Flutter commands from the repository root.
 
-#### Linux and macOS
+<details>
+<summary>Formatting, analysis, tests, and builds (Linux and macOS)</summary>
 
 ```sh
 dart format lib test
 flutter analyze
 flutter test
+
 cd android
 ./gradlew :app:formatAndroidNativeC
 ./gradlew :app:lintDebug
@@ -156,16 +175,21 @@ cd android
 ./gradlew :app:testNativeC
 ./gradlew :app:checkNativeC
 cd ..
+
 flutter build apk --debug
 flutter build apk --release --split-per-abi
 ```
 
-#### Windows PowerShell
+</details>
+
+<details>
+<summary>Formatting, analysis, tests, and builds (Windows PowerShell)</summary>
 
 ```powershell
 dart format lib test
 flutter analyze
 flutter test
+
 cd android
 .\gradlew.bat :app:formatAndroidNativeC
 .\gradlew.bat :app:lintDebug
@@ -174,25 +198,67 @@ cd android
 .\gradlew.bat :app:testNativeC
 .\gradlew.bat :app:checkNativeC
 cd ..
+
 flutter build apk --debug
 flutter build apk --release --split-per-abi
 ```
 
-Release signing reads the root `.env` on every OS. Copy the template first:
+</details>
+
+<details>
+<summary>Release signing configuration</summary>
+
+Release signing reads the root `.env` file on every OS.
+
+1. Copy the template:
+
+   ```sh
+   cp .env.example .env
+   ```
+
+   In PowerShell:
+
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+
+2. Set exactly one of:
+   - `TUNNEL_FORGE_ANDROID_KEYSTORE_PATH`
+   - `TUNNEL_FORGE_ANDROID_KEYSTORE_BASE64`
+
+3. Configure the keystore password, key alias, and key password.
+
+For one-off environment variables:
 
 ```sh
-cp .env.example .env
+export NAME=value
 ```
 
-In PowerShell, use `Copy-Item .env.example .env`.
+In PowerShell:
 
-Set exactly one of `TUNNEL_FORGE_ANDROID_KEYSTORE_PATH` or `TUNNEL_FORGE_ANDROID_KEYSTORE_BASE64`, plus the keystore password, key alias, and key password. For one-off bash variables, use `export NAME=value`. In PowerShell, use `$env:NAME = 'value'`. Signed APKs are written to `build/app/outputs/flutter-apk/`.
+```powershell
+$env:NAME = 'value'
+```
+
+Signed APKs are written to:
+
+```text
+build/app/outputs/flutter-apk/
+```
+
+</details>
 
 ## Security & Privacy
 
 - VPN credentials are stored on-device with `flutter_secure_storage`.
 - Debug logs stay local, and sensitive tokens are redacted before display or sharing.
 - No analytics or crash-reporting SDKs are included in this repo.
+
+## Translations
+
+Help make TunnelForge accessible to more people by contributing translations!
+
+<a href="https://hosted.weblate.org/engage/tunnel-forge/"><img src="https://hosted.weblate.org/widget/tunnel-forge/multi-auto.svg" alt="Translation status"></a>
 
 ## Feedback
 
