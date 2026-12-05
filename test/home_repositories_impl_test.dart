@@ -67,17 +67,38 @@ void main() {
 
   group('AppUpdateRepositoryImpl', () {
     test(
-      'selects the newest published valid release and keeps prereleases',
+      'selects the newest published stable release, skips prereleases, and parses asset digests',
       () async {
         final repository = AppUpdateRepositoryImpl(
           fetcher: (_) async => '''
 [
   {
+    "tag_name": "v0.1.7-rc1",
+    "html_url": "https://github.com/evokelektrique/tunnel-forge/releases/tag/v0.1.7-rc1",
+    "published_at": "2026-04-21T12:00:00Z",
+    "draft": false,
+    "prerelease": true
+  },
+  {
     "tag_name": "v0.1.6",
     "html_url": "https://github.com/evokelektrique/tunnel-forge/releases/tag/v0.1.6",
     "published_at": "2026-04-19T22:08:40Z",
     "draft": false,
-    "prerelease": true
+    "prerelease": false,
+    "assets": [
+      {
+        "name": "tunnel-forge-v0.1.6-android-arm64-v8a.apk",
+        "size": 16271858,
+        "digest": "sha256:ee629db78139dae8a1d368c6de03802697b0292a43e49264e4c8502426138da6",
+        "browser_download_url": "https://github.com/evokelektrique/tunnel-forge/releases/download/v0.1.6/tunnel-forge-v0.1.6-android-arm64-v8a.apk"
+      },
+      {
+        "name": "tunnel-forge-v0.1.6-android-universal.apk",
+        "size": 38062562,
+        "digest": "sha256:1e48574f6090870b03231c72837d9fb0c8ec899c342ee68021acc8409b375d0b",
+        "browser_download_url": "https://github.com/evokelektrique/tunnel-forge/releases/download/v0.1.6/tunnel-forge-v0.1.6-android-universal.apk"
+      }
+    ]
   },
   {
     "tag_name": "v0.1.5",
@@ -100,9 +121,57 @@ void main() {
         final release = await repository.fetchLatestRelease();
 
         expect(release.versionLabel, '0.1.6');
-        expect(release.prerelease, isTrue);
+        expect(release.prerelease, isFalse);
+        expect(release.assets, hasLength(2));
+        final arm64Asset = release.selectApkAsset(['arm64-v8a', 'armeabi-v7a']);
+        expect(arm64Asset?.name, 'tunnel-forge-v0.1.6-android-arm64-v8a.apk');
+        expect(
+          await repository.resolveAssetSha256(release, arm64Asset!),
+          'ee629db78139dae8a1d368c6de03802697b0292a43e49264e4c8502426138da6',
+        );
+        final fallbackAsset = release.selectApkAsset(['x86_64']);
+        expect(
+          fallbackAsset?.name,
+          'tunnel-forge-v0.1.6-android-universal.apk',
+        );
       },
     );
+
+    test('falls back to .sha256 and SHA256SUMS assets when digest is absent', () async {
+      const expectedHash =
+          'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+      final repository = AppUpdateRepositoryImpl(
+        fetcher: (uri) async {
+          if (uri.path.endsWith('SHA256SUMS')) {
+            return 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  other.apk\n'
+                '$expectedHash  tunnel-forge-v1.1.0-android-arm64-v8a.apk\n';
+          }
+          return '';
+        },
+      );
+      const asset = AppReleaseAsset(
+        name: 'tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        downloadUrl:
+            'https://github.com/evokelektrique/tunnel-forge/releases/download/v1.1.0/tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        sizeBytes: 1234,
+      );
+      const sumsAsset = AppReleaseAsset(
+        name: 'SHA256SUMS',
+        downloadUrl:
+            'https://github.com/evokelektrique/tunnel-forge/releases/download/v1.1.0/SHA256SUMS',
+        sizeBytes: 150,
+      );
+      final release = AppReleaseInfo(
+        version: const SemanticVersion(major: 1, minor: 1, patch: 0),
+        htmlUrl:
+            'https://github.com/evokelektrique/tunnel-forge/releases/tag/v1.1.0',
+        publishedAt: DateTime.utc(2026, 5, 1),
+        prerelease: false,
+        assets: const [asset, sumsAsset],
+      );
+
+      expect(await repository.resolveAssetSha256(release, asset), expectedHash);
+    });
 
     test('maps malformed responses to actionable update errors', () async {
       final repository = AppUpdateRepositoryImpl(fetcher: (_) async => '{');

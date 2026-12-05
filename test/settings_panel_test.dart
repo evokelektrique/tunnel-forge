@@ -1,10 +1,17 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/app_update_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 
 void main() {
   Finder settingsScrollView() => find.byWidgetPredicate(
@@ -21,11 +28,14 @@ void main() {
     required ProxySettings proxySettings,
     ConnectivityCheckSettings connectivityCheckSettings =
         const ConnectivityCheckSettings(),
+    bool updaterEnabled = true,
+    bool autoUpdateCheckEnabled = false,
     bool updateCheckConsentGranted = true,
     ValueChanged<ProxySettings>? onProxySettingsChanged,
     ValueChanged<ConnectivityCheckSettings>? onConnectivityCheckSettingsChanged,
     ProxyPortAvailabilityChecker? onCheckProxyPortAvailable,
     VoidCallback? onRefreshVersionCheck,
+    void Function(bool enabled, {bool grantConsent})? onAutoUpdateCheckChanged,
   }) {
     final theme = ThemeData.light();
     return MaterialApp(
@@ -52,6 +62,9 @@ void main() {
           onRequestBatteryOptimization: () {},
           onChooseApps: () {},
           installedVersion: '0.3.0+11',
+          updaterEnabled: updaterEnabled,
+          autoUpdateCheckEnabled: autoUpdateCheckEnabled,
+          onAutoUpdateCheckChanged: onAutoUpdateCheckChanged,
           updateCheckConsentGranted: updateCheckConsentGranted,
           appUpdateStatus: AppUpdateStatus.idle,
           onRefreshVersionCheck: onRefreshVersionCheck ?? () {},
@@ -314,15 +327,15 @@ void main() {
     await openTab(tester, const Key('settings_tab_about'));
 
     await tester.scrollUntilVisible(
-      find.byKey(const Key('settings_update_refresh_button')),
+      find.byKey(const Key('settings_update_check_button')),
       250,
       scrollable: settingsScrollView(),
     );
     await tester.ensureVisible(
-      find.byKey(const Key('settings_update_refresh_button')),
+      find.byKey(const Key('settings_update_check_button')),
     );
     await tester.pump();
-    await tester.tap(find.byKey(const Key('settings_update_refresh_button')));
+    await tester.tap(find.byKey(const Key('settings_update_check_button')));
     await tester.pumpAndSettle();
 
     expect(refreshCount, 0);
@@ -426,7 +439,7 @@ void main() {
       expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
       expect(find.byKey(const Key('proxy_http_port_field')), findsNothing);
       expect(
-        find.byKey(const Key('settings_update_refresh_button')),
+        find.byKey(const Key('settings_update_check_button')),
         findsNothing,
       );
 
@@ -579,4 +592,345 @@ void main() {
       expect(editableScrollable.position.pixels, 0.0);
     },
   );
+
+  testWidgets(
+    'auto update checker sits below connection haptics, gates on consent, and hides when disabled for F-Droid',
+    (tester) async {
+      bool? enabledResult;
+      bool? consentResult;
+      await tester.pumpWidget(
+        buildPanel(
+          proxySettings: const ProxySettings(),
+          updateCheckConsentGranted: false,
+          autoUpdateCheckEnabled: false,
+          onAutoUpdateCheckChanged: (enabled, {grantConsent = false}) {
+            enabledResult = enabled;
+            consentResult = grantConsent;
+          },
+        ),
+      );
+
+      final hapticsFinder = find.byKey(const Key('connection_haptics_switch'));
+      final autoUpdateFinder = find.byKey(
+        const Key('auto_update_check_switch'),
+      );
+      expect(hapticsFinder, findsOneWidget);
+      expect(autoUpdateFinder, findsOneWidget);
+      expect(
+        tester.getTopLeft(autoUpdateFinder).dy,
+        greaterThan(tester.getTopLeft(hapticsFinder).dy),
+      );
+
+      await tester.tap(autoUpdateFinder);
+      await tester.pumpAndSettle();
+      expect(find.text('Check GitHub releases?'), findsOneWidget);
+      expect(enabledResult, isNull);
+
+      await tester.tap(find.text('Check releases'));
+      await tester.pumpAndSettle();
+      expect(enabledResult, isTrue);
+      expect(consentResult, isTrue);
+
+      await tester.pumpWidget(
+        buildPanel(proxySettings: const ProxySettings(), updaterEnabled: false),
+      );
+      expect(find.byKey(const Key('auto_update_check_switch')), findsNothing);
+      await openTab(tester, const Key('settings_tab_about'));
+      expect(
+        find.byKey(const Key('settings_update_check_button')),
+        findsNothing,
+      );
+    },
+  );
+
+  testWidgets(
+    'AppUpdateDialog is un-dismissible and transitions Download -> progress -> Install',
+    (tester) async {
+      final controller = StreamController<AppUpdateDownloadEvent>.broadcast();
+      addTearDown(controller.close);
+
+      final bloc = SettingsBloc(
+        _PanelFakeSettingsRepo()..updateCheckConsentGranted = true,
+        _PanelFakeVersionRepo(),
+        _PanelFakeUpdateRepo(controller.stream),
+        _PanelFakeLogsRepo(),
+        _PanelFakeTunnelRepo(),
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const SettingsStarted());
+      await tester.pump();
+      bloc.add(const SettingsVersionCheckRequested());
+      await tester.pump();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (context) => Scaffold(
+              body: TextButton(
+                onPressed: () =>
+                    AppUpdateDialog.show(context, settingsBloc: bloc),
+                child: const Text('Open'),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('app_update_dialog')), findsOneWidget);
+      expect(find.text('Download'), findsOneWidget);
+      expect(find.text('Ignore'), findsOneWidget);
+
+      // Tapping background scrim has no effect.
+      await tester.tapAt(const Offset(5, 5));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('app_update_dialog')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('app_update_primary_button')));
+      await tester.pump();
+      expect(find.byKey(const Key('app_update_progress_bar')), findsOneWidget);
+      expect(find.text('Cancel'), findsOneWidget);
+
+      controller.add(
+        const AppUpdateDownloadEvent(
+          phase: AppUpdateDownloadEventPhase.downloading,
+          bytesReceived: 500,
+          totalBytes: 1000,
+          fileName: 'tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        ),
+      );
+      await tester.pump();
+      expect(find.textContaining('50%'), findsOneWidget);
+
+      controller.add(
+        const AppUpdateDownloadEvent(
+          phase: AppUpdateDownloadEventPhase.verified,
+          bytesReceived: 1000,
+          totalBytes: 1000,
+          fileName: 'tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        ),
+      );
+      await tester.pump();
+      expect(find.text('Install'), findsOneWidget);
+      expect(find.text('Ignore'), findsOneWidget);
+    },
+  );
+}
+
+class _PanelFakeSettingsRepo implements SettingsRepository {
+  bool updateCheckConsentGranted = false;
+
+  @override
+  Future<ConnectionMode> loadConnectionMode() async => ConnectionMode.vpnTunnel;
+
+  @override
+  Future<ProxySettings> loadProxySettings() async => const ProxySettings();
+
+  @override
+  Future<SplitTunnelSettings> loadSplitTunnelSettings() async =>
+      const SplitTunnelSettings();
+
+  @override
+  Future<ConnectivityCheckSettings> loadConnectivityCheckSettings() async =>
+      const ConnectivityCheckSettings();
+
+  @override
+  Future<IpCheckSettings> loadIpCheckSettings() async =>
+      const IpCheckSettings();
+
+  @override
+  Future<bool> loadConnectionHapticsEnabled() async => true;
+
+  @override
+  Future<LogDisplayLevel> loadLogDisplayLevel() async => LogDisplayLevel.info;
+
+  @override
+  Future<bool> loadBatteryOptimizationConnectPromptShown() async => false;
+
+  @override
+  Future<bool> loadUpdateCheckConsentGranted() async =>
+      updateCheckConsentGranted;
+
+  @override
+  Future<bool> loadAutoUpdateCheckEnabled() async => false;
+
+  @override
+  Future<void> saveConnectionMode(ConnectionMode mode) async {}
+
+  @override
+  Future<void> saveProxySettings(ProxySettings settings) async {}
+
+  @override
+  Future<void> saveSplitTunnelSettings(SplitTunnelSettings settings) async {}
+
+  @override
+  Future<void> saveConnectivityCheckSettings(
+    ConnectivityCheckSettings settings,
+  ) async {}
+
+  @override
+  Future<void> saveIpCheckSettings(IpCheckSettings settings) async {}
+
+  @override
+  Future<void> saveConnectionHapticsEnabled(bool enabled) async {}
+
+  @override
+  Future<void> saveLogDisplayLevel(LogDisplayLevel level) async {}
+
+  @override
+  Future<void> saveBatteryOptimizationConnectPromptShown(bool shown) async {}
+
+  @override
+  Future<void> saveUpdateCheckConsentGranted(bool granted) async {
+    updateCheckConsentGranted = granted;
+  }
+
+  @override
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled) async {}
+}
+
+class _PanelFakeVersionRepo implements AppVersionRepository {
+  @override
+  Future<AppVersionInfo> loadInstalledVersion() async => const AppVersionInfo(
+    displayVersion: '1.0.0+316',
+    semanticVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
+  );
+}
+
+class _PanelFakeUpdateRepo extends AppUpdateRepository {
+  _PanelFakeUpdateRepo(this._stream);
+
+  final Stream<AppUpdateDownloadEvent> _stream;
+
+  @override
+  Stream<AppUpdateDownloadEvent> get downloadEvents => _stream;
+
+  @override
+  Future<AppReleaseInfo> fetchLatestRelease() async => AppReleaseInfo(
+    version: const SemanticVersion(major: 1, minor: 1, patch: 0),
+    htmlUrl:
+        'https://github.com/evokelektrique/tunnel-forge/releases/tag/v1.1.0',
+    publishedAt: DateTime.utc(2026, 6, 1),
+    prerelease: false,
+    assets: const [
+      AppReleaseAsset(
+        name: 'tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        downloadUrl:
+            'https://github.com/evokelektrique/tunnel-forge/releases/download/v1.1.0/tunnel-forge-v1.1.0-android-arm64-v8a.apk',
+        sizeBytes: 1000,
+        sha256Digest:
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+      ),
+    ],
+  );
+}
+
+class _PanelFakeLogsRepo implements LogsRepository {
+  @override
+  List<LogEntry> get entries => const [];
+
+  @override
+  Stream<List<LogEntry>> get entriesStream => const Stream.empty();
+
+  @override
+  void append(LogEntry entry) {}
+
+  @override
+  void clear() {}
+
+  @override
+  Future<void> loadPersisted() async {}
+}
+
+class _PanelFakeTunnelRepo implements TunnelRepository {
+  @override
+  Stream<TunnelHostUpdate> get tunnelStates => const Stream.empty();
+
+  @override
+  Stream<EngineLogMessage> get engineLogs => const Stream.empty();
+
+  @override
+  Stream<ProxyExposure> get proxyExposures => const Stream.empty();
+
+  @override
+  Stream<BatteryOptimizationStatus> get batteryOptimizationStatuses =>
+      const Stream.empty();
+
+  @override
+  Stream<void> get quickSettingsConnectRequests => const Stream.empty();
+
+  @override
+  Future<bool> prepareVpn() async => true;
+
+  @override
+  Future<TunnelRuntimeState> getRuntimeState() async =>
+      const TunnelRuntimeState(
+        state: VpnTunnelState.stopped,
+        connectionMode: ConnectionMode.vpnTunnel,
+        detail: '',
+        attemptId: '',
+      );
+
+  @override
+  Future<void> syncQuickSettingsProfile(
+    QuickSettingsProfileConfig? config,
+  ) async {}
+
+  @override
+  Future<bool> consumePendingQuickSettingsConnect() async => false;
+
+  @override
+  Future<void> connect(TunnelConnectRequest request) async {}
+
+  @override
+  Future<void> disconnect({
+    required ConnectionMode connectionMode,
+    String attemptId = '',
+  }) async {}
+
+  @override
+  Future<void> setLogLevel(LogDisplayLevel level) async {}
+
+  @override
+  Future<BatteryOptimizationStatus> getBatteryOptimizationStatus() async =>
+      const BatteryOptimizationStatus(state: BatteryOptimizationState.allowed);
+
+  @override
+  Future<BatteryOptimizationRequestResult>
+  requestIgnoreBatteryOptimizations() async =>
+      const BatteryOptimizationRequestResult(
+        outcome: BatteryOptimizationRequestOutcome.alreadyAllowed,
+      );
+
+  @override
+  Future<BatteryOptimizationRequestResult>
+  openBatteryOptimizationSettings() async =>
+      const BatteryOptimizationRequestResult(
+        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
+      );
+
+  @override
+  Future<BatteryOptimizationRequestResult>
+  openManufacturerBackgroundSettings() async =>
+      const BatteryOptimizationRequestResult(
+        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
+      );
+
+  @override
+  Future<List<CandidateApp>> listVpnCandidateApps() async => const [];
+
+  @override
+  Future<Uint8List?> getAppIcon(String packageName) async => null;
+
+  @override
+  Future<bool?> checkProxyPortAvailable(
+    int port, {
+    required bool allowLanConnections,
+  }) async => true;
+
+  @override
+  void dispose() {}
 }

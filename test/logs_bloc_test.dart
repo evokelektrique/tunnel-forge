@@ -211,6 +211,9 @@ class _FakeSettingsRepository implements SettingsRepository {
   Future<bool> loadUpdateCheckConsentGranted() async => false;
 
   @override
+  Future<bool> loadAutoUpdateCheckEnabled() async => false;
+
+  @override
   Future<void> saveLogDisplayLevel(LogDisplayLevel level) async {
     savedLevels.add(level);
   }
@@ -220,6 +223,9 @@ class _FakeSettingsRepository implements SettingsRepository {
 
   @override
   Future<void> saveUpdateCheckConsentGranted(bool granted) async {}
+
+  @override
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled) async {}
 
   @override
   Future<ConnectionMode> loadConnectionMode() async => ConnectionMode.vpnTunnel;

@@ -66,6 +66,8 @@
   "connection": "Connection",
   "connectionHaptics": "Connection haptics",
   "connectionHapticsHelp": "Vibrate briefly when a profile connects or fails.",
+  "autoUpdateChecker": "Auto update checker",
+  "autoUpdateCheckerHelp": "Check GitHub releases automatically when opening TunnelForge.",
   "system": "System",
   "light": "Light",
   "dark": "Dark",
@@ -252,6 +254,53 @@
   "updateErrorMalformed": "GitHub Releases returned malformed data.",
   "updateErrorNoReleases": "GitHub Releases returned no usable releases.",
   "updateErrorUnexpected": "Unexpected error while checking GitHub Releases.",
+  "updateTestTitle": "Update test",
+  "updateActionDownload": "Download",
+  "updateActionIgnore": "Ignore",
+  "updateActionInstall": "Install",
+  "updateActionRetry": "Retry",
+  "updateDownloadingAction": "Downloading...",
+  "updateVerifyingAction": "Verifying...",
+  "updateDownloadingStatus": "Downloading {percent}% ({received} / {total})",
+  "@updateDownloadingStatus": {
+    "placeholders": {
+      "percent": {
+        "type": "int"
+      },
+      "received": {
+        "type": "String"
+      },
+      "total": {
+        "type": "String"
+      }
+    }
+  },
+  "updateDownloadingIndeterminate": "Downloading ({received})...",
+  "@updateDownloadingIndeterminate": {
+    "placeholders": {
+      "received": {
+        "type": "String"
+      }
+    }
+  },
+  "updateVerifyingSha256": "Verifying SHA-256 checksum...",
+  "updateVerifiedReady": "SHA-256 verified. Ready to install.",
+  "updateDownloadFailed": "Update download failed.",
+  "updateSha256Mismatch": "SHA-256 verification failed. The file was deleted.",
+  "updateNoCompatibleApk": "No compatible APK was found for this device.",
+  "updateSha256Unavailable": "SHA-256 checksum is unavailable for this release.",
+  "updateInstallLaunchFailed": "Could not open Android package installer.",
+  "updateVersionTransition": "{installed} → {latest}",
+  "@updateVersionTransition": {
+    "placeholders": {
+      "installed": {
+        "type": "String"
+      },
+      "latest": {
+        "type": "String"
+      }
+    }
+  },
   "activeProfile": "Active profile",
   "noSavedProfile": "No saved profile",
   "quickConnect": "Quick connect",

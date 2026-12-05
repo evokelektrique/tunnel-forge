@@ -23,6 +23,7 @@ class _FakeSettingsRepository implements SettingsRepository {
   IpCheckSettings ipCheckSettings = const IpCheckSettings();
   bool batteryOptimizationConnectPromptShown = false;
   bool updateCheckConsentGranted = false;
+  bool autoUpdateCheckEnabled = false;
   bool connectionHapticsEnabled = true;
 
   @override
@@ -54,6 +55,11 @@ class _FakeSettingsRepository implements SettingsRepository {
   @override
   Future<bool> loadUpdateCheckConsentGranted() async {
     return updateCheckConsentGranted;
+  }
+
+  @override
+  Future<bool> loadAutoUpdateCheckEnabled() async {
+    return autoUpdateCheckEnabled;
   }
 
   @override
@@ -100,6 +106,11 @@ class _FakeSettingsRepository implements SettingsRepository {
   }
 
   @override
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled) async {
+    autoUpdateCheckEnabled = enabled;
+  }
+
+  @override
   Future<void> saveProxySettings(ProxySettings settings) async {
     proxySettings = settings;
   }
@@ -119,18 +130,92 @@ class _FakeAppVersionRepository implements AppVersionRepository {
   Future<AppVersionInfo> loadInstalledVersion() async => versionInfo;
 }
 
-class _FakeAppUpdateRepository implements AppUpdateRepository {
-  _FakeAppUpdateRepository({this.release, this.error});
+class _FakeAppUpdateRepository extends AppUpdateRepository {
+  _FakeAppUpdateRepository({
+    this.release,
+    this.error,
+    this.updaterEnabled = true,
+    this.freshColdLaunch = false,
+    this.debugSelfApkInfo,
+  });
 
   final AppReleaseInfo? release;
   final Object? error;
+  final bool updaterEnabled;
+  bool freshColdLaunch;
+  final DebugSelfApkInfo? debugSelfApkInfo;
+  final StreamController<AppUpdateDownloadEvent> _eventsController =
+      StreamController<AppUpdateDownloadEvent>.broadcast();
+
   int fetchCount = 0;
+  int startDownloadCount = 0;
+  int cancelDownloadCount = 0;
+  int installCount = 0;
+  int debugCopyCount = 0;
+  String? lastInstalledFileName;
+
+  void emitDownloadEvent(AppUpdateDownloadEvent event) {
+    _eventsController.add(event);
+  }
+
+  @override
+  Stream<AppUpdateDownloadEvent> get downloadEvents => _eventsController.stream;
+
+  @override
+  Future<bool> isUpdaterEnabled() async => updaterEnabled;
+
+  @override
+  Future<bool> consumeFreshColdLaunch() async {
+    final value = freshColdLaunch;
+    freshColdLaunch = false;
+    return value;
+  }
+
+  @override
+  Future<List<String>> getSupportedAbis() async => const <String>['arm64-v8a'];
 
   @override
   Future<AppReleaseInfo> fetchLatestRelease() async {
     fetchCount += 1;
     if (error != null) throw error!;
     return release!;
+  }
+
+  @override
+  Future<void> startDownload({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+    int? sizeBytes,
+  }) async {
+    startDownloadCount += 1;
+  }
+
+  @override
+  Future<void> cancelDownload() async {
+    cancelDownloadCount += 1;
+  }
+
+  @override
+  Future<bool> installApk(String fileName) async {
+    installCount += 1;
+    lastInstalledFileName = fileName;
+    return true;
+  }
+
+  @override
+  Future<DebugSelfApkInfo?> getDebugSelfApkInfo() async => debugSelfApkInfo;
+
+  @override
+  Future<void> startDebugSelfUpdateCopy({
+    required String expectedSha256,
+  }) async {
+    debugCopyCount += 1;
+  }
+
+  @override
+  void dispose() {
+    unawaited(_eventsController.close());
   }
 }
 
@@ -456,6 +541,9 @@ void main() {
       },
     );
 
+    const testSha256 =
+        'ee629db78139dae8a1d368c6de03802697b0292a43e49264e4c8502426138da6';
+
     blocTest<SettingsBloc, SettingsState>(
       'marks update available when release semver is newer than installed build',
       build: () => SettingsBloc(
@@ -472,7 +560,16 @@ void main() {
             htmlUrl:
                 'https://github.com/evokelektrique/tunnel-forge/releases/tag/v0.4.0',
             publishedAt: DateTime.utc(2026, 4, 23),
-            prerelease: true,
+            prerelease: false,
+            assets: const [
+              AppReleaseAsset(
+                name: 'tunnel-forge-v0.4.0-android-arm64-v8a.apk',
+                downloadUrl:
+                    'https://github.com/evokelektrique/tunnel-forge/releases/download/v0.4.0/tunnel-forge-v0.4.0-android-arm64-v8a.apk',
+                sizeBytes: 16271858,
+                sha256Digest: testSha256,
+              ),
+            ],
           ),
         ),
         _FakeLogsRepository(),
@@ -549,6 +646,16 @@ void main() {
           latestReleaseVersion: '0.4.0',
           latestReleaseUrl:
               'https://github.com/evokelektrique/tunnel-forge/releases/tag/v0.4.0',
+          updatePromptId: 1,
+          updateDownloadState: AppUpdateDownloadState(
+            phase: AppUpdateDialogPhase.ready,
+            releaseVersion: '0.4.0',
+            assetName: 'tunnel-forge-v0.4.0-android-arm64-v8a.apk',
+            downloadUrl:
+                'https://github.com/evokelektrique/tunnel-forge/releases/download/v0.4.0/tunnel-forge-v0.4.0-android-arm64-v8a.apk',
+            expectedSha256: testSha256,
+            totalBytes: 16271858,
+          ),
         ),
       ],
     );
@@ -1262,14 +1369,15 @@ void main() {
         expect(
           logs.appended.any(
             (e) =>
-                e.level == LogLevel.debug &&
-                e.message == 'update: checking GitHub releases',
+                e.level == LogLevel.info &&
+                e.message == 'update: check started',
           ),
           isTrue,
         );
+        expect(logs.appended.last.level, LogLevel.info);
         expect(
           logs.appended.last.message,
-          'update: check complete status=upToDate latest=0.3.0',
+          'update: check status=upToDate latest=0.3.0',
         );
       },
     );
@@ -1328,5 +1436,284 @@ void main() {
         'IP check settings updated enabled=false url=[REDACTED_URI] timeoutMs=4500',
       );
     });
+
+    test(
+      'auto-update runs GitHub check on fresh cold launch in release mode and logs INFO',
+      () async {
+        final settingsRepo = _FakeSettingsRepository()
+          ..autoUpdateCheckEnabled = true
+          ..updateCheckConsentGranted = true;
+        final updates = _FakeAppUpdateRepository(
+          freshColdLaunch: true,
+          release: AppReleaseInfo(
+            version: const SemanticVersion(major: 0, minor: 3, patch: 0),
+            htmlUrl:
+                'https://github.com/evokelektrique/tunnel-forge/releases/tag/v0.3.0',
+            publishedAt: DateTime.utc(2026, 4, 23),
+            prerelease: false,
+          ),
+        );
+        final logs = _FakeLogsRepository();
+        final bloc = SettingsBloc(
+          settingsRepo,
+          _FakeAppVersionRepository(
+            const AppVersionInfo(
+              displayVersion: '0.3.0+11',
+              semanticVersion: SemanticVersion(major: 0, minor: 3, patch: 0),
+            ),
+          ),
+          updates,
+          logs,
+          _FakeTunnelRepository(),
+          useDebugSelfUpdateForAutoCheck: false,
+        );
+        addTearDown(bloc.close);
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(updates.fetchCount, 1);
+        expect(bloc.state.appUpdateStatus, AppUpdateStatus.upToDate);
+        expect(
+          logs.appended.any(
+            (e) =>
+                e.level == LogLevel.info &&
+                e.message == 'update: auto-check status=upToDate latest=0.3.0',
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'auto-update runs debug self-APK update test on fresh cold launch in debug builds',
+      () async {
+        const expectedSha =
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        final settingsRepo = _FakeSettingsRepository()
+          ..autoUpdateCheckEnabled = true
+          ..updateCheckConsentGranted = true;
+        final updates = _FakeAppUpdateRepository(
+          freshColdLaunch: true,
+          debugSelfApkInfo: const DebugSelfApkInfo(
+            fileName: 'tunnel-forge-update-test.apk',
+            sizeBytes: 2048,
+            sha256: expectedSha,
+          ),
+        );
+        final logs = _FakeLogsRepository();
+        final bloc = SettingsBloc(
+          settingsRepo,
+          _FakeAppVersionRepository(
+            const AppVersionInfo(
+              displayVersion: '1.0.0+316',
+              semanticVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
+            ),
+          ),
+          updates,
+          logs,
+          _FakeTunnelRepository(),
+        );
+        addTearDown(() async {
+          updates.dispose();
+          await bloc.close();
+        });
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(updates.fetchCount, 0);
+        expect(bloc.state.updatePromptId, 1);
+        expect(
+          bloc.state.updateDownloadState.phase,
+          AppUpdateDialogPhase.ready,
+        );
+        expect(bloc.state.updateDownloadState.isDebugTest, isTrue);
+        expect(
+          logs.appended.any(
+            (e) =>
+                e.level == LogLevel.info &&
+                e.message.startsWith(
+                  'update: auto-check debug update test started',
+                ),
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'auto-update skips when recovered from recent apps and logs INFO',
+      () async {
+        final settingsRepo = _FakeSettingsRepository()
+          ..autoUpdateCheckEnabled = true
+          ..updateCheckConsentGranted = true;
+        final updates = _FakeAppUpdateRepository(freshColdLaunch: false);
+        final logs = _FakeLogsRepository();
+        final bloc = SettingsBloc(
+          settingsRepo,
+          _FakeAppVersionRepository(
+            const AppVersionInfo(
+              displayVersion: '0.3.0+11',
+              semanticVersion: SemanticVersion(major: 0, minor: 3, patch: 0),
+            ),
+          ),
+          updates,
+          logs,
+          _FakeTunnelRepository(),
+        );
+        addTearDown(bloc.close);
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(updates.fetchCount, 0);
+        expect(
+          logs.appended.any(
+            (e) =>
+                e.level == LogLevel.info &&
+                e.message ==
+                    'update: auto-check skipped (recovered from recent apps)',
+          ),
+          isTrue,
+        );
+      },
+    );
+
+    test(
+      'disables all updater flows when native updater is disabled',
+      () async {
+        final settingsRepo = _FakeSettingsRepository()
+          ..autoUpdateCheckEnabled = true
+          ..updateCheckConsentGranted = true;
+        final updates = _FakeAppUpdateRepository(
+          updaterEnabled: false,
+          freshColdLaunch: true,
+        );
+        final bloc = SettingsBloc(
+          settingsRepo,
+          _FakeAppVersionRepository(
+            const AppVersionInfo(
+              displayVersion: '0.3.0+11',
+              semanticVersion: SemanticVersion(major: 0, minor: 3, patch: 0),
+            ),
+          ),
+          updates,
+          _FakeLogsRepository(),
+          _FakeTunnelRepository(),
+        );
+        addTearDown(bloc.close);
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+
+        expect(bloc.state.updaterEnabled, isFalse);
+        expect(bloc.state.autoUpdateCheckEnabled, isFalse);
+        expect(updates.fetchCount, 0);
+      },
+    );
+
+    test(
+      'handles download progress, SHA-256 verification, install, failure, cancel, and debug test',
+      () async {
+        const expectedSha =
+            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+        final settingsRepo = _FakeSettingsRepository()
+          ..updateCheckConsentGranted = true;
+        final updates = _FakeAppUpdateRepository(
+          debugSelfApkInfo: const DebugSelfApkInfo(
+            fileName: 'tunnel-forge-update-test.apk',
+            sizeBytes: 2048,
+            sha256: expectedSha,
+          ),
+        );
+        final logs = _FakeLogsRepository();
+        final bloc = SettingsBloc(
+          settingsRepo,
+          _FakeAppVersionRepository(
+            const AppVersionInfo(
+              displayVersion: '1.0.0+316',
+              semanticVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
+            ),
+          ),
+          updates,
+          logs,
+          _FakeTunnelRepository(),
+        );
+        addTearDown(() async {
+          updates.dispose();
+          await bloc.close();
+        });
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(Duration.zero);
+
+        bloc.add(const SettingsDebugUpdateTestRequested());
+        await Future<void>.delayed(Duration.zero);
+        expect(bloc.state.updatePromptId, 1);
+        expect(
+          bloc.state.updateDownloadState.phase,
+          AppUpdateDialogPhase.ready,
+        );
+        expect(bloc.state.updateDownloadState.isDebugTest, isTrue);
+
+        bloc.add(const SettingsUpdateDownloadRequested());
+        await Future<void>.delayed(Duration.zero);
+        expect(updates.debugCopyCount, 1);
+        expect(
+          bloc.state.updateDownloadState.phase,
+          AppUpdateDialogPhase.downloading,
+        );
+
+        updates.emitDownloadEvent(
+          const AppUpdateDownloadEvent(
+            phase: AppUpdateDownloadEventPhase.downloading,
+            bytesReceived: 1024,
+            totalBytes: 2048,
+            fileName: 'tunnel-forge-update-test.apk',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(bloc.state.updateDownloadState.progress, 0.5);
+
+        updates.emitDownloadEvent(
+          const AppUpdateDownloadEvent(
+            phase: AppUpdateDownloadEventPhase.verifying,
+            bytesReceived: 2048,
+            totalBytes: 2048,
+            fileName: 'tunnel-forge-update-test.apk',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.updateDownloadState.phase,
+          AppUpdateDialogPhase.verifying,
+        );
+
+        updates.emitDownloadEvent(
+          const AppUpdateDownloadEvent(
+            phase: AppUpdateDownloadEventPhase.verified,
+            bytesReceived: 2048,
+            totalBytes: 2048,
+            fileName: 'tunnel-forge-update-test.apk',
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.updateDownloadState.phase,
+          AppUpdateDialogPhase.readyToInstall,
+        );
+
+        bloc.add(const SettingsUpdateInstallRequested());
+        await Future<void>.delayed(Duration.zero);
+        expect(updates.installCount, 1);
+        expect(updates.lastInstalledFileName, 'tunnel-forge-update-test.apk');
+
+        bloc.add(const SettingsUpdateDownloadCancelled());
+        await Future<void>.delayed(Duration.zero);
+        expect(updates.cancelDownloadCount, 1);
+        expect(bloc.state.updateDownloadState.phase, AppUpdateDialogPhase.idle);
+      },
+    );
   });
 }

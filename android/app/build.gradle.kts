@@ -231,6 +231,11 @@ configure<ApplicationExtension> {
     val keymatVariant = providers.gradleProperty("tunnelForgeKeymatVariant").orNull
     val mbedtlsSourceDir = providers.gradleProperty("tunnelForgeMbedtlsSourceDir").orNull
     val skipNativeBuild = providers.gradleProperty("tunnelForgeSkipNativeBuild").orNull == "true"
+    // Set -PtunnelForgeDisableUpdater=true (or in android/gradle.properties) for F-Droid builds
+    // to strip REQUEST_INSTALL_PACKAGES and the in-app self-updater.
+    val disableUpdater =
+        providers.gradleProperty("tunnelForgeDisableUpdater").orNull == "true" ||
+            providers.environmentVariable("TUNNEL_FORGE_DISABLE_UPDATER").orNull == "true"
     namespace = "io.github.evokelektrique.tunnelforge"
     compileSdk { version = release(37) }
     if (!skipNativeBuild) {
@@ -315,12 +320,13 @@ configure<ApplicationExtension> {
             proguardFiles("proguard-rules.pro")
         }
         debug {
-            (providers.gradleProperty("tunnelForgeDebugAppIdSuffix").orNull
-                ?: providers.environmentVariable("ORG_GRADLE_PROJECT_tunnelForgeDebugAppIdSuffix").orNull)
-                ?.takeIf { it.isNotBlank() }
-                ?.let {
-                    applicationIdSuffix = it
-                }
+            val debugAppIdSuffix =
+                providers.gradleProperty("tunnelForgeDebugAppIdSuffix").orNull
+                    ?: providers.environmentVariable("ORG_GRADLE_PROJECT_tunnelForgeDebugAppIdSuffix").orNull
+                    ?: ".debug"
+            if (debugAppIdSuffix.isNotBlank()) {
+                applicationIdSuffix = debugAppIdSuffix
+            }
             val collectCoverage = providers.gradleProperty("tunnelForgeCoverage").isPresent
             enableUnitTestCoverage = collectCoverage
 
@@ -363,6 +369,15 @@ configure<ApplicationExtension> {
     sourceSets {
         getByName("main") {
             jniLibs.directories.add(androidGoJniLibsDir.get().asFile.absolutePath)
+            kotlin.directories.add(if (disableUpdater) "src/fdroid/kotlin" else "src/updater/kotlin")
+            if (!disableUpdater) {
+                res.directories.add("src/updater/res")
+            }
+        }
+        if (disableUpdater) {
+            getByName("release").manifest.srcFile("src/fdroid/AndroidManifest.xml")
+            getByName("debug").manifest.srcFile("src/fdroid/AndroidManifest.xml")
+            getByName("profile").manifest.srcFile("src/fdroid/AndroidManifest.xml")
         }
     }
 }

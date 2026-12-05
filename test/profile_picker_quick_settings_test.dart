@@ -50,7 +50,7 @@ class _FakeAppVersionRepository implements AppVersionRepository {
   }
 }
 
-class _FakeAppUpdateRepository implements AppUpdateRepository {
+class _FakeAppUpdateRepository extends AppUpdateRepository {
   const _FakeAppUpdateRepository();
 
   @override

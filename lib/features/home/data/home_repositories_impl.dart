@@ -10,6 +10,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
+import 'package:tunnel_forge/core/platform/app_update_bridge.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
 import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
@@ -270,6 +271,11 @@ class SettingsRepositoryImpl implements SettingsRepository {
   }
 
   @override
+  Future<bool> loadAutoUpdateCheckEnabled() {
+    return _profileStore.loadAutoUpdateCheckEnabled();
+  }
+
+  @override
   Future<ProxySettings> loadProxySettings() {
     return _profileStore.loadProxySettings();
   }
@@ -314,6 +320,11 @@ class SettingsRepositoryImpl implements SettingsRepository {
   @override
   Future<void> saveUpdateCheckConsentGranted(bool granted) {
     return _profileStore.saveUpdateCheckConsentGranted(granted);
+  }
+
+  @override
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled) {
+    return _profileStore.saveAutoUpdateCheckEnabled(enabled);
   }
 
   @override
@@ -415,13 +426,76 @@ class AppVersionRepositoryImpl implements AppVersionRepository {
 class AppUpdateRepositoryImpl implements AppUpdateRepository {
   AppUpdateRepositoryImpl({
     Future<String> Function(Uri uri)? fetcher,
+    AppUpdateBridge? bridge,
+    bool ownsBridge = false,
     this.owner = 'evokelektrique',
     this.repo = 'tunnel-forge',
-  }) : _fetcher = fetcher ?? _fetchJson;
+  }) : _fetcher = fetcher ?? _fetchText,
+       _bridge = bridge ?? AppUpdateBridge(),
+       _ownsBridge = bridge == null || ownsBridge;
+
+  static const Set<String> _allowedAssetHosts = <String>{
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+  };
+  static final RegExp _checksumLinePattern = RegExp(
+    r'^([0-9a-fA-F]{64})(?:\s+\*?(.+))?$',
+  );
 
   final Future<String> Function(Uri uri) _fetcher;
+  final AppUpdateBridge _bridge;
+  final bool _ownsBridge;
   final String owner;
   final String repo;
+
+  @override
+  Stream<AppUpdateDownloadEvent> get downloadEvents => _bridge.downloadEvents;
+
+  @override
+  Future<bool> isUpdaterEnabled() => _bridge.isUpdaterEnabled();
+
+  @override
+  Future<bool> consumeFreshColdLaunch() => _bridge.consumeFreshColdLaunch();
+
+  @override
+  Future<List<String>> getSupportedAbis() => _bridge.getSupportedAbis();
+
+  @override
+  Future<void> startDownload({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+    int? sizeBytes,
+  }) {
+    return _bridge.startDownload(
+      url: url,
+      fileName: fileName,
+      expectedSha256: expectedSha256,
+      sizeBytes: sizeBytes,
+    );
+  }
+
+  @override
+  Future<void> cancelDownload() => _bridge.cancelDownload();
+
+  @override
+  Future<bool> installApk(String fileName) => _bridge.installApk(fileName);
+
+  @override
+  Future<DebugSelfApkInfo?> getDebugSelfApkInfo() =>
+      _bridge.getDebugSelfApkInfo();
+
+  @override
+  Future<void> startDebugSelfUpdateCopy({required String expectedSha256}) =>
+      _bridge.startDebugSelfUpdateCopy(expectedSha256: expectedSha256);
+
+  @override
+  void dispose() {
+    if (_ownsBridge) {
+      _bridge.dispose();
+    }
+  }
 
   @override
   Future<AppReleaseInfo> fetchLatestRelease() async {
@@ -466,8 +540,89 @@ class AppUpdateRepositoryImpl implements AppUpdateRepository {
     return releases.first;
   }
 
+  @override
+  Future<String?> resolveAssetSha256(
+    AppReleaseInfo release,
+    AppReleaseAsset asset,
+  ) async {
+    if (asset.sha256Digest != null) return asset.sha256Digest;
+
+    final perFileAsset = release.sha256AssetFor(asset);
+    if (perFileAsset != null) {
+      final parsed = await _fetchChecksumForAsset(
+        perFileAsset.downloadUrl,
+        asset.name,
+        allowBareHash: true,
+      );
+      if (parsed != null) return parsed;
+    }
+
+    final sumsAsset = release.sha256SumsAsset;
+    if (sumsAsset != null) {
+      return _fetchChecksumForAsset(
+        sumsAsset.downloadUrl,
+        asset.name,
+        allowBareHash: false,
+      );
+    }
+    return null;
+  }
+
+  Future<String?> _fetchChecksumForAsset(
+    String rawUrl,
+    String targetAssetName, {
+    required bool allowBareHash,
+  }) async {
+    final uri = Uri.tryParse(rawUrl.trim());
+    if (!_isAllowedAssetUri(uri)) return null;
+    try {
+      final body = await _fetcher(uri!);
+      return parseSha256FromChecksumText(
+        body,
+        targetAssetName,
+        allowBareHash: allowBareHash,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  static String? parseSha256FromChecksumText(
+    String text,
+    String targetAssetName, {
+    required bool allowBareHash,
+  }) {
+    final lines = text
+        .split(RegExp(r'\r?\n'))
+        .map((line) => line.trim())
+        .where((line) => line.isNotEmpty);
+    for (final line in lines) {
+      final match = _checksumLinePattern.firstMatch(line);
+      if (match == null) continue;
+      final digest = match.group(1)!.toLowerCase();
+      final rawFile = match.group(2)?.trim();
+      if (rawFile == null || rawFile.isEmpty) {
+        if (allowBareHash) return digest;
+        continue;
+      }
+      final baseName = rawFile.split('/').last.split(r'\').last;
+      if (baseName == targetAssetName) {
+        return digest;
+      }
+    }
+    return null;
+  }
+
+  static bool _isAllowedAssetUri(Uri? uri) {
+    if (uri == null || !uri.hasScheme || uri.scheme.toLowerCase() != 'https') {
+      return false;
+    }
+    if (uri.userInfo.isNotEmpty) return false;
+    return _allowedAssetHosts.contains(uri.host.toLowerCase());
+  }
+
   AppReleaseInfo? _parseRelease(Map<String, dynamic> json) {
-    if (json['draft'] == true) return null;
+    if (json['draft'] == true || json['prerelease'] == true) return null;
 
     final publishedAtValue = json['published_at'] as String?;
     final htmlUrl = json['html_url'] as String?;
@@ -480,21 +635,52 @@ class AppUpdateRepositoryImpl implements AppUpdateRepository {
     final version = SemanticVersion.tryParse(tagName);
     if (publishedAt == null || version == null) return null;
 
+    final assets = <AppReleaseAsset>[];
+    final rawAssets = json['assets'];
+    if (rawAssets is List) {
+      for (final rawAsset in rawAssets.whereType<Map>()) {
+        final assetMap = Map<String, dynamic>.from(rawAsset);
+        final name = assetMap['name']?.toString().trim() ?? '';
+        final downloadUrl =
+            assetMap['browser_download_url']?.toString().trim() ?? '';
+        final sizeBytes = (assetMap['size'] as num?)?.toInt() ?? 0;
+        final sha256Digest = AppReleaseAsset.normalizeSha256Digest(
+          assetMap['digest']?.toString(),
+        );
+        if (name.isEmpty || downloadUrl.isEmpty) continue;
+        assets.add(
+          AppReleaseAsset(
+            name: name,
+            downloadUrl: downloadUrl,
+            sizeBytes: sizeBytes,
+            sha256Digest: sha256Digest,
+          ),
+        );
+      }
+    }
+
     return AppReleaseInfo(
       version: version,
       htmlUrl: htmlUrl,
       publishedAt: publishedAt,
-      prerelease: json['prerelease'] == true,
+      prerelease: false,
+      assets: List<AppReleaseAsset>.unmodifiable(assets),
     );
   }
 
-  static Future<String> _fetchJson(Uri uri) async {
+  static Future<String> _fetchText(Uri uri) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
     try {
+      final isApi = uri.host.toLowerCase() == 'api.github.com';
       final request = await client.getUrl(uri);
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request.headers.set(
+        HttpHeaders.acceptHeader,
+        isApi ? 'application/json' : 'text/plain, */*',
+      );
       request.headers.set(HttpHeaders.userAgentHeader, 'TunnelForgeApp/1.0');
-      request.headers.set('X-GitHub-Api-Version', '2022-11-28');
+      if (isApi) {
+        request.headers.set('X-GitHub-Api-Version', '2022-11-28');
+      }
       final response = await request.close();
       final body = await response.transform(utf8.decoder).join();
       if (response.statusCode < 200 || response.statusCode >= 300) {

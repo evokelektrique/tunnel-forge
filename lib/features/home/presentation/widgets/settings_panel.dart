@@ -30,6 +30,10 @@ class SettingsPanel extends StatefulWidget {
     this.ipCheckSettings = const IpCheckSettings(),
     this.connectionHapticsEnabled = true,
     this.onConnectionHapticsChanged,
+    this.updaterEnabled = true,
+    this.autoUpdateCheckEnabled = false,
+    this.onAutoUpdateCheckChanged,
+    this.onDebugUpdateTest,
     required this.batteryOptimizationStatus,
     required this.batteryOptimizationBusy,
     required this.onConnectionModeChanged,
@@ -50,7 +54,6 @@ class SettingsPanel extends StatefulWidget {
     this.updateErrorKind,
     this.updateErrorStatusCode,
     required this.onRefreshVersionCheck,
-    this.onOpenReleasePage,
     required this.onOpenTelegram,
     required this.onOpenGithub,
     required this.routingLocked,
@@ -70,6 +73,11 @@ class SettingsPanel extends StatefulWidget {
   final IpCheckSettings ipCheckSettings;
   final bool connectionHapticsEnabled;
   final ValueChanged<bool>? onConnectionHapticsChanged;
+  final bool updaterEnabled;
+  final bool autoUpdateCheckEnabled;
+  final void Function(bool enabled, {bool grantConsent})?
+  onAutoUpdateCheckChanged;
+  final VoidCallback? onDebugUpdateTest;
   final BatteryOptimizationStatus batteryOptimizationStatus;
   final bool batteryOptimizationBusy;
   final ValueChanged<ConnectionMode> onConnectionModeChanged;
@@ -91,7 +99,6 @@ class SettingsPanel extends StatefulWidget {
   final AppUpdateErrorKind? updateErrorKind;
   final int? updateErrorStatusCode;
   final VoidCallback onRefreshVersionCheck;
-  final VoidCallback? onOpenReleasePage;
   final VoidCallback onOpenTelegram;
   final VoidCallback onOpenGithub;
   final bool routingLocked;
@@ -506,6 +513,23 @@ class _SettingsPanelState extends State<SettingsPanel>
         onChanged: widget.onConnectionHapticsChanged,
       ),
     );
+    if (widget.updaterEnabled) {
+      children.add(
+        SwitchListTile(
+          key: const Key('auto_update_check_switch'),
+          contentPadding: _kCardTilePadding,
+          title: _cardTitle(t.autoUpdateChecker),
+          subtitle: _cardText(
+            t.autoUpdateCheckerHelp,
+            color: widget.colorScheme.onSurfaceVariant,
+          ),
+          value: widget.autoUpdateCheckEnabled,
+          onChanged: widget.onAutoUpdateCheckChanged == null
+              ? null
+              : _handleAutoUpdateCheckToggled,
+        ),
+      );
+    }
     children.add(
       Padding(
         key: const Key('battery_optimization_card'),
@@ -1062,42 +1086,72 @@ class _SettingsPanelState extends State<SettingsPanel>
         onTap: widget.onOpenGithub,
       ),
     );
-    children.add(
-      Padding(
-        key: const Key('settings_update_card'),
-        padding: _kCardContentPadding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cardTitle(_updateTitle(t)),
-            _cardText(
-              _updateSubtitle(t),
-              color: widget.colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(height: 12),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                OutlinedButton.icon(
-                  key: const Key('settings_update_refresh_button'),
-                  onPressed: _handleVersionCheckPressed,
-                  icon: const Icon(Icons.refresh),
-                  label: Text(t.refresh),
-                ),
-                if (widget.onOpenReleasePage != null)
-                  FilledButton.tonalIcon(
-                    key: const Key('settings_update_open_button'),
-                    onPressed: widget.onOpenReleasePage,
-                    icon: const Icon(Icons.open_in_new),
-                    label: Text(t.openReleasePage),
+    if (widget.updaterEnabled) {
+      children.add(
+        Padding(
+          key: const Key('settings_update_card'),
+          padding: _kCardContentPadding,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              FilledButton.icon(
+                key: const Key('settings_update_check_button'),
+                onPressed: widget.appUpdateStatus == AppUpdateStatus.loading
+                    ? null
+                    : _handleVersionCheckPressed,
+                style: FilledButton.styleFrom(
+                  shape: const StadiumBorder(),
+                  minimumSize: const Size.fromHeight(52),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 14,
                   ),
+                ),
+                icon: widget.appUpdateStatus == AppUpdateStatus.loading
+                    ? SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: widget.colorScheme.onSurfaceVariant,
+                        ),
+                      )
+                    : const Icon(Icons.system_update_rounded),
+                label: Text(
+                  widget.appUpdateStatus == AppUpdateStatus.loading
+                      ? t.checkingUpdates
+                      : t.checkForUpdates,
+                ),
+              ),
+              if (kDebugMode && widget.onDebugUpdateTest != null) ...[
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  key: const Key('settings_update_debug_test_button'),
+                  onPressed: widget.onDebugUpdateTest,
+                  style: OutlinedButton.styleFrom(
+                    shape: const StadiumBorder(),
+                    minimumSize: const Size.fromHeight(44),
+                  ),
+                  icon: const Icon(Icons.bug_report_outlined),
+                  label: const Text('UPDATE TEST'),
+                ),
               ],
-            ),
-          ],
+              const SizedBox(height: 10),
+              Text(
+                _updateStatusText(t),
+                key: const Key('settings_update_status_text'),
+                textAlign: TextAlign.center,
+                style: widget.textTheme.bodySmall?.copyWith(
+                  color: widget.appUpdateStatus == AppUpdateStatus.error
+                      ? widget.colorScheme.error
+                      : widget.colorScheme.onSurfaceVariant,
+                ),
+              ),
+            ],
+          ),
         ),
-      ),
-    );
+      );
+    }
     children.add(
       Padding(
         padding: _kCardContentPadding,
@@ -1175,11 +1229,7 @@ class _SettingsPanelState extends State<SettingsPanel>
     );
   }
 
-  Future<void> _handleVersionCheckPressed() async {
-    if (widget.updateCheckConsentGranted) {
-      widget.onRefreshVersionCheck();
-      return;
-    }
+  Future<bool> _showUpdateConsentDialog() async {
     final t = AppL10n.of(context);
     final granted = await showDialog<bool>(
       context: context,
@@ -1198,8 +1248,29 @@ class _SettingsPanelState extends State<SettingsPanel>
         ],
       ),
     );
-    if (!mounted || granted != true) return;
+    return granted == true;
+  }
+
+  Future<void> _handleVersionCheckPressed() async {
+    if (widget.updateCheckConsentGranted) {
+      widget.onRefreshVersionCheck();
+      return;
+    }
+    final granted = await _showUpdateConsentDialog();
+    if (!mounted || !granted) return;
     widget.onRefreshVersionCheck();
+  }
+
+  Future<void> _handleAutoUpdateCheckToggled(bool enabled) async {
+    final callback = widget.onAutoUpdateCheckChanged;
+    if (callback == null) return;
+    if (!enabled || widget.updateCheckConsentGranted) {
+      callback(enabled);
+      return;
+    }
+    final granted = await _showUpdateConsentDialog();
+    if (!mounted || !granted) return;
+    callback(true, grantConsent: true);
   }
 
   String _batteryOptimizationSubtitle(AppLocalizations t) {
@@ -1220,19 +1291,7 @@ class _SettingsPanelState extends State<SettingsPanel>
     };
   }
 
-  String _updateTitle(AppLocalizations t) {
-    return switch (widget.appUpdateStatus) {
-      AppUpdateStatus.loading => t.checkingUpdates,
-      AppUpdateStatus.updateAvailable => t.updateAvailable,
-      AppUpdateStatus.aheadOfRelease => t.buildNewer,
-      AppUpdateStatus.comparisonUnavailable => t.versionUnavailable,
-      AppUpdateStatus.error => t.updateCheckUnavailable,
-      AppUpdateStatus.upToDate => t.appUpToDate,
-      AppUpdateStatus.idle => t.checkForUpdates,
-    };
-  }
-
-  String _updateSubtitle(AppLocalizations t) {
+  String _updateStatusText(AppLocalizations t) {
     final latestRelease = widget.latestReleaseVersion;
     return switch (widget.appUpdateStatus) {
       AppUpdateStatus.loading => t.lookingUpRelease,
@@ -1267,6 +1326,8 @@ class _SettingsPanelState extends State<SettingsPanel>
       AppUpdateErrorKind.tls => t.updateErrorTls,
       AppUpdateErrorKind.response => t.updateErrorMalformed,
       AppUpdateErrorKind.noReleases => t.updateErrorNoReleases,
+      AppUpdateErrorKind.noCompatibleApk => t.updateNoCompatibleApk,
+      AppUpdateErrorKind.sha256Unavailable => t.updateSha256Unavailable,
       AppUpdateErrorKind.unknown => t.updateErrorUnexpected,
       null => widget.updateErrorMessage ?? t.couldNotCheckUpdates,
     };

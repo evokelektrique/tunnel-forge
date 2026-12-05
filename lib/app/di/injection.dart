@@ -5,6 +5,7 @@ import 'package:get_it/get_it.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
 import 'package:tunnel_forge/core/network/ip_checker.dart';
+import 'package:tunnel_forge/core/platform/app_update_bridge.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
@@ -78,8 +79,15 @@ GetIt createAppLocator({
   locator.registerLazySingleton<AppVersionRepository>(
     () => appVersionRepository ?? AppVersionRepositoryImpl(),
   );
+  locator.registerLazySingleton<AppUpdateBridge>(
+    AppUpdateBridge.new,
+    dispose: (bridge) => bridge.dispose(),
+  );
   locator.registerLazySingleton<AppUpdateRepository>(
-    () => appUpdateRepository ?? AppUpdateRepositoryImpl(),
+    () =>
+        appUpdateRepository ??
+        AppUpdateRepositoryImpl(bridge: locator<AppUpdateBridge>()),
+    dispose: (repo) => repo.dispose(),
   );
   locator.registerLazySingleton<TunnelRepository>(
     () => TunnelRepositoryImpl(client: vpnClient),

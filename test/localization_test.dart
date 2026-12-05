@@ -150,7 +150,7 @@ class _StubVersionRepo implements AppVersionRepository {
   );
 }
 
-class _FailingUpdateRepo implements AppUpdateRepository {
+class _FailingUpdateRepo extends AppUpdateRepository {
   @override
   Future<AppReleaseInfo> fetchLatestRelease() async {
     throw const AppUpdateException(

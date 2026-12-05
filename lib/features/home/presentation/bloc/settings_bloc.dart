@@ -2,7 +2,9 @@ import 'dart:async';
 
 import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
+import 'package:flutter/foundation.dart';
 
+import 'package:tunnel_forge/core/platform/app_update_bridge.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import '../../domain/home_models.dart';
 import '../../../home/domain/home_repositories.dart';
@@ -39,11 +41,63 @@ final class SettingsSplitTunnelSettingsChanged extends SettingsEvent {
 }
 
 final class SettingsVersionCheckRequested extends SettingsEvent {
-  const SettingsVersionCheckRequested();
+  const SettingsVersionCheckRequested({this.automatic = false});
+
+  final bool automatic;
+
+  @override
+  List<Object?> get props => [automatic];
 }
 
 final class SettingsVersionCheckConsentGranted extends SettingsEvent {
   const SettingsVersionCheckConsentGranted();
+}
+
+final class SettingsAutoUpdateCheckChanged extends SettingsEvent {
+  const SettingsAutoUpdateCheckChanged(
+    this.enabled, {
+    this.grantConsent = false,
+  });
+
+  final bool enabled;
+  final bool grantConsent;
+
+  @override
+  List<Object?> get props => [enabled, grantConsent];
+}
+
+final class SettingsUpdateDownloadRequested extends SettingsEvent {
+  const SettingsUpdateDownloadRequested();
+}
+
+final class SettingsUpdateDownloadCancelled extends SettingsEvent {
+  const SettingsUpdateDownloadCancelled();
+}
+
+final class SettingsUpdateIgnored extends SettingsEvent {
+  const SettingsUpdateIgnored();
+}
+
+final class SettingsUpdateInstallRequested extends SettingsEvent {
+  const SettingsUpdateInstallRequested();
+}
+
+final class SettingsDebugUpdateTestRequested extends SettingsEvent {
+  const SettingsDebugUpdateTestRequested({this.automatic = false});
+
+  final bool automatic;
+
+  @override
+  List<Object?> get props => [automatic];
+}
+
+final class _SettingsUpdateDownloadEventReceived extends SettingsEvent {
+  const _SettingsUpdateDownloadEventReceived(this.event);
+
+  final AppUpdateDownloadEvent event;
+
+  @override
+  List<Object?> get props => [event];
 }
 
 final class SettingsBatteryOptimizationRefreshRequested extends SettingsEvent {
@@ -113,6 +167,9 @@ final class SettingsConnectionHapticsChanged extends SettingsEvent {
   List<Object?> get props => [enabled];
 }
 
+const bool _kDefaultUpdaterEnabled =
+    !AppUpdateBridge.compileTimeUpdaterDisabled;
+
 class SettingsState extends Equatable {
   const SettingsState({
     this.loading = true,
@@ -128,6 +185,8 @@ class SettingsState extends Equatable {
     this.installedVersion,
     this.installedVersionError,
     this.installedSemanticVersion,
+    this.updaterEnabled = _kDefaultUpdaterEnabled,
+    this.autoUpdateCheckEnabled = false,
     this.updateCheckConsentGranted = false,
     this.appUpdateStatus = AppUpdateStatus.idle,
     this.latestReleaseVersion,
@@ -135,6 +194,8 @@ class SettingsState extends Equatable {
     this.updateErrorMessage,
     this.updateErrorKind,
     this.updateErrorStatusCode,
+    this.updatePromptId = 0,
+    this.updateDownloadState = const AppUpdateDownloadState(),
     this.batteryOptimizationStatus = const BatteryOptimizationStatus.unknown(),
     this.batteryOptimizationBusy = false,
     this.message,
@@ -153,6 +214,8 @@ class SettingsState extends Equatable {
   final String? installedVersion;
   final String? installedVersionError;
   final SemanticVersion? installedSemanticVersion;
+  final bool updaterEnabled;
+  final bool autoUpdateCheckEnabled;
   final bool updateCheckConsentGranted;
   final AppUpdateStatus appUpdateStatus;
   final String? latestReleaseVersion;
@@ -160,6 +223,8 @@ class SettingsState extends Equatable {
   final String? updateErrorMessage;
   final AppUpdateErrorKind? updateErrorKind;
   final int? updateErrorStatusCode;
+  final int updatePromptId;
+  final AppUpdateDownloadState updateDownloadState;
   final BatteryOptimizationStatus batteryOptimizationStatus;
   final bool batteryOptimizationBusy;
   final HomeMessage? message;
@@ -182,6 +247,8 @@ class SettingsState extends Equatable {
     bool clearInstalledVersionError = false,
     SemanticVersion? installedSemanticVersion,
     bool preserveInstalledSemanticVersion = true,
+    bool? updaterEnabled,
+    bool? autoUpdateCheckEnabled,
     bool? updateCheckConsentGranted,
     AppUpdateStatus? appUpdateStatus,
     String? latestReleaseVersion,
@@ -190,6 +257,8 @@ class SettingsState extends Equatable {
     AppUpdateErrorKind? updateErrorKind,
     int? updateErrorStatusCode,
     bool clearUpdateErrorMessage = false,
+    int? updatePromptId,
+    AppUpdateDownloadState? updateDownloadState,
     BatteryOptimizationStatus? batteryOptimizationStatus,
     bool? batteryOptimizationBusy,
     HomeMessage? message,
@@ -220,6 +289,9 @@ class SettingsState extends Equatable {
       installedSemanticVersion: preserveInstalledSemanticVersion
           ? (installedSemanticVersion ?? this.installedSemanticVersion)
           : installedSemanticVersion,
+      updaterEnabled: updaterEnabled ?? this.updaterEnabled,
+      autoUpdateCheckEnabled:
+          autoUpdateCheckEnabled ?? this.autoUpdateCheckEnabled,
       updateCheckConsentGranted:
           updateCheckConsentGranted ?? this.updateCheckConsentGranted,
       appUpdateStatus: appUpdateStatus ?? this.appUpdateStatus,
@@ -234,6 +306,8 @@ class SettingsState extends Equatable {
       updateErrorStatusCode: clearUpdateErrorMessage
           ? null
           : (updateErrorStatusCode ?? this.updateErrorStatusCode),
+      updatePromptId: updatePromptId ?? this.updatePromptId,
+      updateDownloadState: updateDownloadState ?? this.updateDownloadState,
       batteryOptimizationStatus:
           batteryOptimizationStatus ?? this.batteryOptimizationStatus,
       batteryOptimizationBusy:
@@ -257,6 +331,8 @@ class SettingsState extends Equatable {
     installedVersion,
     installedVersionError,
     installedSemanticVersion,
+    updaterEnabled,
+    autoUpdateCheckEnabled,
     updateCheckConsentGranted,
     appUpdateStatus,
     latestReleaseVersion,
@@ -264,6 +340,8 @@ class SettingsState extends Equatable {
     updateErrorMessage,
     updateErrorKind,
     updateErrorStatusCode,
+    updatePromptId,
+    updateDownloadState,
     batteryOptimizationStatus,
     batteryOptimizationBusy,
     message,
@@ -276,8 +354,11 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     this._appVersionRepository,
     this._appUpdateRepository,
     this._logsRepository,
-    this._tunnelRepository,
-  ) : super(const SettingsState()) {
+    this._tunnelRepository, {
+    bool? useDebugSelfUpdateForAutoCheck,
+  }) : _useDebugSelfUpdateForAutoCheck =
+           useDebugSelfUpdateForAutoCheck ?? kDebugMode,
+       super(const SettingsState()) {
     on<SettingsStarted>(_onStarted);
     on<SettingsConnectionModeChanged>(_onConnectionModeChanged);
     on<SettingsSplitTunnelSettingsChanged>(_onSplitTunnelSettingsChanged);
@@ -289,6 +370,13 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     on<SettingsConnectionHapticsChanged>(_onConnectionHapticsChanged);
     on<SettingsVersionCheckRequested>(_onVersionCheckRequested);
     on<SettingsVersionCheckConsentGranted>(_onVersionCheckConsentGranted);
+    on<SettingsAutoUpdateCheckChanged>(_onAutoUpdateCheckChanged);
+    on<SettingsUpdateDownloadRequested>(_onUpdateDownloadRequested);
+    on<SettingsUpdateDownloadCancelled>(_onUpdateDownloadCancelled);
+    on<SettingsUpdateIgnored>(_onUpdateIgnored);
+    on<SettingsUpdateInstallRequested>(_onUpdateInstallRequested);
+    on<SettingsDebugUpdateTestRequested>(_onDebugUpdateTestRequested);
+    on<_SettingsUpdateDownloadEventReceived>(_onUpdateDownloadEventReceived);
     on<SettingsBatteryOptimizationRefreshRequested>(
       _onBatteryOptimizationRefreshRequested,
     );
@@ -313,6 +401,13 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
             add(SettingsBatteryOptimizationStatusChanged(status));
           }
         });
+    _updateDownloadSubscription = _appUpdateRepository.downloadEvents.listen((
+      event,
+    ) {
+      if (!isClosed) {
+        add(_SettingsUpdateDownloadEventReceived(event));
+      }
+    });
   }
 
   final SettingsRepository _settingsRepository;
@@ -320,7 +415,9 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   final AppUpdateRepository _appUpdateRepository;
   final LogsRepository _logsRepository;
   final TunnelRepository _tunnelRepository;
+  final bool _useDebugSelfUpdateForAutoCheck;
   StreamSubscription<BatteryOptimizationStatus>? _batteryStatusSubscription;
+  StreamSubscription<AppUpdateDownloadEvent>? _updateDownloadSubscription;
   int _messageId = 0;
   bool _batteryOptimizationConnectPromptInFlight = false;
   bool _batteryRefreshInFlight = false;
@@ -336,6 +433,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     }
     _debouncedLogTimers.clear();
     await _batteryStatusSubscription?.cancel();
+    await _updateDownloadSubscription?.cancel();
     return super.close();
   }
 
@@ -367,6 +465,10 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         .getBatteryOptimizationStatus();
     final updateCheckConsentFuture = _settingsRepository
         .loadUpdateCheckConsentGranted();
+    final autoUpdateCheckEnabledFuture = _settingsRepository
+        .loadAutoUpdateCheckEnabled();
+    final updaterEnabledFuture = _appUpdateRepository.isUpdaterEnabled();
+    final freshColdLaunchFuture = _appUpdateRepository.consumeFreshColdLaunch();
 
     final connectionMode = await connectionModeFuture;
     final splitTunnelSettings = await splitTunnelSettingsFuture;
@@ -376,6 +478,10 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final connectionHapticsEnabled = await connectionHapticsEnabledFuture;
     final batteryOptimizationStatus = await batteryOptimizationStatusFuture;
     final updateCheckConsentGranted = await updateCheckConsentFuture;
+    final autoUpdateCheckEnabled = await autoUpdateCheckEnabledFuture;
+    final updaterEnabled =
+        !AppUpdateBridge.compileTimeUpdaterDisabled &&
+        await updaterEnabledFuture;
 
     emit(
       state.copyWith(
@@ -387,6 +493,8 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         ipCheckSettings: ipCheckSettings,
         connectionHapticsEnabled: connectionHapticsEnabled,
         batteryOptimizationStatus: batteryOptimizationStatus,
+        updaterEnabled: updaterEnabled,
+        autoUpdateCheckEnabled: updaterEnabled && autoUpdateCheckEnabled,
         updateCheckConsentGranted: updateCheckConsentGranted,
         clearConnectivityUrlError: true,
         clearIpCheckUrlError: true,
@@ -395,6 +503,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     );
 
     final installedVersion = await installedVersionFuture;
+    final isFreshColdLaunch = await freshColdLaunchFuture;
     if (installedVersion.errorReason != null) {
       _appendLog(LogLevel.warning, 'version: ${installedVersion.errorReason!}');
     }
@@ -408,6 +517,24 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         installedVersionLoaded: true,
       ),
     );
+
+    if (updaterEnabled && autoUpdateCheckEnabled) {
+      if (!updateCheckConsentGranted) {
+        _appendLog(
+          LogLevel.info,
+          'update: auto-check skipped (consent not granted)',
+        );
+      } else if (!isFreshColdLaunch) {
+        _appendLog(
+          LogLevel.info,
+          'update: auto-check skipped (recovered from recent apps)',
+        );
+      } else if (_useDebugSelfUpdateForAutoCheck) {
+        add(const SettingsDebugUpdateTestRequested(automatic: true));
+      } else {
+        add(const SettingsVersionCheckRequested(automatic: true));
+      }
+    }
   }
 
   Future<void> _onBatteryOptimizationRefreshRequested(
@@ -760,6 +887,14 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     SettingsVersionCheckRequested event,
     Emitter<SettingsState> emit,
   ) async {
+    if (!state.updaterEnabled) return;
+    final phase = state.updateDownloadState.phase;
+    if (phase == AppUpdateDialogPhase.downloading ||
+        phase == AppUpdateDialogPhase.verifying) {
+      return;
+    }
+
+    final checkKind = event.automatic ? 'auto-check' : 'check';
     if (!state.updateCheckConsentGranted) {
       emit(
         state.copyWith(
@@ -775,7 +910,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       return;
     }
 
-    _appendLog(LogLevel.debug, 'update: checking GitHub releases');
+    _appendLog(LogLevel.info, 'update: $checkKind started');
     emit(
       state.copyWith(
         appUpdateStatus: AppUpdateStatus.loading,
@@ -797,6 +932,73 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
                 'Installed version unavailable, so this build cannot be compared.')
           : null;
 
+      if (status == AppUpdateStatus.updateAvailable) {
+        final supportedAbis = await _appUpdateRepository.getSupportedAbis();
+        final asset = release.selectApkAsset(supportedAbis);
+        if (asset == null) {
+          _appendLog(
+            LogLevel.info,
+            'update: $checkKind found ${release.versionLabel} with no compatible APK asset',
+          );
+          emit(
+            state.copyWith(
+              appUpdateStatus: AppUpdateStatus.error,
+              latestReleaseVersion: release.versionLabel,
+              latestReleaseUrl: release.htmlUrl,
+              updateErrorKind: AppUpdateErrorKind.noCompatibleApk,
+              updateErrorMessage:
+                  'No compatible APK asset was found for this device.',
+            ),
+          );
+          return;
+        }
+
+        final sha256 = await _appUpdateRepository.resolveAssetSha256(
+          release,
+          asset,
+        );
+        if (sha256 == null) {
+          _appendLog(
+            LogLevel.info,
+            'update: $checkKind found ${release.versionLabel} but SHA-256 is unavailable',
+          );
+          emit(
+            state.copyWith(
+              appUpdateStatus: AppUpdateStatus.error,
+              latestReleaseVersion: release.versionLabel,
+              latestReleaseUrl: release.htmlUrl,
+              updateErrorKind: AppUpdateErrorKind.sha256Unavailable,
+              updateErrorMessage:
+                  'SHA-256 checksum is unavailable for this release.',
+            ),
+          );
+          return;
+        }
+
+        _appendLog(
+          LogLevel.info,
+          'update: $checkKind update available installed=${state.installedVersion ?? 'unknown'} latest=${release.versionLabel} asset=${asset.name}',
+        );
+        emit(
+          state.copyWith(
+            appUpdateStatus: AppUpdateStatus.updateAvailable,
+            latestReleaseVersion: release.versionLabel,
+            latestReleaseUrl: release.htmlUrl,
+            clearUpdateErrorMessage: true,
+            updatePromptId: state.updatePromptId + 1,
+            updateDownloadState: AppUpdateDownloadState(
+              phase: AppUpdateDialogPhase.ready,
+              releaseVersion: release.versionLabel,
+              assetName: asset.name,
+              downloadUrl: asset.downloadUrl,
+              expectedSha256: sha256,
+              totalBytes: asset.sizeBytes,
+            ),
+          ),
+        );
+        return;
+      }
+
       emit(
         state.copyWith(
           appUpdateStatus: status,
@@ -808,20 +1010,20 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       );
       if (status == AppUpdateStatus.comparisonUnavailable) {
         _appendLog(
-          LogLevel.warning,
-          'update: fetched ${release.versionLabel} but could not compare installed build. ${updateMessage ?? ''}'
+          LogLevel.info,
+          'update: $checkKind fetched ${release.versionLabel} but could not compare installed build. ${updateMessage ?? ''}'
               .trim(),
         );
       } else {
         _appendLog(
-          LogLevel.debug,
-          'update: check complete status=${status.name} latest=${release.versionLabel}',
+          LogLevel.info,
+          'update: $checkKind status=${status.name} latest=${release.versionLabel}',
         );
       }
     } on AppUpdateException catch (error) {
       _appendLog(
-        LogLevel.warning,
-        'update: ${error.userMessage}${error.details == null ? '' : ' ${error.details!}'}',
+        LogLevel.info,
+        'update: $checkKind failed (${error.userMessage})${error.details == null ? '' : ' ${error.details!}'}',
       );
       emit(
         state.copyWith(
@@ -832,7 +1034,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         ),
       );
     } catch (error) {
-      _appendLog(LogLevel.error, 'update: unexpected failure $error');
+      _appendLog(LogLevel.info, 'update: $checkKind unexpected failure $error');
       emit(
         state.copyWith(
           appUpdateStatus: AppUpdateStatus.error,
@@ -848,10 +1050,310 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     SettingsVersionCheckConsentGranted event,
     Emitter<SettingsState> emit,
   ) async {
+    if (!state.updaterEnabled) return;
     await _settingsRepository.saveUpdateCheckConsentGranted(true);
-    _appendLog(LogLevel.debug, 'update: consent granted by user');
+    _appendLog(LogLevel.info, 'update: consent granted by user');
     emit(state.copyWith(updateCheckConsentGranted: true));
     add(const SettingsVersionCheckRequested());
+  }
+
+  Future<void> _onAutoUpdateCheckChanged(
+    SettingsAutoUpdateCheckChanged event,
+    Emitter<SettingsState> emit,
+  ) async {
+    if (!state.updaterEnabled) return;
+    var consentGranted = state.updateCheckConsentGranted;
+    if (event.enabled && event.grantConsent && !consentGranted) {
+      await _settingsRepository.saveUpdateCheckConsentGranted(true);
+      consentGranted = true;
+    }
+    await _settingsRepository.saveAutoUpdateCheckEnabled(event.enabled);
+    _appendLog(
+      LogLevel.info,
+      'update: auto-check ${event.enabled ? 'enabled' : 'disabled'}',
+    );
+    emit(
+      state.copyWith(
+        autoUpdateCheckEnabled: event.enabled,
+        updateCheckConsentGranted: consentGranted,
+      ),
+    );
+  }
+
+  Future<void> _onUpdateDownloadRequested(
+    SettingsUpdateDownloadRequested event,
+    Emitter<SettingsState> emit,
+  ) async {
+    if (!state.updaterEnabled) return;
+    final current = state.updateDownloadState;
+    if (current.phase != AppUpdateDialogPhase.ready &&
+        current.phase != AppUpdateDialogPhase.failed) {
+      return;
+    }
+    final expectedSha256 = current.expectedSha256;
+    final assetName = current.assetName;
+    if (expectedSha256 == null || assetName == null) return;
+
+    emit(
+      state.copyWith(
+        updateDownloadState: current.copyWith(
+          phase: AppUpdateDialogPhase.downloading,
+          bytesReceived: 0,
+          clearError: true,
+        ),
+      ),
+    );
+
+    try {
+      if (current.isDebugTest) {
+        _appendLog(
+          LogLevel.info,
+          'update: debug update test copy started asset=$assetName',
+        );
+        await _appUpdateRepository.startDebugSelfUpdateCopy(
+          expectedSha256: expectedSha256,
+        );
+      } else {
+        final downloadUrl = current.downloadUrl;
+        if (downloadUrl == null) {
+          emit(
+            state.copyWith(
+              updateDownloadState: current.copyWith(
+                phase: AppUpdateDialogPhase.failed,
+                errorCode: 'invalid_url',
+                errorMessage: 'Download URL is missing.',
+              ),
+            ),
+          );
+          return;
+        }
+        _appendLog(LogLevel.info, 'update: download started asset=$assetName');
+        await _appUpdateRepository.startDownload(
+          url: downloadUrl,
+          fileName: assetName,
+          expectedSha256: expectedSha256,
+          sizeBytes: current.totalBytes > 0 ? current.totalBytes : null,
+        );
+      }
+    } catch (error) {
+      _appendLog(LogLevel.info, 'update: download failed ($error)');
+      emit(
+        state.copyWith(
+          updateDownloadState: state.updateDownloadState.copyWith(
+            phase: AppUpdateDialogPhase.failed,
+            errorCode: 'start_failed',
+            errorMessage: error.toString(),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _onUpdateDownloadCancelled(
+    SettingsUpdateDownloadCancelled event,
+    Emitter<SettingsState> emit,
+  ) async {
+    await _appUpdateRepository.cancelDownload();
+    _appendLog(LogLevel.info, 'update: download cancelled');
+    emit(state.copyWith(updateDownloadState: const AppUpdateDownloadState()));
+  }
+
+  void _onUpdateIgnored(
+    SettingsUpdateIgnored event,
+    Emitter<SettingsState> emit,
+  ) {
+    final version = state.updateDownloadState.releaseVersion;
+    _appendLog(
+      LogLevel.info,
+      'update: prompt ignored${version == null ? '' : ' version=$version'}',
+    );
+    emit(state.copyWith(updateDownloadState: const AppUpdateDownloadState()));
+  }
+
+  Future<void> _onUpdateInstallRequested(
+    SettingsUpdateInstallRequested event,
+    Emitter<SettingsState> emit,
+  ) async {
+    if (!state.updaterEnabled) return;
+    final current = state.updateDownloadState;
+    if (current.phase != AppUpdateDialogPhase.readyToInstall) return;
+    final fileName = current.downloadedFileName;
+    if (fileName == null || fileName.isEmpty) return;
+
+    try {
+      final launched = await _appUpdateRepository.installApk(fileName);
+      if (launched) {
+        _appendLog(
+          LogLevel.info,
+          'update: launched Android installer asset=$fileName',
+        );
+      } else {
+        _appendLog(
+          LogLevel.info,
+          'update: installer launch returned false asset=$fileName',
+        );
+        emit(
+          state.copyWith(
+            updateDownloadState: current.copyWith(
+              phase: AppUpdateDialogPhase.failed,
+              errorCode: 'install_failed',
+              errorMessage: 'Could not launch Android installer.',
+            ),
+          ),
+        );
+      }
+    } catch (error) {
+      _appendLog(LogLevel.info, 'update: installer launch failed ($error)');
+      emit(
+        state.copyWith(
+          updateDownloadState: current.copyWith(
+            phase: AppUpdateDialogPhase.failed,
+            errorCode: 'install_failed',
+            errorMessage: error.toString(),
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _onDebugUpdateTestRequested(
+    SettingsDebugUpdateTestRequested event,
+    Emitter<SettingsState> emit,
+  ) async {
+    if (!kDebugMode || !state.updaterEnabled) return;
+    final currentPhase = state.updateDownloadState.phase;
+    if (currentPhase == AppUpdateDialogPhase.downloading ||
+        currentPhase == AppUpdateDialogPhase.verifying) {
+      return;
+    }
+
+    final prefix = event.automatic
+        ? 'update: auto-check debug update test'
+        : 'update: debug update test';
+    try {
+      final info = await _appUpdateRepository.getDebugSelfApkInfo();
+      if (info == null) {
+        _appendLog(LogLevel.info, '$prefix unavailable (no APK info)');
+        if (!event.automatic) {
+          emit(
+            state.copyWith(
+              message: _nextMessage(
+                'Installed APK could not be read for update test.',
+                error: true,
+              ),
+            ),
+          );
+        }
+        return;
+      }
+
+      _appendLog(
+        LogLevel.info,
+        '$prefix started asset=${info.fileName} bytes=${info.sizeBytes}',
+      );
+      emit(
+        state.copyWith(
+          updatePromptId: state.updatePromptId + 1,
+          updateDownloadState: AppUpdateDownloadState(
+            phase: AppUpdateDialogPhase.ready,
+            releaseVersion: '99.0.0-test',
+            assetName: info.fileName,
+            expectedSha256: info.sha256,
+            totalBytes: info.sizeBytes,
+            isDebugTest: true,
+          ),
+        ),
+      );
+    } catch (error) {
+      _appendLog(LogLevel.info, '$prefix failed ($error)');
+      if (!event.automatic) {
+        emit(
+          state.copyWith(
+            message: _nextMessage('Update test failed: $error', error: true),
+          ),
+        );
+      }
+    }
+  }
+
+  void _onUpdateDownloadEventReceived(
+    _SettingsUpdateDownloadEventReceived event,
+    Emitter<SettingsState> emit,
+  ) {
+    final current = state.updateDownloadState;
+    if (current.phase == AppUpdateDialogPhase.idle) return;
+    final payload = event.event;
+    switch (payload.phase) {
+      case AppUpdateDownloadEventPhase.downloading:
+        emit(
+          state.copyWith(
+            updateDownloadState: current.copyWith(
+              phase: AppUpdateDialogPhase.downloading,
+              bytesReceived: payload.bytesReceived,
+              totalBytes: payload.totalBytes > 0
+                  ? payload.totalBytes
+                  : current.totalBytes,
+              clearError: true,
+            ),
+          ),
+        );
+      case AppUpdateDownloadEventPhase.verifying:
+        emit(
+          state.copyWith(
+            updateDownloadState: current.copyWith(
+              phase: AppUpdateDialogPhase.verifying,
+              bytesReceived: payload.bytesReceived > 0
+                  ? payload.bytesReceived
+                  : current.totalBytes,
+              totalBytes: payload.totalBytes > 0
+                  ? payload.totalBytes
+                  : current.totalBytes,
+              clearError: true,
+            ),
+          ),
+        );
+      case AppUpdateDownloadEventPhase.verified:
+        final fileName = payload.fileName ?? current.assetName;
+        _appendLog(
+          LogLevel.info,
+          'update: SHA-256 verified asset=${fileName ?? 'apk'}',
+        );
+        emit(
+          state.copyWith(
+            updateDownloadState: current.copyWith(
+              phase: AppUpdateDialogPhase.readyToInstall,
+              bytesReceived: payload.bytesReceived > 0
+                  ? payload.bytesReceived
+                  : current.totalBytes,
+              totalBytes: payload.totalBytes > 0
+                  ? payload.totalBytes
+                  : current.totalBytes,
+              downloadedFileName: fileName,
+              clearError: true,
+            ),
+          ),
+        );
+      case AppUpdateDownloadEventPhase.cancelled:
+        if (current.phase != AppUpdateDialogPhase.idle) {
+          emit(
+            state.copyWith(updateDownloadState: const AppUpdateDownloadState()),
+          );
+        }
+      case AppUpdateDownloadEventPhase.failed:
+        _appendLog(
+          LogLevel.info,
+          'update: download failed code=${payload.errorCode ?? 'unknown'}',
+        );
+        emit(
+          state.copyWith(
+            updateDownloadState: current.copyWith(
+              phase: AppUpdateDialogPhase.failed,
+              errorCode: payload.errorCode ?? 'unknown',
+              errorMessage: payload.errorMessage,
+            ),
+          ),
+        );
+    }
   }
 
   void _appendLog(

@@ -18,6 +18,7 @@ import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.net.VpnService
 import android.os.Build
+import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -52,14 +53,20 @@ class MainActivity : FlutterActivity() {
     private var quickSettingsChannel: MethodChannel? = null
     private var profileTransferChannel: MethodChannel? = null
     private var subscriptionChannel: MethodChannel? = null
+    private var appUpdateChannel: MethodChannel? = null
     private var profileTransferConsumerReady = false
     private var quickSettingsConnectConsumerReady = false
     private var pendingQuickSettingsConnect = false
+    private var freshColdLaunchPending = false
     private val pendingProfileTransfers = mutableListOf<Map<String, String?>>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val diagnosticsExecutor =
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "tf-diagnostics").apply { isDaemon = true }
+        }
+    private val appUpdateExecutor =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "tf-app-update").apply { isDaemon = true }
         }
     private val profileTransferExecutor =
         ThreadPoolExecutor(
@@ -72,6 +79,23 @@ class MainActivity : FlutterActivity() {
                 Thread(runnable, "tf-profile-import").apply { isDaemon = true }
             },
         )
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val launchedFromHistory =
+            ((intent?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+        freshColdLaunchPending =
+            AppUpdateInstaller.UPDATER_ENABLED &&
+                savedInstanceState == null &&
+                !launchedFromHistory
+        if (AppUpdateInstaller.UPDATER_ENABLED && savedInstanceState == null) {
+            runCatching {
+                appUpdateExecutor.execute {
+                    AppUpdateInstaller.cleanupCachedUpdates(applicationContext)
+                }
+            }
+        }
+    }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -109,6 +133,129 @@ class MainActivity : FlutterActivity() {
                 flutterEngine.dartExecutor.binaryMessenger,
                 AppInfoContract.METHOD_CHANNEL,
             )
+        appUpdateChannel =
+            MethodChannel(
+                flutterEngine.dartExecutor.binaryMessenger,
+                AppUpdateContract.METHOD_CHANNEL,
+            ).also { channel ->
+                channel.setMethodCallHandler { call, result ->
+                    when (call.method) {
+                        AppUpdateContract.IS_UPDATER_ENABLED -> {
+                            result.success(AppUpdateInstaller.UPDATER_ENABLED)
+                        }
+                        AppUpdateContract.CONSUME_FRESH_COLD_LAUNCH -> {
+                            val pending = freshColdLaunchPending
+                            freshColdLaunchPending = false
+                            result.success(pending)
+                        }
+                        AppUpdateContract.GET_SUPPORTED_ABIS -> {
+                            result.success(Build.SUPPORTED_ABIS.toList())
+                        }
+                        AppUpdateContract.START_DOWNLOAD -> {
+                            if (!AppUpdateInstaller.UPDATER_ENABLED) {
+                                result.error("updater_disabled", "In-app updater is disabled in this build.", null)
+                                return@setMethodCallHandler
+                            }
+                            val args = call.arguments as? Map<*, *>
+                            val url = args?.get(AppUpdateContract.ARG_URL)?.toString().orEmpty()
+                            val fileName = args?.get(AppUpdateContract.ARG_FILE_NAME)?.toString().orEmpty()
+                            val expectedSha256 = args?.get(AppUpdateContract.ARG_EXPECTED_SHA256)?.toString().orEmpty()
+                            val expectedSizeBytes = (args?.get(AppUpdateContract.ARG_SIZE_BYTES) as? Number)?.toLong()
+                            try {
+                                appUpdateExecutor.execute {
+                                    AppUpdateInstaller.startDownload(
+                                        context = applicationContext,
+                                        rawUrl = url,
+                                        fileName = fileName,
+                                        expectedSha256 = expectedSha256,
+                                        expectedSizeBytes = expectedSizeBytes,
+                                    ) { event ->
+                                        mainHandler.post {
+                                            appUpdateChannel?.invokeMethod(AppUpdateContract.ON_DOWNLOAD_EVENT, event)
+                                        }
+                                    }
+                                }
+                                result.success(null)
+                            } catch (e: RejectedExecutionException) {
+                                result.error("update_executor_unavailable", e.message, null)
+                            }
+                        }
+                        AppUpdateContract.CANCEL_DOWNLOAD -> {
+                            AppUpdateInstaller.cancelDownload()
+                            result.success(null)
+                        }
+                        AppUpdateContract.INSTALL_APK -> {
+                            if (!AppUpdateInstaller.UPDATER_ENABLED) {
+                                result.success(false)
+                                return@setMethodCallHandler
+                            }
+                            val fileName = call.arguments as? String
+                            if (fileName.isNullOrBlank()) {
+                                result.error("bad_args", "APK filename required", null)
+                                return@setMethodCallHandler
+                            }
+                            try {
+                                result.success(AppUpdateInstaller.installApk(this, fileName))
+                            } catch (e: ActivityNotFoundException) {
+                                AppLog.w(TAG, "installApk no installer activity: ${e.message}")
+                                result.error("no_installer", e.message, null)
+                            } catch (e: SecurityException) {
+                                AppLog.w(TAG, "installApk security error: ${e.message}")
+                                result.error("install_security", e.message, null)
+                            } catch (e: Exception) {
+                                AppLog.w(TAG, "installApk failed: ${e.message}")
+                                result.error("install_failed", e.message, null)
+                            }
+                        }
+                        AppUpdateContract.GET_DEBUG_SELF_APK_INFO -> {
+                            if (!AppUpdateInstaller.UPDATER_ENABLED) {
+                                result.success(null)
+                                return@setMethodCallHandler
+                            }
+                            try {
+                                appUpdateExecutor.execute {
+                                    val info = AppUpdateInstaller.getDebugSelfApkInfo(applicationContext)
+                                    val payload =
+                                        info?.let {
+                                            mapOf(
+                                                AppUpdateContract.ARG_FILE_NAME to it.fileName,
+                                                AppUpdateContract.ARG_SIZE_BYTES to it.sizeBytes,
+                                                AppUpdateContract.ARG_SHA256 to it.sha256,
+                                            )
+                                        }
+                                    mainHandler.post { result.success(payload) }
+                                }
+                            } catch (e: RejectedExecutionException) {
+                                result.error("update_executor_unavailable", e.message, null)
+                            }
+                        }
+                        AppUpdateContract.START_DEBUG_SELF_UPDATE_COPY -> {
+                            if (!AppUpdateInstaller.UPDATER_ENABLED) {
+                                result.error("updater_disabled", "In-app updater is disabled in this build.", null)
+                                return@setMethodCallHandler
+                            }
+                            val args = call.arguments as? Map<*, *>
+                            val expectedSha256 = args?.get(AppUpdateContract.ARG_EXPECTED_SHA256)?.toString().orEmpty()
+                            try {
+                                appUpdateExecutor.execute {
+                                    AppUpdateInstaller.startDebugSelfUpdateCopy(
+                                        context = applicationContext,
+                                        expectedSha256 = expectedSha256,
+                                    ) { event ->
+                                        mainHandler.post {
+                                            appUpdateChannel?.invokeMethod(AppUpdateContract.ON_DOWNLOAD_EVENT, event)
+                                        }
+                                    }
+                                }
+                                result.success(null)
+                            } catch (e: RejectedExecutionException) {
+                                result.error("update_executor_unavailable", e.message, null)
+                            }
+                        }
+                        else -> result.notImplemented()
+                    }
+                }
+            }
         profileTransferConsumerReady = false
         profileTransferChannel =
             MethodChannel(
@@ -470,6 +617,8 @@ class MainActivity : FlutterActivity() {
         pendingQuickSettingsConnect = false
         profileTransferChannel = null
         quickSettingsChannel = null
+        appUpdateChannel = null
+        AppUpdateInstaller.cancelDownload()
         subscriptionChannel?.let(SubscriptionLiveBridge::detach)
         subscriptionChannel = null
         mainHandler.removeCallbacksAndMessages(PROFILE_IMPORT_CALLBACK_TOKEN)
@@ -477,6 +626,7 @@ class MainActivity : FlutterActivity() {
         mainHandler.removeCallbacksAndMessages(BATTERY_PERMISSION_RESULT_CALLBACK_TOKEN)
         profileTransferExecutor.shutdownNow()
         diagnosticsExecutor.shutdownNow()
+        appUpdateExecutor.shutdownNow()
         vpnChannel?.let { VpnTunnelEvents.detach(it) }
         vpnChannel = null
         super.onDestroy()

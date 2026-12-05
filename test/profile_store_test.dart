@@ -1238,5 +1238,20 @@ void main() {
         }
       },
     );
+
+    test('autoUpdateCheckEnabled defaults to false and persists', () async {
+      SharedPreferences.setMockInitialValues({});
+      final prefs = await SharedPreferences.getInstance();
+      final store = ProfileStore(
+        prefsOverride: prefs,
+        secretsOverride: MemorySecretStore(),
+      );
+
+      expect(await store.loadAutoUpdateCheckEnabled(), isFalse);
+      await store.saveAutoUpdateCheckEnabled(true);
+      expect(await store.loadAutoUpdateCheckEnabled(), isTrue);
+      await store.saveAutoUpdateCheckEnabled(false);
+      expect(await store.loadAutoUpdateCheckEnabled(), isFalse);
+    });
   });
 }

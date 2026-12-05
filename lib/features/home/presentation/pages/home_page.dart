@@ -1,11 +1,13 @@
 import 'dart:async';
 import 'dart:ui' show ViewFocusEvent, ViewFocusState;
 
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:get_it/get_it.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/app_update_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/tunnel_error_dialog.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -80,8 +82,6 @@ class _VpnHomePageView extends StatefulWidget {
 
 class _VpnHomePageViewState extends State<_VpnHomePageView>
     with WidgetsBindingObserver {
-  static const String _kGithubReleasesUrl =
-      'https://github.com/evokelektrique/tunnel-forge/releases';
   static const String _kProjectGithubUrl =
       'https://github.com/evokelektrique/tunnel-forge';
   static const String _kTelegramUrl = 'https://t.me/TunnelForge';
@@ -93,6 +93,8 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
   int _lastSubscriptionSummaryEventId = 0;
   int _lastTunnelMessageId = 0;
   int _lastSettingsMessageId = 0;
+  int _lastUpdatePromptId = 0;
+  bool _updateDialogOpen = false;
   bool _lastTunnelUp = false;
   bool _connectionAttemptActive = false;
   int _lastLogsRevision = 0;
@@ -627,13 +629,17 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     }
   }
 
-  Future<void> _openReleasePage(String url) {
-    final t = AppL10n.of(context);
-    return _openExternalUrl(
-      url,
-      invalidMessage: t.releasePageUrlInvalid,
-      failureMessage: t.couldNotOpenReleasePage,
-    );
+  Future<void> _openAppUpdateDialog() async {
+    if (_updateDialogOpen || !mounted) return;
+    _updateDialogOpen = true;
+    try {
+      await AppUpdateDialog.show(
+        context,
+        settingsBloc: context.read<SettingsBloc>(),
+      );
+    } finally {
+      _updateDialogOpen = false;
+    }
   }
 
   void _handleMissingProfileTap(ProfilesState profilesState) {
@@ -947,6 +953,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         BlocListener<SettingsBloc, SettingsState>(
           listenWhen: (previous, current) =>
               previous.message != current.message ||
+              previous.updatePromptId != current.updatePromptId ||
               previous.loading != current.loading ||
               previous.connectionMode != current.connectionMode ||
               previous.splitTunnelSettings != current.splitTunnelSettings ||
@@ -960,6 +967,12 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
             if (message != null && message.id != _lastSettingsMessageId) {
               _lastSettingsMessageId = message.id;
               _toast(message.text, error: message.error);
+            }
+            if (state.updaterEnabled &&
+                state.updatePromptId != _lastUpdatePromptId &&
+                state.updateDownloadState.phase != AppUpdateDialogPhase.idle) {
+              _lastUpdatePromptId = state.updatePromptId;
+              unawaited(_openAppUpdateDialog());
             }
             if (!state.connectivityCheckSettings.enabled) {
               context.read<ConnectivityBloc>().add(
@@ -1224,6 +1237,22 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                     onConnectionHapticsChanged: (enabled) => context
                         .read<SettingsBloc>()
                         .add(SettingsConnectionHapticsChanged(enabled)),
+                    updaterEnabled: settingsState.updaterEnabled,
+                    autoUpdateCheckEnabled:
+                        settingsState.autoUpdateCheckEnabled,
+                    onAutoUpdateCheckChanged:
+                        (enabled, {grantConsent = false}) =>
+                            context.read<SettingsBloc>().add(
+                              SettingsAutoUpdateCheckChanged(
+                                enabled,
+                                grantConsent: grantConsent,
+                              ),
+                            ),
+                    onDebugUpdateTest: kDebugMode
+                        ? () => context.read<SettingsBloc>().add(
+                            const SettingsDebugUpdateTestRequested(),
+                          )
+                        : null,
                     onConnectionModeChanged: (mode) => context
                         .read<SettingsBloc>()
                         .add(SettingsConnectionModeChanged(mode)),
@@ -1277,9 +1306,6 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                               ? const SettingsVersionCheckRequested()
                               : const SettingsVersionCheckConsentGranted(),
                         ),
-                    onOpenReleasePage: () => _openReleasePage(
-                      settingsState.latestReleaseUrl ?? _kGithubReleasesUrl,
-                    ),
                     onOpenTelegram: () => _openExternalUrl(
                       _kTelegramUrl,
                       invalidMessage: t.telegramLinkInvalid,

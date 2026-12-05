@@ -123,6 +123,7 @@ class ProfileStore {
       'battery_optimization_connect_prompt_shown_v1';
   static const prefsKeyUpdateCheckConsentGranted =
       'update_check_consent_granted_v1';
+  static const prefsKeyAutoUpdateCheckEnabled = 'auto_update_check_enabled_v1';
   static const prefsKeySubscriptionsJson = 'vpn_subscriptions_json_v1';
   static const prefsKeyPendingSubscriptionSummariesJson =
       'vpn_pending_subscription_summaries_v1';
@@ -549,6 +550,16 @@ class ProfileStore {
   Future<void> saveUpdateCheckConsentGranted(bool granted) async {
     final p = await _prefs();
     await p.setBool(prefsKeyUpdateCheckConsentGranted, granted);
+  }
+
+  Future<bool> loadAutoUpdateCheckEnabled() async {
+    final p = await _prefs();
+    return p.getBool(prefsKeyAutoUpdateCheckEnabled) ?? false;
+  }
+
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled) async {
+    final p = await _prefs();
+    await p.setBool(prefsKeyAutoUpdateCheckEnabled, enabled);
   }
 
   Future<void> _saveProfileList(List<Profile> list) async {

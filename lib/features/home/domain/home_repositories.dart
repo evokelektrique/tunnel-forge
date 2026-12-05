@@ -70,6 +70,8 @@ abstract class SettingsRepository {
   Future<void> saveBatteryOptimizationConnectPromptShown(bool shown);
   Future<bool> loadUpdateCheckConsentGranted();
   Future<void> saveUpdateCheckConsentGranted(bool granted);
+  Future<bool> loadAutoUpdateCheckEnabled();
+  Future<void> saveAutoUpdateCheckEnabled(bool enabled);
 }
 
 abstract class AppVersionRepository {
@@ -77,7 +79,41 @@ abstract class AppVersionRepository {
 }
 
 abstract class AppUpdateRepository {
+  const AppUpdateRepository();
+
   Future<AppReleaseInfo> fetchLatestRelease();
+
+  Stream<AppUpdateDownloadEvent> get downloadEvents => const Stream.empty();
+
+  Future<bool> isUpdaterEnabled() async => true;
+
+  Future<bool> consumeFreshColdLaunch() async => false;
+
+  Future<List<String>> getSupportedAbis() async => const <String>['arm64-v8a'];
+
+  Future<String?> resolveAssetSha256(
+    AppReleaseInfo release,
+    AppReleaseAsset asset,
+  ) async => asset.sha256Digest;
+
+  Future<void> startDownload({
+    required String url,
+    required String fileName,
+    required String expectedSha256,
+    int? sizeBytes,
+  }) async {}
+
+  Future<void> cancelDownload() async {}
+
+  Future<bool> installApk(String fileName) async => false;
+
+  Future<DebugSelfApkInfo?> getDebugSelfApkInfo() async => null;
+
+  Future<void> startDebugSelfUpdateCopy({
+    required String expectedSha256,
+  }) async {}
+
+  void dispose() {}
 }
 
 abstract class TunnelRepository {

@@ -1,0 +1,77 @@
+package io.github.evokelektrique.tunnelforge
+
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.security.MessageDigest
+
+class AppUpdateInstallerTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `allows only expected GitHub HTTPS release hosts`() {
+        assertTrue(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://github.com/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
+        assertTrue(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://objects.githubusercontent.com/github-production-release-asset/123/app.apk",
+            ),
+        )
+        assertTrue(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://release-assets.githubusercontent.com/github-production-release-asset/123/app.apk",
+            ),
+        )
+        assertFalse(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "http://github.com/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
+        assertFalse(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://evil.example.com/app.apk",
+            ),
+        )
+        assertFalse(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://user:pass@github.com/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
+    }
+
+    @Test
+    fun `rejects path traversal and non-apk file names`() {
+        val updatesDir = tempFolder.newFolder("updates")
+        assertNotNull(AppUpdateInstaller.resolveSafeUpdateFile(updatesDir, "tunnel-forge-v1.0.0.apk"))
+        assertNull(AppUpdateInstaller.resolveSafeUpdateFile(updatesDir, "../escape.apk"))
+        assertNull(AppUpdateInstaller.resolveSafeUpdateFile(updatesDir, "sub/app.apk"))
+        assertNull(AppUpdateInstaller.resolveSafeUpdateFile(updatesDir, "app.zip"))
+        assertNull(AppUpdateInstaller.resolveSafeUpdateFile(updatesDir, ""))
+    }
+
+    @Test
+    fun `verifies SHA-256 digests accurately`() {
+        val file: File = tempFolder.newFile("sample.apk")
+        val content = "tunnel-forge-apk-bytes".toByteArray()
+        file.writeBytes(content)
+
+        val expectedHex =
+            MessageDigest.getInstance("SHA-256")
+                .digest(content)
+                .joinToString("") { "%02x".format(it) }
+
+        assertTrue(AppUpdateInstaller.verifyFileSha256(file, expectedHex))
+        assertTrue(AppUpdateInstaller.verifyFileSha256(file, expectedHex.uppercase()))
+        assertFalse(AppUpdateInstaller.verifyFileSha256(file, "0".repeat(64)))
+        assertFalse(AppUpdateInstaller.verifyFileSha256(file, "not-hex"))
+    }
+}
