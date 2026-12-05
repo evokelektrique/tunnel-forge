@@ -875,6 +875,60 @@ class ConnectivityCheckSettings {
   int get hashCode => Object.hash(enabled, url, timeoutMs);
 }
 
+/// Global endpoint used to fetch external IPv4 and IPv6 addresses when connected.
+class IpCheckSettings {
+  const IpCheckSettings({
+    this.enabled = defaultEnabled,
+    this.url = defaultUrl,
+    this.timeoutMs = defaultTimeoutMs,
+  });
+
+  static const bool defaultEnabled = true;
+  static const String defaultUrl = 'https://api64.ipify.org';
+  static const int defaultTimeoutMs =
+      ConnectivityCheckSettings.defaultTimeoutMs;
+
+  final bool enabled;
+  final String url;
+  final int timeoutMs;
+
+  static String normalizeUrl(String text) {
+    final trimmed = text.trim();
+    return trimmed.isEmpty ? defaultUrl : trimmed;
+  }
+
+  static int normalizeTimeoutMs(int value) =>
+      ConnectivityCheckSettings.normalizeTimeoutMs(value);
+
+  static int? parseTimeoutMs(String text) =>
+      ConnectivityCheckSettings.parseTimeoutMs(text);
+
+  static String? validateUrl(String text, {AppLocalizations? l10n}) =>
+      ConnectivityCheckSettings.validateUrl(text, l10n: l10n);
+
+  static String? validateTimeoutMs(String text, {AppLocalizations? l10n}) =>
+      ConnectivityCheckSettings.validateTimeoutMs(text, l10n: l10n);
+
+  IpCheckSettings copyWith({bool? enabled, String? url, int? timeoutMs}) {
+    return IpCheckSettings(
+      enabled: enabled ?? this.enabled,
+      url: url ?? this.url,
+      timeoutMs: timeoutMs ?? this.timeoutMs,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is IpCheckSettings &&
+        enabled == other.enabled &&
+        url == other.url &&
+        timeoutMs == other.timeoutMs;
+  }
+
+  @override
+  int get hashCode => Object.hash(enabled, url, timeoutMs);
+}
+
 /// One launchable app row from [VpnClient.listVpnCandidateApps].
 class CandidateApp {
   const CandidateApp({required this.packageName, required this.label});

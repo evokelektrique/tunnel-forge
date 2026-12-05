@@ -20,6 +20,7 @@ class _FakeSettingsRepository implements SettingsRepository {
         url: 'https://example.com/ping',
         timeoutMs: 3200,
       );
+  IpCheckSettings ipCheckSettings = const IpCheckSettings();
   bool batteryOptimizationConnectPromptShown = false;
   bool updateCheckConsentGranted = false;
   bool connectionHapticsEnabled = true;
@@ -30,6 +31,11 @@ class _FakeSettingsRepository implements SettingsRepository {
   @override
   Future<ConnectivityCheckSettings> loadConnectivityCheckSettings() async {
     return connectivityCheckSettings;
+  }
+
+  @override
+  Future<IpCheckSettings> loadIpCheckSettings() async {
+    return ipCheckSettings;
   }
 
   @override
@@ -68,6 +74,11 @@ class _FakeSettingsRepository implements SettingsRepository {
     ConnectivityCheckSettings settings,
   ) async {
     connectivityCheckSettings = settings;
+  }
+
+  @override
+  Future<void> saveIpCheckSettings(IpCheckSettings settings) async {
+    ipCheckSettings = settings;
   }
 
   @override
@@ -1262,5 +1273,60 @@ void main() {
         );
       },
     );
+
+    test('updates, validates, persists, and logs IP check settings', () async {
+      final settingsRepo = _FakeSettingsRepository();
+      final versionRepo = _FakeAppVersionRepository(
+        const AppVersionInfo(
+          displayVersion: '0.3.0+11',
+          semanticVersion: SemanticVersion(major: 0, minor: 3, patch: 0),
+        ),
+      );
+      final updateRepo = _FakeAppUpdateRepository();
+      final logs = _FakeLogsRepository();
+      final tunnel = _FakeTunnelRepository();
+      final bloc = SettingsBloc(
+        settingsRepo,
+        versionRepo,
+        updateRepo,
+        logs,
+        tunnel,
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const SettingsStarted());
+      await Future<void>.delayed(Duration.zero);
+      expect(bloc.state.ipCheckSettings.url, 'https://api64.ipify.org');
+      expect(bloc.state.ipCheckSettings.timeoutMs, 5000);
+
+      bloc.add(
+        const SettingsIpCheckSettingsChanged(
+          IpCheckSettings(url: 'not-a-url', timeoutMs: 3000),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(logs.appended.last.level, LogLevel.warning);
+      expect(logs.appended.last.message, 'IP check settings rejected');
+      expect(bloc.state.ipCheckUrlError, isNotNull);
+
+      bloc.add(
+        const SettingsIpCheckSettingsChanged(
+          IpCheckSettings(
+            enabled: false,
+            url: 'https://secret.example.com/ip',
+            timeoutMs: 4500,
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(bloc.state.ipCheckSettings.enabled, isFalse);
+      expect(bloc.state.ipCheckSettings.url, 'https://secret.example.com/ip');
+      expect(bloc.state.ipCheckSettings.timeoutMs, 4500);
+      expect(settingsRepo.ipCheckSettings.enabled, isFalse);
+      expect(
+        logs.appended.last.message,
+        'IP check settings updated enabled=false url=[REDACTED_URI] timeoutMs=4500',
+      );
+    });
   });
 }

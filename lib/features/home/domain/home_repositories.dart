@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
@@ -59,6 +60,8 @@ abstract class SettingsRepository {
   Future<void> saveConnectivityCheckSettings(
     ConnectivityCheckSettings settings,
   );
+  Future<IpCheckSettings> loadIpCheckSettings();
+  Future<void> saveIpCheckSettings(IpCheckSettings settings);
   Future<bool> loadConnectionHapticsEnabled();
   Future<void> saveConnectionHapticsEnabled(bool enabled);
   Future<LogDisplayLevel> loadLogDisplayLevel();
@@ -110,6 +113,13 @@ abstract class TunnelRepository {
 abstract class ConnectivityRepository {
   Future<ConnectivityPingResult> ping(
     ConnectivityPingRequest request, {
+    Future<void>? cancelSignal,
+  });
+}
+
+abstract class IpCheckRepository {
+  Future<IpCheckResult> check(
+    IpCheckRequest request, {
     Future<void>? cancelSignal,
   });
 }

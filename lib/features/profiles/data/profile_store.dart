@@ -113,6 +113,9 @@ class ProfileStore {
   static const prefsKeyConnectivityCheckUrl = 'connectivity_check_url_v1';
   static const prefsKeyConnectivityCheckTimeoutMs =
       'connectivity_check_timeout_ms_v1';
+  static const prefsKeyIpCheckEnabled = 'ip_check_enabled_v1';
+  static const prefsKeyIpCheckUrl = 'ip_check_url_v1';
+  static const prefsKeyIpCheckTimeoutMs = 'ip_check_timeout_ms_v1';
   static const prefsKeyConnectionHapticsEnabled =
       'connection_haptics_enabled_v1';
   static const prefsKeyLogDisplayLevel = 'log_display_level_v1';
@@ -478,6 +481,33 @@ class ProfileStore {
     await p.setInt(
       prefsKeyConnectivityCheckTimeoutMs,
       ConnectivityCheckSettings.normalizeTimeoutMs(settings.timeoutMs),
+    );
+  }
+
+  Future<IpCheckSettings> loadIpCheckSettings() async {
+    final p = await _prefs();
+    return IpCheckSettings(
+      enabled:
+          p.getBool(prefsKeyIpCheckEnabled) ?? IpCheckSettings.defaultEnabled,
+      url: IpCheckSettings.normalizeUrl(
+        p.getString(prefsKeyIpCheckUrl) ?? IpCheckSettings.defaultUrl,
+      ),
+      timeoutMs: IpCheckSettings.normalizeTimeoutMs(
+        p.getInt(prefsKeyIpCheckTimeoutMs) ?? IpCheckSettings.defaultTimeoutMs,
+      ),
+    );
+  }
+
+  Future<void> saveIpCheckSettings(IpCheckSettings settings) async {
+    final p = await _prefs();
+    await p.setBool(prefsKeyIpCheckEnabled, settings.enabled);
+    await p.setString(
+      prefsKeyIpCheckUrl,
+      IpCheckSettings.normalizeUrl(settings.url),
+    );
+    await p.setInt(
+      prefsKeyIpCheckTimeoutMs,
+      IpCheckSettings.normalizeTimeoutMs(settings.timeoutMs),
     );
   }
 

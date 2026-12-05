@@ -26,6 +26,7 @@ class SettingsPanel extends StatefulWidget {
     required this.proxySettings,
     this.proxyExposure,
     required this.connectivityCheckSettings,
+    this.ipCheckSettings = const IpCheckSettings(),
     this.connectionHapticsEnabled = true,
     this.onConnectionHapticsChanged,
     required this.batteryOptimizationStatus,
@@ -35,6 +36,7 @@ class SettingsPanel extends StatefulWidget {
     required this.onProxySettingsChanged,
     this.onCheckProxyPortAvailable,
     required this.onConnectivityCheckSettingsChanged,
+    this.onIpCheckSettingsChanged,
     required this.onRequestBatteryOptimization,
     required this.onChooseApps,
     this.onOpenL2tpSecurityNotice,
@@ -64,6 +66,7 @@ class SettingsPanel extends StatefulWidget {
   final ProxySettings proxySettings;
   final ProxyExposure? proxyExposure;
   final ConnectivityCheckSettings connectivityCheckSettings;
+  final IpCheckSettings ipCheckSettings;
   final bool connectionHapticsEnabled;
   final ValueChanged<bool>? onConnectionHapticsChanged;
   final BatteryOptimizationStatus batteryOptimizationStatus;
@@ -74,6 +77,7 @@ class SettingsPanel extends StatefulWidget {
   final ProxyPortAvailabilityChecker? onCheckProxyPortAvailable;
   final ValueChanged<ConnectivityCheckSettings>
   onConnectivityCheckSettingsChanged;
+  final ValueChanged<IpCheckSettings>? onIpCheckSettingsChanged;
   final VoidCallback onRequestBatteryOptimization;
   final VoidCallback onChooseApps;
   final VoidCallback? onOpenL2tpSecurityNotice;
@@ -124,9 +128,15 @@ class _SettingsPanelState extends State<SettingsPanel> {
   late final TextEditingController _connectivityTimeoutController;
   late final FocusNode _connectivityUrlFocusNode;
   late final FocusNode _connectivityTimeoutFocusNode;
+  late final TextEditingController _ipCheckUrlController;
+  late final TextEditingController _ipCheckTimeoutController;
+  late final FocusNode _ipCheckUrlFocusNode;
+  late final FocusNode _ipCheckTimeoutFocusNode;
   bool _obscureProxyPassword = true;
   String? _connectivityUrlError;
   String? _connectivityTimeoutError;
+  String? _ipCheckUrlError;
+  String? _ipCheckTimeoutError;
 
   @override
   void initState() {
@@ -156,6 +166,16 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ..addListener(_handleConnectivityUrlFocusChanged);
     _connectivityTimeoutFocusNode = FocusNode()
       ..addListener(_handleConnectivityTimeoutFocusChanged);
+    _ipCheckUrlController = TextEditingController(
+      text: widget.ipCheckSettings.url,
+    );
+    _ipCheckTimeoutController = TextEditingController(
+      text: '${widget.ipCheckSettings.timeoutMs}',
+    );
+    _ipCheckUrlFocusNode = FocusNode()
+      ..addListener(_handleIpCheckUrlFocusChanged);
+    _ipCheckTimeoutFocusNode = FocusNode()
+      ..addListener(_handleIpCheckTimeoutFocusChanged);
   }
 
   @override
@@ -227,16 +247,51 @@ class _SettingsPanelState extends State<SettingsPanel> {
         }
       }
     }
+    if (oldWidget.ipCheckSettings.enabled != widget.ipCheckSettings.enabled) {
+      _ipCheckUrlController.text = widget.ipCheckSettings.url;
+      _ipCheckTimeoutController.text = '${widget.ipCheckSettings.timeoutMs}';
+      _ipCheckUrlError = null;
+      _ipCheckTimeoutError = null;
+    } else {
+      if (oldWidget.ipCheckSettings.url != widget.ipCheckSettings.url &&
+          !_ipCheckUrlFocusNode.hasFocus) {
+        final nextText = widget.ipCheckSettings.url;
+        if (_ipCheckUrlController.text != nextText) {
+          _ipCheckUrlController.text = nextText;
+        }
+        if (_ipCheckUrlError != null) {
+          _ipCheckUrlError = null;
+        }
+      }
+      if (oldWidget.ipCheckSettings.timeoutMs !=
+              widget.ipCheckSettings.timeoutMs &&
+          !_ipCheckTimeoutFocusNode.hasFocus) {
+        final nextText = '${widget.ipCheckSettings.timeoutMs}';
+        if (_ipCheckTimeoutController.text != nextText) {
+          _ipCheckTimeoutController.text = nextText;
+        }
+        if (_ipCheckTimeoutError != null) {
+          _ipCheckTimeoutError = null;
+        }
+      }
+    }
   }
 
   @override
   void dispose() {
     _commitConnectivitySettingsIfValid();
+    _commitIpCheckSettingsIfValid();
     _connectivityUrlFocusNode
       ..removeListener(_handleConnectivityUrlFocusChanged)
       ..dispose();
     _connectivityTimeoutFocusNode
       ..removeListener(_handleConnectivityTimeoutFocusChanged)
+      ..dispose();
+    _ipCheckUrlFocusNode
+      ..removeListener(_handleIpCheckUrlFocusChanged)
+      ..dispose();
+    _ipCheckTimeoutFocusNode
+      ..removeListener(_handleIpCheckTimeoutFocusChanged)
       ..dispose();
     _httpPortSlot.dispose();
     _socksPortSlot.dispose();
@@ -244,6 +299,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
     _proxyAuthPasswordController.dispose();
     _connectivityUrlController.dispose();
     _connectivityTimeoutController.dispose();
+    _ipCheckUrlController.dispose();
+    _ipCheckTimeoutController.dispose();
     super.dispose();
   }
 
@@ -776,6 +833,98 @@ class _SettingsPanelState extends State<SettingsPanel> {
                   ),
                   _cardText(
                     t.timeoutHelp,
+                    color: widget.colorScheme.onSurfaceVariant,
+                  ),
+                ],
+              ),
+            ),
+        ],
+      ),
+    );
+    children.add(
+      Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          SwitchListTile(
+            key: const Key('ip_check_enabled_switch'),
+            contentPadding: _kCardTilePadding,
+            title: _cardTitle(t.ipCheck),
+            subtitle: _cardText(
+              t.ipCheckHelp,
+              color: widget.colorScheme.onSurfaceVariant,
+            ),
+            value: widget.ipCheckSettings.enabled,
+            onChanged: widget.onIpCheckSettingsChanged == null
+                ? null
+                : (enabled) => widget.onIpCheckSettingsChanged!(
+                    _pendingValidIpCheckSettings(enabled: enabled),
+                  ),
+          ),
+          if (widget.ipCheckSettings.enabled)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  TextFormField(
+                    key: const Key('ip_check_url_field'),
+                    controller: _ipCheckUrlController,
+                    focusNode: _ipCheckUrlFocusNode,
+                    keyboardType: TextInputType.url,
+                    textInputAction: TextInputAction.done,
+                    decoration: InputDecoration(
+                      labelText: t.ipCheckUrl,
+                      hintText: IpCheckSettings.defaultUrl,
+                      errorText: _ipCheckUrlError,
+                      errorMaxLines: 2,
+                    ),
+                    onChanged: (value) {
+                      final error = IpCheckSettings.validateUrl(value, l10n: t);
+                      if (_ipCheckUrlError != error) {
+                        setState(() => _ipCheckUrlError = error);
+                      }
+                    },
+                    onEditingComplete: () {
+                      if (_ipCheckUrlFocusNode.hasFocus) {
+                        _ipCheckUrlFocusNode.unfocus();
+                      } else {
+                        _commitIpCheckSettingsIfValid();
+                      }
+                    },
+                  ),
+                  const SizedBox(height: 14),
+                  TextFormField(
+                    key: const Key('ip_check_timeout_field'),
+                    controller: _ipCheckTimeoutController,
+                    focusNode: _ipCheckTimeoutFocusNode,
+                    keyboardType: TextInputType.number,
+                    textInputAction: TextInputAction.done,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    decoration: InputDecoration(
+                      labelText: t.ipCheckTimeout,
+                      hintText: '${IpCheckSettings.defaultTimeoutMs}',
+                      errorText: _ipCheckTimeoutError,
+                      errorMaxLines: 2,
+                    ),
+                    onChanged: (value) {
+                      final error = IpCheckSettings.validateTimeoutMs(
+                        value,
+                        l10n: t,
+                      );
+                      if (_ipCheckTimeoutError != error) {
+                        setState(() => _ipCheckTimeoutError = error);
+                      }
+                    },
+                    onEditingComplete: () {
+                      if (_ipCheckTimeoutFocusNode.hasFocus) {
+                        _ipCheckTimeoutFocusNode.unfocus();
+                      } else {
+                        _commitIpCheckSettingsIfValid();
+                      }
+                    },
+                  ),
+                  _cardText(
+                    t.ipCheckTimeoutHelp,
                     color: widget.colorScheme.onSurfaceVariant,
                   ),
                 ],
@@ -1341,6 +1490,51 @@ class _SettingsPanelState extends State<SettingsPanel> {
     final next = _pendingValidConnectivitySettings();
     if (next != widget.connectivityCheckSettings) {
       widget.onConnectivityCheckSettingsChanged(next);
+    }
+  }
+
+  void _handleIpCheckUrlFocusChanged() {
+    if (!_ipCheckUrlFocusNode.hasFocus) {
+      _commitIpCheckSettingsIfValid();
+    }
+  }
+
+  void _handleIpCheckTimeoutFocusChanged() {
+    if (!_ipCheckTimeoutFocusNode.hasFocus) {
+      _commitIpCheckSettingsIfValid();
+    }
+  }
+
+  IpCheckSettings _pendingValidIpCheckSettings({bool? enabled}) {
+    var next = widget.ipCheckSettings;
+    if (enabled != null) {
+      next = next.copyWith(enabled: enabled);
+    }
+    if (!widget.ipCheckSettings.enabled) {
+      return next;
+    }
+    final urlText = _ipCheckUrlController.text.trim();
+    if (IpCheckSettings.validateUrl(urlText, l10n: AppL10n.current) == null) {
+      next = next.copyWith(url: urlText);
+    }
+    final timeoutText = _ipCheckTimeoutController.text;
+    if (IpCheckSettings.validateTimeoutMs(timeoutText, l10n: AppL10n.current) ==
+        null) {
+      final parsed = IpCheckSettings.parseTimeoutMs(timeoutText);
+      if (parsed != null) {
+        next = next.copyWith(timeoutMs: parsed);
+      }
+    }
+    return next;
+  }
+
+  void _commitIpCheckSettingsIfValid() {
+    if (!widget.ipCheckSettings.enabled) return;
+    final onChanged = widget.onIpCheckSettingsChanged;
+    if (onChanged == null) return;
+    final next = _pendingValidIpCheckSettings();
+    if (next != widget.ipCheckSettings) {
+      onChanged(next);
     }
   }
 }

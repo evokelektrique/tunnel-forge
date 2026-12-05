@@ -439,6 +439,26 @@ void main() {
       expect(saved.timeoutMs, 3200);
     });
 
+    test('persists global IP check settings', () async {
+      final initial = await store.loadIpCheckSettings();
+      expect(initial.enabled, isTrue);
+      expect(initial.url, IpCheckSettings.defaultUrl);
+      expect(initial.timeoutMs, IpCheckSettings.defaultTimeoutMs);
+
+      await store.saveIpCheckSettings(
+        const IpCheckSettings(
+          enabled: false,
+          url: 'https://icanhazip.com',
+          timeoutMs: 3600,
+        ),
+      );
+
+      final saved = await store.loadIpCheckSettings();
+      expect(saved.enabled, isFalse);
+      expect(saved.url, 'https://icanhazip.com');
+      expect(saved.timeoutMs, 3600);
+    });
+
     test('validates connectivity check timeout and preserves copyWith(0)', () {
       expect(ConnectivityCheckSettings.parseTimeoutMs(''), isNull);
       expect(ConnectivityCheckSettings.parseTimeoutMs('0'), isNull);

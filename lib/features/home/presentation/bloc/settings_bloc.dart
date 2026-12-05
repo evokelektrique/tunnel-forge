@@ -95,6 +95,15 @@ final class SettingsConnectivityCheckSettingsChanged extends SettingsEvent {
   List<Object?> get props => [settings];
 }
 
+final class SettingsIpCheckSettingsChanged extends SettingsEvent {
+  const SettingsIpCheckSettingsChanged(this.settings);
+
+  final IpCheckSettings settings;
+
+  @override
+  List<Object?> get props => [settings];
+}
+
 final class SettingsConnectionHapticsChanged extends SettingsEvent {
   const SettingsConnectionHapticsChanged(this.enabled);
 
@@ -112,8 +121,10 @@ class SettingsState extends Equatable {
     this.splitTunnelSettings = const SplitTunnelSettings(),
     this.proxySettings = const ProxySettings(),
     this.connectivityCheckSettings = const ConnectivityCheckSettings(),
+    this.ipCheckSettings = const IpCheckSettings(),
     this.connectionHapticsEnabled = true,
     this.connectivityUrlError,
+    this.ipCheckUrlError,
     this.installedVersion,
     this.installedVersionError,
     this.installedSemanticVersion,
@@ -135,8 +146,10 @@ class SettingsState extends Equatable {
   final SplitTunnelSettings splitTunnelSettings;
   final ProxySettings proxySettings;
   final ConnectivityCheckSettings connectivityCheckSettings;
+  final IpCheckSettings ipCheckSettings;
   final bool connectionHapticsEnabled;
   final String? connectivityUrlError;
+  final String? ipCheckUrlError;
   final String? installedVersion;
   final String? installedVersionError;
   final SemanticVersion? installedSemanticVersion;
@@ -158,9 +171,12 @@ class SettingsState extends Equatable {
     SplitTunnelSettings? splitTunnelSettings,
     ProxySettings? proxySettings,
     ConnectivityCheckSettings? connectivityCheckSettings,
+    IpCheckSettings? ipCheckSettings,
     bool? connectionHapticsEnabled,
     String? connectivityUrlError,
     bool clearConnectivityUrlError = false,
+    String? ipCheckUrlError,
+    bool clearIpCheckUrlError = false,
     String? installedVersion,
     String? installedVersionError,
     bool clearInstalledVersionError = false,
@@ -188,11 +204,15 @@ class SettingsState extends Equatable {
       proxySettings: proxySettings ?? this.proxySettings,
       connectivityCheckSettings:
           connectivityCheckSettings ?? this.connectivityCheckSettings,
+      ipCheckSettings: ipCheckSettings ?? this.ipCheckSettings,
       connectionHapticsEnabled:
           connectionHapticsEnabled ?? this.connectionHapticsEnabled,
       connectivityUrlError: clearConnectivityUrlError
           ? null
           : (connectivityUrlError ?? this.connectivityUrlError),
+      ipCheckUrlError: clearIpCheckUrlError
+          ? null
+          : (ipCheckUrlError ?? this.ipCheckUrlError),
       installedVersion: installedVersion ?? this.installedVersion,
       installedVersionError: clearInstalledVersionError
           ? null
@@ -230,8 +250,10 @@ class SettingsState extends Equatable {
     splitTunnelSettings,
     proxySettings,
     connectivityCheckSettings,
+    ipCheckSettings,
     connectionHapticsEnabled,
     connectivityUrlError,
+    ipCheckUrlError,
     installedVersion,
     installedVersionError,
     installedSemanticVersion,
@@ -263,6 +285,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     on<SettingsConnectivityCheckSettingsChanged>(
       _onConnectivityCheckSettingsChanged,
     );
+    on<SettingsIpCheckSettingsChanged>(_onIpCheckSettingsChanged);
     on<SettingsConnectionHapticsChanged>(_onConnectionHapticsChanged);
     on<SettingsVersionCheckRequested>(_onVersionCheckRequested);
     on<SettingsVersionCheckConsentGranted>(_onVersionCheckConsentGranted);
@@ -336,6 +359,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final proxySettingsFuture = _settingsRepository.loadProxySettings();
     final connectivityCheckSettingsFuture = _settingsRepository
         .loadConnectivityCheckSettings();
+    final ipCheckSettingsFuture = _settingsRepository.loadIpCheckSettings();
     final connectionHapticsEnabledFuture = _settingsRepository
         .loadConnectionHapticsEnabled();
     final installedVersionFuture = _appVersionRepository.loadInstalledVersion();
@@ -348,6 +372,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final splitTunnelSettings = await splitTunnelSettingsFuture;
     final proxySettings = await proxySettingsFuture;
     final connectivityCheckSettings = await connectivityCheckSettingsFuture;
+    final ipCheckSettings = await ipCheckSettingsFuture;
     final connectionHapticsEnabled = await connectionHapticsEnabledFuture;
     final batteryOptimizationStatus = await batteryOptimizationStatusFuture;
     final updateCheckConsentGranted = await updateCheckConsentFuture;
@@ -359,10 +384,12 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         splitTunnelSettings: splitTunnelSettings,
         proxySettings: proxySettings,
         connectivityCheckSettings: connectivityCheckSettings,
+        ipCheckSettings: ipCheckSettings,
         connectionHapticsEnabled: connectionHapticsEnabled,
         batteryOptimizationStatus: batteryOptimizationStatus,
         updateCheckConsentGranted: updateCheckConsentGranted,
         clearConnectivityUrlError: true,
+        clearIpCheckUrlError: true,
         clearUpdateErrorMessage: true,
       ),
     );
@@ -681,6 +708,43 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
       _appendLog(LogLevel.debug, message, tag: 'settings');
     } else {
       _scheduleDebouncedDebugLog('connectivity', 'settings', message);
+    }
+  }
+
+  Future<void> _onIpCheckSettingsChanged(
+    SettingsIpCheckSettingsChanged event,
+    Emitter<SettingsState> emit,
+  ) async {
+    final urlError = IpCheckSettings.validateUrl(event.settings.url);
+    final timeoutError = IpCheckSettings.validateTimeoutMs(
+      '${event.settings.timeoutMs}',
+    );
+    if (urlError != null || timeoutError != null) {
+      _appendLog(
+        LogLevel.warning,
+        'IP check settings rejected',
+        tag: 'settings',
+      );
+      emit(state.copyWith(ipCheckUrlError: urlError ?? timeoutError));
+      return;
+    }
+    final enabledChanged =
+        state.ipCheckSettings.enabled != event.settings.enabled;
+    final settings = state.ipCheckSettings.copyWith(
+      enabled: event.settings.enabled,
+      url: event.settings.url.trim(),
+      timeoutMs: event.settings.timeoutMs,
+    );
+    emit(state.copyWith(ipCheckSettings: settings, clearIpCheckUrlError: true));
+    await _settingsRepository.saveIpCheckSettings(settings);
+    final message =
+        'IP check settings updated enabled=${settings.enabled} '
+        'url=${settings.url} timeoutMs=${settings.timeoutMs}';
+    if (enabledChanged) {
+      _debouncedLogTimers.remove('ip_check')?.cancel();
+      _appendLog(LogLevel.debug, message, tag: 'settings');
+    } else {
+      _scheduleDebouncedDebugLog('ip_check', 'settings', message);
     }
   }
 

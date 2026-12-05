@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+import 'package:tunnel_forge/features/home/presentation/bloc/ip_check_bloc.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/app/theme/app_theme.dart';
@@ -192,6 +193,15 @@ class ConnectionPanel extends StatelessWidget {
     this.connectivityCheckEnabled = true,
     this.connectivityCheckRunId = 0,
     required this.onConnectivityTap,
+    this.ipCheckEnabled = false,
+    this.ipCheckBadgeState = IpCheckBadgeState.idle,
+    this.ipv4Address,
+    this.ipv6Address,
+    this.ipv4Probed = false,
+    this.ipv6Probed = false,
+    this.ipCheckRunId = 0,
+    this.onIpCheckTap,
+    this.onCopyIp,
     required this.colorScheme,
     required this.textTheme,
   });
@@ -214,6 +224,15 @@ class ConnectionPanel extends StatelessWidget {
   final bool connectivityCheckEnabled;
   final int connectivityCheckRunId;
   final VoidCallback onConnectivityTap;
+  final bool ipCheckEnabled;
+  final IpCheckBadgeState ipCheckBadgeState;
+  final String? ipv4Address;
+  final String? ipv6Address;
+  final bool ipv4Probed;
+  final bool ipv6Probed;
+  final int ipCheckRunId;
+  final VoidCallback? onIpCheckTap;
+  final ValueChanged<String>? onCopyIp;
   final ColorScheme colorScheme;
   final TextTheme textTheme;
 
@@ -353,6 +372,8 @@ class ConnectionPanel extends StatelessWidget {
                         tunnelUp &&
                         !busy &&
                         !stopRequested;
+                    final showIpCheck =
+                        ipCheckEnabled && tunnelUp && !busy && !stopRequested;
 
                     return Column(
                       children: [
@@ -636,6 +657,23 @@ class ConnectionPanel extends StatelessWidget {
                             );
                           },
                         ),
+                        if (showIpCheck) ...[
+                          const SizedBox(height: 10),
+                          _IpCheckCard(
+                            badgeState: ipCheckBadgeState,
+                            ipv4Address: ipv4Address,
+                            ipv6Address: ipv6Address,
+                            ipv4Probed: ipv4Probed,
+                            ipv6Probed: ipv6Probed,
+                            runId: ipCheckRunId,
+                            onTap: onIpCheckTap,
+                            onCopyIp: onCopyIp,
+                            colorScheme: colorScheme,
+                            semanticColors: semanticColors,
+                            textTheme: textTheme,
+                            l10n: t,
+                          ),
+                        ],
                       ],
                     );
                   },
@@ -646,6 +684,218 @@ class ConnectionPanel extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _IpCheckCard extends StatelessWidget {
+  const _IpCheckCard({
+    required this.badgeState,
+    required this.ipv4Address,
+    required this.ipv6Address,
+    required this.ipv4Probed,
+    required this.ipv6Probed,
+    required this.runId,
+    required this.onTap,
+    required this.onCopyIp,
+    required this.colorScheme,
+    required this.semanticColors,
+    required this.textTheme,
+    required this.l10n,
+  });
+
+  final IpCheckBadgeState badgeState;
+  final String? ipv4Address;
+  final String? ipv6Address;
+  final bool ipv4Probed;
+  final bool ipv6Probed;
+  final int runId;
+  final VoidCallback? onTap;
+  final ValueChanged<String>? onCopyIp;
+  final ColorScheme colorScheme;
+  final AppSemanticColors semanticColors;
+  final TextTheme textTheme;
+  final AppLocalizations l10n;
+
+  @override
+  Widget build(BuildContext context) {
+    final bgColor = colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
+    final borderColor = colorScheme.outlineVariant.withValues(alpha: 0.45);
+    final Widget content = switch (badgeState) {
+      IpCheckBadgeState.idle => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(Icons.public, size: 14, color: colorScheme.onSurfaceVariant),
+          const SizedBox(width: 8),
+          Text(
+            l10n.tapToCheckIp,
+            key: const Key('ip_check_status'),
+            style: textTheme.labelMedium?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+      IpCheckBadgeState.checking => Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          SizedBox(
+            key: const Key('ip_check_spinner'),
+            width: 12,
+            height: 12,
+            child: CircularProgressIndicator(
+              key: ValueKey<int>(runId),
+              strokeWidth: 2,
+              color: semanticColors.connecting,
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            l10n.checkingIp,
+            key: const Key('ip_check_status'),
+            style: textTheme.labelMedium?.copyWith(
+              color: semanticColors.connecting,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ],
+      ),
+      IpCheckBadgeState.success || IpCheckBadgeState.failure => () {
+        final showV4 = ipv4Probed;
+        final showV6 = ipv6Probed;
+        if (!showV4 && !showV6) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(
+                Icons.public_off,
+                size: 14,
+                color: semanticColors.disconnect,
+              ),
+              const SizedBox(width: 8),
+              Text(
+                l10n.ipUnavailable,
+                key: const Key('ip_check_status'),
+                style: textTheme.labelMedium?.copyWith(
+                  color: semanticColors.disconnect,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ],
+          );
+        }
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (showV4)
+              _IpFamilyRow(
+                key: const Key('ip_check_ipv4_row'),
+                label: 'IPv4',
+                ip: ipv4Address,
+                unavailableLabel: l10n.ipUnavailable,
+                colorScheme: colorScheme,
+                semanticColors: semanticColors,
+                textTheme: textTheme,
+              ),
+            if (showV4 && showV6) const SizedBox(height: 4),
+            if (showV6)
+              _IpFamilyRow(
+                key: const Key('ip_check_ipv6_row'),
+                label: 'IPv6',
+                ip: ipv6Address,
+                unavailableLabel: l10n.ipUnavailable,
+                colorScheme: colorScheme,
+                semanticColors: semanticColors,
+                textTheme: textTheme,
+              ),
+          ],
+        );
+      }(),
+    };
+
+    final ipsToCopy = <String>[
+      if (ipv4Address != null && ipv4Address!.isNotEmpty) ipv4Address!,
+      if (ipv6Address != null && ipv6Address!.isNotEmpty) ipv6Address!,
+    ].join(', ');
+
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 320),
+      child: Material(
+        key: const Key('ip_check_card'),
+        color: bgColor,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(14),
+          side: BorderSide(color: borderColor),
+        ),
+        child: InkWell(
+          onTap: onTap,
+          onLongPress: ipsToCopy.isNotEmpty && onCopyIp != null
+              ? () => onCopyIp!(ipsToCopy)
+              : null,
+          borderRadius: BorderRadius.circular(14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            child: content,
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _IpFamilyRow extends StatelessWidget {
+  const _IpFamilyRow({
+    super.key,
+    required this.label,
+    required this.ip,
+    required this.unavailableLabel,
+    required this.colorScheme,
+    required this.semanticColors,
+    required this.textTheme,
+  });
+
+  final String label;
+  final String? ip;
+  final String unavailableLabel;
+  final ColorScheme colorScheme;
+  final AppSemanticColors semanticColors;
+  final TextTheme textTheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final resolved = ip != null;
+    final valueColor = resolved
+        ? colorScheme.onSurface
+        : semanticColors.disconnect;
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SizedBox(
+          width: 34,
+          child: Text(
+            label,
+            style: textTheme.labelSmall?.copyWith(
+              color: colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w600,
+            ),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            ip ?? unavailableLabel,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: textTheme.bodySmall?.copyWith(
+              color: valueColor,
+              fontWeight: resolved ? FontWeight.w600 : FontWeight.w500,
+              fontFeatures: const [FontFeature.tabularFigures()],
+            ),
+          ),
+        ),
+      ],
     );
   }
 }

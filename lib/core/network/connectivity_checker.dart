@@ -336,31 +336,11 @@ class HttpConnectivityChecker implements ConnectivityChecker {
       );
     }
 
-    final bool probeV4;
-    final bool probeV6;
-    final bool requireV6Only;
-    if (request.disableIpv6 ||
-        request.tunnelIpStack == TunnelIpStack.ipv4Only) {
-      probeV4 = true;
-      probeV6 = false;
-      requireV6Only = false;
-    } else if (request.tunnelIpStack == TunnelIpStack.ipv6Only) {
-      probeV4 = false;
-      probeV6 = true;
-      requireV6Only = true;
-    } else if (isIpv4Literal(cleanHost)) {
-      probeV4 = true;
-      probeV6 = false;
-      requireV6Only = false;
-    } else if (isIpv6Literal(cleanHost)) {
-      probeV4 = false;
-      probeV6 = true;
-      requireV6Only = true;
-    } else {
-      probeV4 = true;
-      probeV6 = true;
-      requireV6Only = false;
-    }
+    final (:probeV4, :probeV6, :requireV6Only) = resolveProbeFamilies(
+      cleanHost,
+      tunnelIpStack: request.tunnelIpStack,
+      disableIpv6: request.disableIpv6,
+    );
 
     Future<ConnectivityFamilyResult> probeFamily(InternetAddressType family) {
       if (request.route == ConnectivityPingRoute.localHttpProxy) {
@@ -530,7 +510,7 @@ class HttpConnectivityChecker implements ConnectivityChecker {
     client.findProxy = (_) => 'DIRECT';
     client.connectionFactory =
         (Uri targetUri, String? proxyHost, int? proxyPort) {
-          return _openFamilyPinnedConnection(
+          return openFamilyPinnedConnection(
             targetUri,
             family: family,
             timeout: effectiveTimeout,
@@ -604,91 +584,6 @@ class HttpConnectivityChecker implements ConnectivityChecker {
     ]);
   }
 
-  static Future<ConnectionTask<Socket>> _openFamilyPinnedConnection(
-    Uri targetUri, {
-    required InternetAddressType family,
-    required Duration timeout,
-  }) async {
-    final cleanHost = unwrapBracketedHost(targetUri.host);
-    final port = targetUri.hasPort
-        ? targetUri.port
-        : (targetUri.scheme.toLowerCase() == 'https' ? 443 : 80);
-    final literalV4 = parseIpv4Literal(cleanHost);
-    final literalV6 = literalV4 == null ? parseIpv6Literal(cleanHost) : null;
-    final List<InternetAddress> candidates;
-    if (literalV4 != null) {
-      if (family != InternetAddressType.IPv4) {
-        throw const SocketException('Target is IPv4 literal');
-      }
-      candidates = <InternetAddress>[literalV4];
-    } else if (literalV6 != null) {
-      if (family != InternetAddressType.IPv6) {
-        throw const SocketException('Target is IPv6 literal');
-      }
-      candidates = <InternetAddress>[literalV6];
-    } else {
-      final resolved = await InternetAddress.lookup(
-        cleanHost,
-        type: family,
-      ).timeout(timeout);
-      candidates = resolved.where((a) => a.type == family).toList();
-      if (candidates.isEmpty) {
-        throw SocketException('No ${family.name} addresses for $cleanHost');
-      }
-    }
-
-    var cancelled = false;
-    Socket? activeSocket;
-    Future<Socket> dial() async {
-      Object? lastError;
-      final deadline = DateTime.now().add(timeout);
-      for (final addr in candidates) {
-        if (cancelled) throw const SocketException('Cancelled');
-        final remaining = deadline.difference(DateTime.now());
-        if (remaining <= Duration.zero) {
-          throw TimeoutException('Timed out');
-        }
-        try {
-          final rawSocket = await Socket.connect(
-            addr,
-            port,
-            timeout: remaining,
-          );
-          if (cancelled) {
-            rawSocket.destroy();
-            throw const SocketException('Cancelled');
-          }
-          activeSocket = rawSocket;
-          if (targetUri.scheme.toLowerCase() == 'https') {
-            final tlsRemaining = deadline.difference(DateTime.now());
-            if (tlsRemaining <= Duration.zero) {
-              rawSocket.destroy();
-              throw TimeoutException('Timed out');
-            }
-            final secure = await SecureSocket.secure(
-              rawSocket,
-              host: cleanHost,
-            ).timeout(tlsRemaining);
-            activeSocket = secure;
-            return secure;
-          }
-          return rawSocket;
-        } catch (error) {
-          lastError = error;
-        }
-      }
-      if (lastError != null) {
-        Error.throwWithStackTrace(lastError, StackTrace.current);
-      }
-      throw SocketException('Could not connect to $cleanHost:$port');
-    }
-
-    return ConnectionTask.fromSocket(dial(), () {
-      cancelled = true;
-      activeSocket?.destroy();
-    });
-  }
-
   Future<ConnectivityFamilyResult> _probeProxyConnectFamily(
     Uri uri,
     ConnectivityPingRequest request, {
@@ -730,68 +625,24 @@ class HttpConnectivityChecker implements ConnectivityChecker {
       }
 
       try {
-        final cleanProxyHost = unwrapBracketedHost(proxyHost);
-        final proxyIp =
-            parseIpv4Literal(cleanProxyHost) ??
-            parseIpv6Literal(cleanProxyHost);
-        final rawSocket = await Socket.connect(
-          proxyIp ?? cleanProxyHost,
-          proxyPort,
-          timeout: remaining(),
-        );
-        if (cancelled) {
-          rawSocket.destroy();
-          return ConnectivityFamilyResult.failure(error: 'Cancelled');
-        }
-        activeSocket = rawSocket;
-
-        final isHttps = uri.scheme.toLowerCase() == 'https';
         final targetHost = unwrapBracketedHost(uri.host);
-        final targetPort = uri.hasPort ? uri.port : (isHttps ? 443 : 80);
-        final targetAuthority = formatHostPort(targetHost, targetPort);
-        final familyHeader = family == InternetAddressType.IPv6
-            ? 'ipv6'
-            : 'ipv4';
-        final authUsername = request.proxyUsername?.trim() ?? '';
-        final authPassword = request.proxyPassword ?? '';
-        final hasAuth = authUsername.isNotEmpty && authPassword.isNotEmpty;
-        final authHeader = hasAuth
-            ? 'Proxy-Authorization: Basic ${base64Encode(utf8.encode('$authUsername:$authPassword'))}\r\n'
-            : '';
+        final port = uri.hasPort
+            ? uri.port
+            : (uri.scheme.toLowerCase() == 'https' ? 443 : 80);
+        final (:transport, :reader, :setupMs) = await openProxyConnectTransport(
+          uri,
+          proxyHost: proxyHost,
+          proxyPort: proxyPort,
+          proxyUsername: request.proxyUsername,
+          proxyPassword: request.proxyPassword,
+          family: family,
+          remaining: remaining,
+          isCancelled: () => cancelled,
+          onSocketOpened: (s) => activeSocket = s,
+          watch: watch,
+        );
 
-        final connectReq =
-            'CONNECT $targetAuthority HTTP/1.1\r\n'
-            'Host: $targetAuthority\r\n'
-            'X-TF-IP-Family: $familyHeader\r\n'
-            '$authHeader'
-            'Proxy-Connection: keep-alive\r\n'
-            '\r\n';
-        rawSocket.add(utf8.encode(connectReq));
-        await rawSocket.flush().timeout(remaining());
-
-        final reader = _SocketHeaderReader(rawSocket);
-        final connectStatus = await reader.readStatusCode(remaining());
-        if (connectStatus < 200 || connectStatus >= 300) {
-          return ConnectivityFamilyResult.failure(
-            statusCode: connectStatus,
-            error: 'HTTP $connectStatus',
-          );
-        }
-
-        final Socket transport;
-        if (isHttps) {
-          reader.pause();
-          final secure = await SecureSocket.secure(
-            rawSocket,
-            host: targetHost,
-          ).timeout(remaining());
-          activeSocket = secure;
-          transport = secure;
-        } else {
-          transport = rawSocket;
-        }
-
-        final setupMs = watch.elapsedMilliseconds;
+        final targetAuthority = formatHostPort(targetHost, port);
         final reqPath = uri.path.isEmpty ? '/' : uri.path;
         final reqTarget = uri.hasQuery ? '$reqPath?${uri.query}' : reqPath;
         final hostHeader = uri.hasPort
@@ -806,9 +657,7 @@ class HttpConnectivityChecker implements ConnectivityChecker {
         transport.add(utf8.encode(httpReq));
         await transport.flush().timeout(remaining());
 
-        final responseReader = isHttps
-            ? _SocketHeaderReader(transport)
-            : reader;
+        final responseReader = reader ?? SocketHeaderReader(transport);
         final statusCode = await responseReader.readStatusCode(remaining());
         final responseMs = watch.elapsedMilliseconds - setupMs;
         watch.stop();
@@ -823,6 +672,11 @@ class HttpConnectivityChecker implements ConnectivityChecker {
         return ConnectivityFamilyResult.failure(
           statusCode: statusCode,
           error: 'HTTP $statusCode',
+        );
+      } on ProxyConnectHttpException catch (e) {
+        return ConnectivityFamilyResult.failure(
+          statusCode: e.statusCode,
+          error: 'HTTP ${e.statusCode}',
         );
       } on TimeoutException {
         return ConnectivityFamilyResult.failure(error: 'Timed out');
@@ -880,12 +734,194 @@ class HttpConnectivityChecker implements ConnectivityChecker {
   }
 }
 
-class _SocketHeaderReader {
-  _SocketHeaderReader(Socket socket) {
+({bool probeV4, bool probeV6, bool requireV6Only}) resolveProbeFamilies(
+  String cleanHost, {
+  required TunnelIpStack tunnelIpStack,
+  required bool disableIpv6,
+}) {
+  if (disableIpv6 || tunnelIpStack == TunnelIpStack.ipv4Only) {
+    return (probeV4: true, probeV6: false, requireV6Only: false);
+  }
+  if (tunnelIpStack == TunnelIpStack.ipv6Only) {
+    return (probeV4: false, probeV6: true, requireV6Only: true);
+  }
+  if (isIpv4Literal(cleanHost)) {
+    return (probeV4: true, probeV6: false, requireV6Only: false);
+  }
+  if (isIpv6Literal(cleanHost)) {
+    return (probeV4: false, probeV6: true, requireV6Only: true);
+  }
+  return (probeV4: true, probeV6: true, requireV6Only: false);
+}
+
+Future<ConnectionTask<Socket>> openFamilyPinnedConnection(
+  Uri targetUri, {
+  required InternetAddressType family,
+  required Duration timeout,
+}) async {
+  final cleanHost = unwrapBracketedHost(targetUri.host);
+  final port = targetUri.hasPort
+      ? targetUri.port
+      : (targetUri.scheme.toLowerCase() == 'https' ? 443 : 80);
+  final literalV4 = parseIpv4Literal(cleanHost);
+  final literalV6 = literalV4 == null ? parseIpv6Literal(cleanHost) : null;
+  final List<InternetAddress> candidates;
+  if (literalV4 != null) {
+    if (family != InternetAddressType.IPv4) {
+      throw const SocketException('Target is IPv4 literal');
+    }
+    candidates = <InternetAddress>[literalV4];
+  } else if (literalV6 != null) {
+    if (family != InternetAddressType.IPv6) {
+      throw const SocketException('Target is IPv6 literal');
+    }
+    candidates = <InternetAddress>[literalV6];
+  } else {
+    final resolved = await InternetAddress.lookup(
+      cleanHost,
+      type: family,
+    ).timeout(timeout);
+    candidates = resolved.where((a) => a.type == family).toList();
+    if (candidates.isEmpty) {
+      throw SocketException('No ${family.name} addresses for $cleanHost');
+    }
+  }
+
+  var cancelled = false;
+  Socket? activeSocket;
+  Future<Socket> dial() async {
+    Object? lastError;
+    final deadline = DateTime.now().add(timeout);
+    for (final addr in candidates) {
+      if (cancelled) throw const SocketException('Cancelled');
+      final remaining = deadline.difference(DateTime.now());
+      if (remaining <= Duration.zero) {
+        throw TimeoutException('Timed out');
+      }
+      try {
+        final rawSocket = await Socket.connect(addr, port, timeout: remaining);
+        if (cancelled) {
+          rawSocket.destroy();
+          throw const SocketException('Cancelled');
+        }
+        activeSocket = rawSocket;
+        if (targetUri.scheme.toLowerCase() == 'https') {
+          final tlsRemaining = deadline.difference(DateTime.now());
+          if (tlsRemaining <= Duration.zero) {
+            rawSocket.destroy();
+            throw TimeoutException('Timed out');
+          }
+          final secure = await SecureSocket.secure(
+            rawSocket,
+            host: cleanHost,
+          ).timeout(tlsRemaining);
+          activeSocket = secure;
+          return secure;
+        }
+        return rawSocket;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+    if (lastError != null) {
+      Error.throwWithStackTrace(lastError, StackTrace.current);
+    }
+    throw SocketException('Could not connect to $cleanHost:$port');
+  }
+
+  return ConnectionTask.fromSocket(dial(), () {
+    cancelled = true;
+    activeSocket?.destroy();
+  });
+}
+
+class ProxyConnectHttpException implements Exception {
+  const ProxyConnectHttpException(this.statusCode);
+  final int statusCode;
+}
+
+Future<({Socket transport, SocketHeaderReader? reader, int setupMs})>
+openProxyConnectTransport(
+  Uri uri, {
+  required String proxyHost,
+  required int proxyPort,
+  String? proxyUsername,
+  String? proxyPassword,
+  required InternetAddressType family,
+  required Duration Function() remaining,
+  required bool Function() isCancelled,
+  required void Function(Socket) onSocketOpened,
+  required Stopwatch watch,
+}) async {
+  final cleanProxyHost = unwrapBracketedHost(proxyHost);
+  final proxyIp =
+      parseIpv4Literal(cleanProxyHost) ?? parseIpv6Literal(cleanProxyHost);
+  final rawSocket = await Socket.connect(
+    proxyIp ?? cleanProxyHost,
+    proxyPort,
+    timeout: remaining(),
+  );
+  if (isCancelled()) {
+    rawSocket.destroy();
+    throw const SocketException('Cancelled');
+  }
+  onSocketOpened(rawSocket);
+
+  final isHttps = uri.scheme.toLowerCase() == 'https';
+  final targetHost = unwrapBracketedHost(uri.host);
+  final targetPort = uri.hasPort ? uri.port : (isHttps ? 443 : 80);
+  final targetAuthority = formatHostPort(targetHost, targetPort);
+  final familyHeader = family == InternetAddressType.IPv6 ? 'ipv6' : 'ipv4';
+  final authUsername = proxyUsername?.trim() ?? '';
+  final authPassword = proxyPassword ?? '';
+  final hasAuth = authUsername.isNotEmpty && authPassword.isNotEmpty;
+  final authHeader = hasAuth
+      ? 'Proxy-Authorization: Basic ${base64Encode(utf8.encode('$authUsername:$authPassword'))}\r\n'
+      : '';
+
+  final connectReq =
+      'CONNECT $targetAuthority HTTP/1.1\r\n'
+      'Host: $targetAuthority\r\n'
+      'X-TF-IP-Family: $familyHeader\r\n'
+      '$authHeader'
+      'Proxy-Connection: keep-alive\r\n'
+      '\r\n';
+  rawSocket.add(utf8.encode(connectReq));
+  await rawSocket.flush().timeout(remaining());
+
+  final reader = SocketHeaderReader(rawSocket);
+  final connectStatus = await reader.readStatusCode(remaining());
+  if (connectStatus < 200 || connectStatus >= 300) {
+    throw ProxyConnectHttpException(connectStatus);
+  }
+
+  final Socket transport;
+  if (isHttps) {
+    reader.pause();
+    final secure = await SecureSocket.secure(
+      rawSocket,
+      host: targetHost,
+    ).timeout(remaining());
+    onSocketOpened(secure);
+    transport = secure;
+  } else {
+    transport = rawSocket;
+  }
+
+  return (
+    transport: transport,
+    reader: isHttps ? null : reader,
+    setupMs: watch.elapsedMilliseconds,
+  );
+}
+
+class SocketHeaderReader {
+  SocketHeaderReader(Socket socket) {
     _sub = socket.listen(
       (chunk) {
         _buffer.addAll(chunk);
         _tryComplete();
+        _notifyData();
       },
       onError: (Object error, StackTrace stackTrace) {
         _closed = true;
@@ -895,6 +931,7 @@ class _SocketHeaderReader {
         if (pending != null && !pending.isCompleted) {
           pending.completeError(error, stackTrace);
         }
+        _notifyData();
       },
       onDone: () {
         _closed = true;
@@ -905,6 +942,7 @@ class _SocketHeaderReader {
             const HttpException('Connection closed before HTTP headers'),
           );
         }
+        _notifyData();
       },
       cancelOnError: true,
     );
@@ -913,17 +951,143 @@ class _SocketHeaderReader {
   late final StreamSubscription<Uint8List> _sub;
   final List<int> _buffer = <int>[];
   Completer<String>? _pending;
+  Completer<void>? _dataWaiter;
   bool _closed = false;
   Object? _error;
 
+  void _notifyData() {
+    final waiter = _dataWaiter;
+    _dataWaiter = null;
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+    }
+  }
+
+  Future<void> _waitForMoreData(Duration Function() remaining) async {
+    if (_closed) return;
+    if (_sub.isPaused) _sub.resume();
+    final waiter = _dataWaiter ??= Completer<void>();
+    await waiter.future.timeout(remaining());
+  }
+
   Future<int> readStatusCode(Duration timeout) async {
+    final (:statusCode, headers: _) = await readHttpHeaders(timeout);
+    return statusCode;
+  }
+
+  Future<({int statusCode, Map<String, String> headers})> readHttpHeaders(
+    Duration timeout,
+  ) async {
     final headerBlock = await _readHeaderBlock().timeout(timeout);
-    final firstLine = headerBlock.split('\r\n').first;
+    final lines = headerBlock.split('\r\n');
+    final firstLine = lines.first;
     final match = RegExp(r'^HTTP/\d\.\d\s+(\d{3})').firstMatch(firstLine);
     if (match == null) {
       throw const HttpException('Malformed HTTP status line');
     }
-    return int.parse(match.group(1)!);
+    final headers = <String, String>{};
+    for (var i = 1; i < lines.length; i++) {
+      final line = lines[i];
+      final colon = line.indexOf(':');
+      if (colon <= 0) continue;
+      final name = line.substring(0, colon).trim().toLowerCase();
+      final value = line.substring(colon + 1).trim();
+      headers[name] = value;
+    }
+    return (statusCode: int.parse(match.group(1)!), headers: headers);
+  }
+
+  Future<List<int>> readBodyBytes(
+    Duration Function() remaining, {
+    int? contentLength,
+    bool chunked = false,
+    int maxBytes = 8192,
+  }) async {
+    if (chunked) {
+      final out = <int>[];
+      while (true) {
+        final lineEnd = await _waitForLineEnd(remaining);
+        final sizeLine = ascii
+            .decode(_buffer.sublist(0, lineEnd), allowInvalid: true)
+            .split(';')
+            .first
+            .trim();
+        _buffer.removeRange(0, lineEnd + 2);
+        final chunkSize = int.tryParse(sizeLine, radix: 16);
+        if (chunkSize == null || chunkSize < 0) {
+          throw const HttpException('Malformed chunked response');
+        }
+        if (chunkSize == 0) {
+          return out;
+        }
+        if (out.length + chunkSize > maxBytes) {
+          throw const HttpException('Response body too large');
+        }
+        while (_buffer.length < chunkSize + 2) {
+          if (_closed) {
+            throw _error ?? const HttpException('Truncated chunked response');
+          }
+          await _waitForMoreData(remaining);
+        }
+        out.addAll(_buffer.sublist(0, chunkSize));
+        _buffer.removeRange(0, chunkSize + 2);
+      }
+    }
+
+    if (contentLength != null) {
+      if (contentLength < 0) {
+        throw const HttpException('Invalid Content-Length');
+      }
+      if (contentLength > maxBytes) {
+        throw const HttpException('Response body too large');
+      }
+      if (contentLength == 0) return const <int>[];
+      while (_buffer.length < contentLength) {
+        if (_closed) {
+          if (_error != null) {
+            Error.throwWithStackTrace(_error!, StackTrace.current);
+          }
+          break;
+        }
+        await _waitForMoreData(remaining);
+      }
+      final take = _buffer.length < contentLength
+          ? _buffer.length
+          : contentLength;
+      final out = _buffer.sublist(0, take);
+      _buffer.removeRange(0, take);
+      return out;
+    }
+
+    while (!_closed) {
+      if (_buffer.length > maxBytes) {
+        throw const HttpException('Response body too large');
+      }
+      await _waitForMoreData(remaining);
+    }
+    if (_buffer.length > maxBytes) {
+      throw const HttpException('Response body too large');
+    }
+    if (_error != null && _buffer.isEmpty) {
+      Error.throwWithStackTrace(_error!, StackTrace.current);
+    }
+    final out = List<int>.from(_buffer);
+    _buffer.clear();
+    return out;
+  }
+
+  Future<int> _waitForLineEnd(Duration Function() remaining) async {
+    while (true) {
+      for (var i = 0; i <= _buffer.length - 2; i++) {
+        if (_buffer[i] == 13 && _buffer[i + 1] == 10) {
+          return i;
+        }
+      }
+      if (_closed) {
+        throw _error ?? const HttpException('Truncated chunked response');
+      }
+      await _waitForMoreData(remaining);
+    }
   }
 
   Future<String> _readHeaderBlock() {

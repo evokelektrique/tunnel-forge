@@ -8,6 +8,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
@@ -30,6 +31,7 @@ class TunnelForgeApp extends StatefulWidget {
     super.key,
     this.profileStore,
     this.connectivityChecker,
+    this.ipChecker,
     this.vpnClient,
     this.profileTransferBridge,
     this.subscriptionBridge,
@@ -42,6 +44,7 @@ class TunnelForgeApp extends StatefulWidget {
 
   final ProfileStore? profileStore;
   final ConnectivityChecker? connectivityChecker;
+  final IpChecker? ipChecker;
   final VpnClient? vpnClient;
   final ProfileTransferBridge? profileTransferBridge;
   final SubscriptionBridge? subscriptionBridge;
@@ -95,6 +98,7 @@ class _TunnelForgeAppState extends State<TunnelForgeApp>
     _locator = createAppLocator(
       profileStore: widget.profileStore,
       connectivityChecker: widget.connectivityChecker,
+      ipChecker: widget.ipChecker,
       vpnClient: widget.vpnClient,
       profileTransferBridge: widget.profileTransferBridge,
       subscriptionBridge: widget.subscriptionBridge,

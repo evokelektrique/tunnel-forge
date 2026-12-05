@@ -181,6 +181,10 @@ class _FakeSettingsRepository implements SettingsRepository {
       const ConnectivityCheckSettings();
 
   @override
+  Future<IpCheckSettings> loadIpCheckSettings() async =>
+      const IpCheckSettings();
+
+  @override
   Future<bool> loadConnectionHapticsEnabled() async => true;
 
   @override
@@ -197,6 +201,9 @@ class _FakeSettingsRepository implements SettingsRepository {
   Future<void> saveConnectivityCheckSettings(
     ConnectivityCheckSettings settings,
   ) async {}
+
+  @override
+  Future<void> saveIpCheckSettings(IpCheckSettings settings) async {}
 
   @override
   Future<void> saveConnectionHapticsEnabled(bool enabled) async {}

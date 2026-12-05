@@ -11,6 +11,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
@@ -244,6 +245,11 @@ class SettingsRepositoryImpl implements SettingsRepository {
   }
 
   @override
+  Future<IpCheckSettings> loadIpCheckSettings() {
+    return _profileStore.loadIpCheckSettings();
+  }
+
+  @override
   Future<bool> loadConnectionHapticsEnabled() {
     return _profileStore.loadConnectionHapticsEnabled();
   }
@@ -283,6 +289,11 @@ class SettingsRepositoryImpl implements SettingsRepository {
     ConnectivityCheckSettings settings,
   ) {
     return _profileStore.saveConnectivityCheckSettings(settings);
+  }
+
+  @override
+  Future<void> saveIpCheckSettings(IpCheckSettings settings) {
+    return _profileStore.saveIpCheckSettings(settings);
   }
 
   @override
@@ -721,6 +732,18 @@ class ConnectivityRepositoryImpl implements ConnectivityRepository {
     ConnectivityPingRequest request, {
     Future<void>? cancelSignal,
   }) => _checker.ping(request, cancelSignal: cancelSignal);
+}
+
+class IpCheckRepositoryImpl implements IpCheckRepository {
+  IpCheckRepositoryImpl(this._checker);
+
+  final IpChecker _checker;
+
+  @override
+  Future<IpCheckResult> check(
+    IpCheckRequest request, {
+    Future<void>? cancelSignal,
+  }) => _checker.check(request, cancelSignal: cancelSignal);
 }
 
 class ProfileTransferRepositoryImpl implements ProfileTransferRepository {

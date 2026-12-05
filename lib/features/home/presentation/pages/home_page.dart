@@ -12,6 +12,7 @@ import 'package:url_launcher/url_launcher.dart';
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
 import 'package:tunnel_forge/features/app_selector/presentation/pages/app_selector_page.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/presentation/profile_editor_sheet.dart';
@@ -30,6 +31,7 @@ import '../../../onboarding/presentation/bloc/onboarding_bloc.dart';
 import '../../../onboarding/presentation/pages/onboarding_page.dart';
 import '../bloc/connectivity_bloc.dart';
 import '../bloc/home_nav_bloc.dart';
+import '../bloc/ip_check_bloc.dart';
 import '../bloc/logs_bloc.dart';
 import '../bloc/profiles_bloc.dart';
 import '../bloc/settings_bloc.dart';
@@ -60,6 +62,7 @@ class VpnHomePage extends StatelessWidget {
         BlocProvider<ConnectivityBloc>(
           create: (_) => locator<ConnectivityBloc>(),
         ),
+        BlocProvider<IpCheckBloc>(create: (_) => locator<IpCheckBloc>()),
       ],
       child: _VpnHomePageView(locator: locator),
     );
@@ -342,6 +345,40 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     );
   }
 
+  IpCheckRequest _ipCheckRequest(
+    SettingsState settingsState,
+    TunnelState tunnelState, {
+    required bool disableIpv6,
+  }) {
+    final ipSettings = settingsState.ipCheckSettings;
+    final url = ipSettings.url;
+    final timeoutMs = ipSettings.timeoutMs;
+    if (settingsState.connectionMode == ConnectionMode.proxyOnly) {
+      final proxySettings = settingsState.proxySettings;
+      final proxyPort = tunnelState.proxyExposure?.httpPort;
+      final useProxyAuth =
+          proxySettings.authEnabled && proxySettings.hasCompleteAuthCredentials;
+      return IpCheckRequest.localHttpProxy(
+        url: url,
+        timeoutMs: timeoutMs,
+        proxyPort: ProxySettings.normalizePort(
+          proxyPort ?? proxySettings.httpPort,
+          fallback: ProxySettings.defaultHttpPort,
+        ),
+        proxyUsername: useProxyAuth ? proxySettings.authUsername.trim() : null,
+        proxyPassword: useProxyAuth ? proxySettings.authPassword : null,
+        tunnelIpStack: tunnelState.tunnelIpStack,
+        disableIpv6: disableIpv6,
+      );
+    }
+    return IpCheckRequest.direct(
+      url: url,
+      timeoutMs: timeoutMs,
+      tunnelIpStack: tunnelState.tunnelIpStack,
+      disableIpv6: disableIpv6,
+    );
+  }
+
   Future<void> _handleTunnelStateChange(TunnelState current) async {
     if (current.busy && !_lastTunnelUp) {
       _connectionAttemptActive = true;
@@ -378,15 +415,15 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         unawaited(_playConnectionHaptic(failure: false));
       }
       _connectionAttemptActive = false;
+      final activeDisableIpv6 =
+          context
+              .read<ProfilesBloc>()
+              .state
+              .activeProfileRow
+              ?.profile
+              .disableIpv6 ??
+          false;
       if (settingsState.connectivityCheckSettings.enabled) {
-        final activeDisableIpv6 =
-            context
-                .read<ProfilesBloc>()
-                .state
-                .activeProfileRow
-                ?.profile
-                .disableIpv6 ??
-            false;
         context.read<ConnectivityBloc>().add(
           ConnectivityRunRequested(
             _connectivityPingRequest(
@@ -398,8 +435,21 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
           ),
         );
       }
+      if (settingsState.ipCheckSettings.enabled) {
+        context.read<IpCheckBloc>().add(
+          IpCheckRunRequested(
+            _ipCheckRequest(
+              settingsState,
+              current,
+              disableIpv6: activeDisableIpv6,
+            ),
+            retryOnTransientFailure: true,
+          ),
+        );
+      }
     } else if (_lastTunnelUp && !current.tunnelUp) {
       context.read<ConnectivityBloc>().add(const ConnectivityResetRequested());
+      context.read<IpCheckBloc>().add(const IpCheckResetRequested());
     }
     context.read<ProfilesBloc>().add(
       ProfilesImportSelectionPolicyChanged(
@@ -836,6 +886,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     final settingsState = context.watch<SettingsBloc>().state;
     final tunnelState = context.watch<TunnelBloc>().state;
     final connectivityState = context.watch<ConnectivityBloc>().state;
+    final ipCheckState = context.watch<IpCheckBloc>().state;
     final appThemeState = context.watch<AppThemeBloc>().state;
     final t = AppL10n.of(context);
     final languageController = AppLanguageController.of(context);
@@ -901,7 +952,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
               previous.splitTunnelSettings != current.splitTunnelSettings ||
               previous.proxySettings != current.proxySettings ||
               previous.connectivityCheckSettings.enabled !=
-                  current.connectivityCheckSettings.enabled,
+                  current.connectivityCheckSettings.enabled ||
+              previous.ipCheckSettings.enabled !=
+                  current.ipCheckSettings.enabled,
           listener: (context, state) {
             final message = state.message;
             if (message != null && message.id != _lastSettingsMessageId) {
@@ -912,6 +965,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
               context.read<ConnectivityBloc>().add(
                 const ConnectivityResetRequested(),
               );
+            }
+            if (!state.ipCheckSettings.enabled) {
+              context.read<IpCheckBloc>().add(const IpCheckResetRequested());
             }
             _syncQuickSettings(context.read<ProfilesBloc>().state, state);
           },
@@ -1112,6 +1168,29 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                           ),
                         );
                       },
+                      ipCheckEnabled: settingsState.ipCheckSettings.enabled,
+                      ipCheckBadgeState: ipCheckState.badgeState,
+                      ipv4Address: ipCheckState.ipv4,
+                      ipv6Address: ipCheckState.ipv6,
+                      ipv4Probed: ipCheckState.ipv4Probed,
+                      ipv6Probed: ipCheckState.ipv6Probed,
+                      ipCheckRunId: ipCheckState.runId,
+                      onIpCheckTap: () {
+                        if (!settingsState.ipCheckSettings.enabled) return;
+                        context.read<IpCheckBloc>().add(
+                          IpCheckRunRequested(
+                            _ipCheckRequest(
+                              settingsState,
+                              tunnelState,
+                              disableIpv6: activeProfile?.disableIpv6 ?? false,
+                            ),
+                          ),
+                        );
+                      },
+                      onCopyIp: (ip) {
+                        unawaited(Clipboard.setData(ClipboardData(text: ip)));
+                        _toast(t.ipCopied);
+                      },
                       colorScheme: Theme.of(context).colorScheme,
                       textTheme: Theme.of(context).textTheme,
                     ),
@@ -1139,6 +1218,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                     proxySettings: settingsState.proxySettings,
                     connectivityCheckSettings:
                         settingsState.connectivityCheckSettings,
+                    ipCheckSettings: settingsState.ipCheckSettings,
                     connectionHapticsEnabled:
                         settingsState.connectionHapticsEnabled,
                     onConnectionHapticsChanged: (enabled) => context
@@ -1165,6 +1245,12 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                       if (!mounted) return;
                       context.read<SettingsBloc>().add(
                         SettingsConnectivityCheckSettingsChanged(settings),
+                      );
+                    },
+                    onIpCheckSettingsChanged: (settings) {
+                      if (!mounted) return;
+                      context.read<SettingsBloc>().add(
+                        SettingsIpCheckSettingsChanged(settings),
                       );
                     },
                     batteryOptimizationStatus:

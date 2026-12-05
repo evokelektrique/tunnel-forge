@@ -4,6 +4,7 @@ import 'package:get_it/get_it.dart';
 
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_checker.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
@@ -20,6 +21,7 @@ import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
 import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/connectivity_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/home_nav_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/ip_check_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/logs_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
@@ -28,6 +30,7 @@ import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 GetIt createAppLocator({
   ProfileStore? profileStore,
   ConnectivityChecker? connectivityChecker,
+  IpChecker? ipChecker,
   VpnClient? vpnClient,
   ProfileTransferBridge? profileTransferBridge,
   SubscriptionBridge? subscriptionBridge,
@@ -59,6 +62,7 @@ GetIt createAppLocator({
   locator.registerLazySingleton<ConnectivityChecker>(
     () => connectivityChecker ?? HttpConnectivityChecker(),
   );
+  locator.registerLazySingleton<IpChecker>(() => ipChecker ?? HttpIpChecker());
   locator.registerLazySingleton<ThemeRepository>(
     SharedPrefsThemeRepository.new,
   );
@@ -83,6 +87,9 @@ GetIt createAppLocator({
   );
   locator.registerLazySingleton<ConnectivityRepository>(
     () => ConnectivityRepositoryImpl(locator<ConnectivityChecker>()),
+  );
+  locator.registerLazySingleton<IpCheckRepository>(
+    () => IpCheckRepositoryImpl(locator<IpChecker>()),
   );
   locator.registerLazySingleton<ProfileTransferRepository>(
     () => ProfileTransferRepositoryImpl(bridge: profileTransferBridge),
@@ -163,6 +170,9 @@ GetIt createAppLocator({
       locator<ConnectivityRepository>(),
       locator<LogsRepository>(),
     ),
+  );
+  locator.registerFactory<IpCheckBloc>(
+    () => IpCheckBloc(locator<IpCheckRepository>(), locator<LogsRepository>()),
   );
 
   return locator;
