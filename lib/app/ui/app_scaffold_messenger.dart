@@ -14,12 +14,17 @@ void showAppSnackBar(
   if (overlay == null) return;
   final cs = Theme.of(context).colorScheme;
 
-  _activeToastTimer?.cancel();
-  _activeToastEntry?.remove();
+  _dismissActiveToast();
 
-  final entry = OverlayEntry(
+  late final OverlayEntry entry;
+  void dismiss() {
+    if (identical(_activeToastEntry, entry)) _dismissActiveToast();
+  }
+
+  entry = OverlayEntry(
     builder: (overlayContext) => _AppToastOverlay(
       message: message,
+      onDismiss: dismiss,
       backgroundColor: error ? cs.error : cs.inverseSurface,
       foregroundColor: error ? cs.onError : cs.onInverseSurface,
     ),
@@ -29,13 +34,14 @@ void showAppSnackBar(
 
   if (!_shouldAutoDismissToast()) return;
 
-  _activeToastTimer = Timer(const Duration(seconds: 3), () {
-    if (identical(_activeToastEntry, entry)) {
-      _activeToastEntry?.remove();
-      _activeToastEntry = null;
-      _activeToastTimer = null;
-    }
-  });
+  _activeToastTimer = Timer(const Duration(seconds: 3), dismiss);
+}
+
+void _dismissActiveToast() {
+  _activeToastTimer?.cancel();
+  _activeToastTimer = null;
+  _activeToastEntry?.remove();
+  _activeToastEntry = null;
 }
 
 class _AppToastOverlay extends StatelessWidget {
@@ -43,44 +49,53 @@ class _AppToastOverlay extends StatelessWidget {
 
   const _AppToastOverlay({
     required this.message,
+    required this.onDismiss,
     required this.backgroundColor,
     required this.foregroundColor,
   });
 
   final String message;
+  final VoidCallback onDismiss;
   final Color backgroundColor;
   final Color foregroundColor;
 
   @override
   Widget build(BuildContext context) {
     final safeTop = MediaQuery.paddingOf(context).top;
-    return IgnorePointer(
-      child: Stack(
-        children: [
-          Positioned(
-            left: _kEdgePadding,
-            right: _kEdgePadding,
-            top: safeTop + _kEdgePadding,
-            child: Align(
-              alignment: Alignment.topCenter,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 560),
-                child: Material(
-                  key: const Key('app_toast'),
-                  color: backgroundColor,
-                  elevation: 6,
-                  borderRadius: BorderRadius.circular(14),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 14,
-                    ),
-                    child: Text(
-                      message,
-                      textAlign: TextAlign.center,
-                      style: TextStyle(
-                        color: foregroundColor,
-                        fontWeight: FontWeight.w600,
+    return Stack(
+      children: [
+        Positioned(
+          left: _kEdgePadding,
+          right: _kEdgePadding,
+          top: safeTop + _kEdgePadding,
+          child: Align(
+            alignment: Alignment.topCenter,
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 560),
+              child: Dismissible(
+                key: const Key('app_toast_dismissible'),
+                direction: DismissDirection.horizontal,
+                onDismissed: (_) => onDismiss(),
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: onDismiss,
+                  child: Material(
+                    key: const Key('app_toast'),
+                    color: backgroundColor,
+                    elevation: 6,
+                    borderRadius: BorderRadius.circular(14),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 14,
+                      ),
+                      child: Text(
+                        message,
+                        textAlign: TextAlign.center,
+                        style: TextStyle(
+                          color: foregroundColor,
+                          fontWeight: FontWeight.w600,
+                        ),
                       ),
                     ),
                   ),
@@ -88,8 +103,8 @@ class _AppToastOverlay extends StatelessWidget {
               ),
             ),
           ),
-        ],
-      ),
+        ),
+      ],
     );
   }
 }
