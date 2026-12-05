@@ -25,6 +25,7 @@
 #define IKE_PT_DELETE 12
 #define IKE_PT_VID 13
 #define IKE_PT_NAT_D 20 /* RFC 3947 */
+#define IKE_PT_NAT_OA 21 /* RFC 3947 */
 #define IKE_PT_FRAG 132 /* Cisco/Microsoft IKEv1 Fragmentation */
 
 #define IKE_CERT_ENC_X509_SIG 4
@@ -48,12 +49,14 @@
 #define IKE_EXCH_QUICK 32
 
 #define IKE_FLAG_ENC 0x01
+#define IKE_FLAG_COMMIT 0x02
 
 /* ISAKMP notify types (RFC 2408/2409) */
 #define IKE_N_INVALID_ID_INFORMATION 18
 #define IKE_N_INVALID_CERT_AUTHORITY 22
 #define IKE_N_INVALID_HASH_INFORMATION 23
 #define IKE_N_AUTHENTICATION_FAILED 24
+#define IKE_N_CONNECTED 16384
 
 // Vendor ID: MD5 of "RFC 3947"; first 16 bytes used by strongSwan/libreswan.
 #define IKE_VID_RFC3947_LEN 16

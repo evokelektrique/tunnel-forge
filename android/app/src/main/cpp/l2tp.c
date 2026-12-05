@@ -51,6 +51,13 @@ static int isakmp_datagram_like(const uint8_t *p, size_t len) {
   return isakmp_len >= 28 && isakmp_len == (uint32_t)len;
 }
 
+static void log_skipped_isakmp(const char *kind, const uint8_t *hdr) {
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                    "l2tp recv_plain: skip IKE (%s) exch=%u flags=0x%02x first_np=%u msgid=%u isakmp_len=%u", kind,
+                    (unsigned)hdr[18], (unsigned)hdr[19], (unsigned)hdr[16], (unsigned)util_read_be32(hdr + 20),
+                    (unsigned)util_read_be32(hdr + 24));
+}
+
 typedef struct recv_plain_stats {
   unsigned rx_datagrams;
   unsigned skip_keepalive;
@@ -227,13 +234,13 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
 
     if (esp->udp_encap && (size_t)n >= 4 && util_read_be32(raw) == ESP_UDP_NON_ESP_MARKER &&
         isakmp_datagram_like(raw + 4, (size_t)n - 4)) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_plain: skip IKE (RFC 3948 non-ESP + ISAKMP)");
+      log_skipped_isakmp("RFC 3948 non-ESP + ISAKMP", raw + 4);
       l2tp_hs_trace_evt("skip ike nonesp+isakmp", raw, n);
       stats.skip_ike++;
       continue;
     }
     if (esp->udp_encap && isakmp_datagram_like(raw, (size_t)n)) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_plain: skip IKE (ISAKMP on UDP 4500)");
+      log_skipped_isakmp("ISAKMP on UDP 4500", raw);
       l2tp_hs_trace_evt("skip ike bare", raw, n);
       stats.skip_ike++;
       continue;

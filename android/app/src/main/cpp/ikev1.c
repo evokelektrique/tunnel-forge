@@ -1113,6 +1113,7 @@ static int isakmp_3des_decrypt(const uint8_t key24[24], const uint8_t iv_in[8], 
                                uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[8]);
 static int isakmp_aes_decrypt(const uint8_t *key, int key_bits, const uint8_t iv_in[16], const uint8_t *ct,
                               size_t ct_len, uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]);
+static void qm_first_iv_alg(int use_sha256, const uint8_t *p1_last, size_t block_len, uint32_t msg_id, uint8_t *iv_out);
 
 /** Send Quick Mode msg3 on the NAT-T socket (optional 4-byte RFC 3948 prefix). */
 static int ike_send_qm3_payload(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
@@ -1198,14 +1199,104 @@ static int ike_is_duplicate_qm2_retransmit(int p1_aes, const uint8_t *aeskey, co
 }
 
 /**
+ * Parse and authenticate Commit-bit Quick Mode msg4 (HASH -> NOTIFY).
+ * Tries qm3_iv_out first, then re-derived Phase 1 QM IV if the peer reset its IV chain.
+ * @return 1 if a valid authenticated NOTIFY was parsed (type written to notify_type_out), 0 otherwise.
+ */
+static int ike_parse_qm4_notify(int p1_aes, int use_sha256, const uint8_t *aeskey, const uint8_t *deskey,
+                                const uint8_t *skeyid_a, size_t skeyid_a_len, const uint8_t *p1_last_block,
+                                const uint8_t *qm3_iv_out, const uint8_t *pkt, int pkt_len, uint32_t qm_mid,
+                                uint16_t *notify_type_out) {
+  if (pkt == NULL || pkt_len < 28 || notify_type_out == NULL)
+    return 0;
+  if (pkt[17] != 0x10 || pkt[18] != IKE_EXCH_QUICK || (pkt[19] & IKE_FLAG_ENC) == 0)
+    return 0;
+  if (util_read_be32(pkt + 20) != qm_mid || util_read_be32(pkt + 24) != (uint32_t)pkt_len)
+    return 0;
+  size_t hlen = ike_hash_len(use_sha256);
+  size_t hash_plen = 4u + hlen;
+  if (pkt[16] != IKE_PT_HASH || skeyid_a == NULL || skeyid_a_len != hlen)
+    return 0;
+  int aes_bits = ike_effective_aes_bits(p1_aes);
+  size_t enc_len = (size_t)pkt_len - 28u;
+  size_t blk_sz = aes_bits != 0 ? 16u : 8u;
+  if (enc_len < blk_sz || enc_len > 512u || (enc_len % blk_sz) != 0u)
+    return 0;
+  if (aes_bits != 0 ? (aeskey == NULL) : (deskey == NULL))
+    return 0;
+
+  uint8_t derived_iv[16];
+  memset(derived_iv, 0, sizeof(derived_iv));
+  if (p1_last_block != NULL)
+    qm_first_iv_alg(use_sha256, p1_last_block, blk_sz, qm_mid, derived_iv);
+
+  const uint8_t *iv_cands[2] = {qm3_iv_out, p1_last_block != NULL ? derived_iv : NULL};
+  for (size_t c = 0u; c < 2u; c++) {
+    if (iv_cands[c] == NULL)
+      continue;
+    uint8_t dec[512];
+    size_t dec_len = 0u;
+    uint8_t iv_out[16];
+    int dec_rc = (aes_bits != 0)
+                     ? isakmp_aes_decrypt(aeskey, aes_bits, iv_cands[c], pkt + 28, enc_len, dec, sizeof(dec), &dec_len,
+                                          iv_out)
+                     : isakmp_3des_decrypt(deskey, iv_cands[c], pkt + 28, enc_len, dec, sizeof(dec), &dec_len, iv_out);
+    if (dec_rc != 0 || dec_len < hash_plen || util_read_be16(dec + 2u) != hash_plen)
+      continue;
+
+    size_t walk = hash_plen;
+    uint8_t np = dec[0];
+    int found_notify = 0;
+    uint16_t ntype = 0u;
+    int valid_chain = 1;
+    while (np != IKE_PT_NONE) {
+      if (walk + 4u > dec_len) {
+        valid_chain = 0;
+        break;
+      }
+      uint16_t pl = util_read_be16(dec + walk + 2u);
+      if (pl < 4u || (size_t)pl > dec_len - walk) {
+        valid_chain = 0;
+        break;
+      }
+      if (np == IKE_PT_NOTIFY && pl >= 12u) {
+        uint8_t spi_sz = dec[walk + 4u + 5u];
+        if ((size_t)pl >= 12u + (size_t)spi_sz && !found_notify) {
+          found_notify = 1;
+          ntype = util_read_be16(dec + walk + 4u + 6u);
+        }
+      }
+      np = dec[walk];
+      walk += pl;
+    }
+    if (!valid_chain || np != IKE_PT_NONE || walk <= hash_plen || !found_notify)
+      continue;
+
+    size_t after_hash_len = walk - hash_plen;
+    uint8_t hash_in[4u + 512u];
+    util_write_be32(hash_in, qm_mid);
+    memcpy(hash_in + 4u, dec + hash_plen, after_hash_len);
+    uint8_t expected_hash[32];
+    if (ike_prf(use_sha256, skeyid_a, skeyid_a_len, hash_in, 4u + after_hash_len, expected_hash) != 0)
+      return 0;
+    if (mbedtls_ct_memcmp(expected_hash, dec + 4u, hlen) == 0) {
+      *notify_type_out = ntype;
+      return 1;
+    }
+  }
+  return 0;
+}
+
+/**
  * Wait for QM3 completion: ignore duplicate server QM2 (common Libreswan retransmit), resend QM3.
  * Uses real elapsed time with a short quiet settle window so silent peers do not stall L2TP setup for 16 s,
  * and stops without consuming early ESP traffic when peer starts L2TP immediately.
  */
 static int ike_qm3_finish_recv_loop(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
                                     const uint8_t *qm3_pkt, size_t qm3_len, uint8_t *in, size_t in_cap, int prefix4500,
-                                    uint32_t qm_mid, int p1_aes, const uint8_t *aeskey, const uint8_t *deskey,
-                                    const uint8_t *qm1_tail) {
+                                    uint32_t qm_mid, int p1_aes, int p1_sha256, const uint8_t *aeskey,
+                                    const uint8_t *deskey, const uint8_t *qm1_tail, const uint8_t *skeyid_a,
+                                    size_t skeyid_a_len, const uint8_t *p1_last_block, const uint8_t *qm3_iv_out) {
   const long long idle_settle_ms = 1200ll;
   const long long max_total_ms = 6000ll;
   const int slice_ms = 250;
@@ -1318,7 +1409,8 @@ static int ike_qm3_finish_recv_loop(int fd, l2tp_root_t *root, const struct sock
       return 0;
     }
 
-    /* Resend HASH(3) on duplicate QM2 (Libreswan retransmit) up to cap so peer exits Quick Mode. */
+    /* Resend HASH(3) on duplicate QM2 (Libreswan retransmit) up to cap so peer exits Quick Mode,
+     * or process Commit-bit QM4 NOTIFY (e.g. CONNECTED = 16384). */
     if (p[18] == IKE_EXCH_QUICK && (p[19] & IKE_FLAG_ENC) && util_read_be32(p + 20) == qm_mid) {
       if (ike_is_duplicate_qm2_retransmit(p1_aes, aeskey, deskey, qm1_tail, p, (int)nl, qm_mid)) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
@@ -1329,6 +1421,19 @@ static int ike_qm3_finish_recv_loop(int fd, l2tp_root_t *root, const struct sock
           last_qm3_ms = ike_now_ms();
         }
         continue;
+      }
+      uint16_t qm4_notify = 0u;
+      if (ike_parse_qm4_notify(p1_aes, p1_sha256, aeskey, deskey, skeyid_a, skeyid_a_len, p1_last_block, qm3_iv_out, p,
+                               (int)nl, qm_mid, &qm4_notify)) {
+        if (qm4_notify >= 16384u) {
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                            "Quick Mode msg4: received status NOTIFY type=%u (0x%04x); Quick Mode complete (%lld ms)",
+                            (unsigned)qm4_notify, (unsigned)qm4_notify, ike_now_ms() - start_ms);
+          return 0;
+        }
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode msg4: peer sent error NOTIFY type=%u (0x%04x)",
+                          (unsigned)qm4_notify, (unsigned)qm4_notify);
+        return -1;
       }
     }
 
@@ -3676,80 +3781,209 @@ static int ike_neg_verify_mm6(ike_neg_state_t *s, int inlen) {
   return 0;
 }
 
-/** Build, encrypt, and send Quick Mode message 1; returns raw reply length (>= 28) or -1. */
-static int ike_neg_send_qm1(ike_neg_state_t *s) {
+/**
+ * Serialize Quick Mode msg1 plaintext (HASH(1) | SA | Ni | IDci | IDcr [| NAT-OAi | NAT-OAr])
+ * and compute RFC 2409 / RFC 3947 HASH(1) directly over the assembled post-HASH payloads.
+ */
+static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size_t skeyid_a_len, uint32_t qm_mid,
+                                   const uint8_t *esp_sa, size_t esp_sa_len, const uint8_t *ni_qm, size_t ni_qm_len,
+                                   int ip_af, const uint8_t *ip_us, size_t ip_len_us, const uint8_t *ip_peer,
+                                   size_t ip_len_peer, uint8_t id_proto, uint16_t id_ci_port, uint16_t id_cr_port,
+                                   int include_nat_oa, uint8_t *out, size_t out_cap, size_t *out_len) {
+  size_t hlen = ike_hash_len(use_sha256);
+  if (skeyid_a == NULL || skeyid_a_len != hlen || esp_sa == NULL || esp_sa_len == 0u || ni_qm == NULL ||
+      ni_qm_len == 0u || ip_us == NULL || ip_peer == NULL || out == NULL || out_len == NULL) {
+    return -1;
+  }
+  uint8_t id_type;
+  size_t addr_len;
+  if (ip_af == AF_INET) {
+    id_type = 1u;
+    addr_len = 4u;
+  } else if (ip_af == AF_INET6) {
+    id_type = 5u;
+    addr_len = 16u;
+  } else {
+    return -1;
+  }
+  if (ip_len_us != addr_len || ip_len_peer != addr_len || esp_sa_len > 65531u || ni_qm_len > 65531u)
+    return -1;
+
+  size_t hash_plen = 4u + hlen;
+  size_t sa_plen = 4u + esp_sa_len;
+  size_t ni_plen = 4u + ni_qm_len;
+  size_t id_plen = 8u + addr_len;
+  size_t natoa_plen = include_nat_oa ? (8u + addr_len) : 0u;
+  size_t total_len = hash_plen + sa_plen + ni_plen + 2u * id_plen + 2u * natoa_plen;
+  size_t after_hash_len = total_len - hash_plen;
+  if (total_len > out_cap || after_hash_len > 512u)
+    return -1;
+
+  size_t pq = 0u;
+  out[pq++] = IKE_PT_SA;
+  out[pq++] = 0u;
+  util_write_be16(out + pq, (uint16_t)hash_plen);
+  pq += 2u;
+  memset(out + pq, 0, hlen);
+  pq += hlen;
+
+  out[pq++] = IKE_PT_NONCE;
+  out[pq++] = 0u;
+  util_write_be16(out + pq, (uint16_t)sa_plen);
+  pq += 2u;
+  memcpy(out + pq, esp_sa, esp_sa_len);
+  pq += esp_sa_len;
+
+  out[pq++] = IKE_PT_ID;
+  out[pq++] = 0u;
+  util_write_be16(out + pq, (uint16_t)ni_plen);
+  pq += 2u;
+  memcpy(out + pq, ni_qm, ni_qm_len);
+  pq += ni_qm_len;
+
+  out[pq++] = IKE_PT_ID;
+  out[pq++] = 0u;
+  util_write_be16(out + pq, (uint16_t)id_plen);
+  pq += 2u;
+  out[pq++] = id_type;
+  out[pq++] = id_proto;
+  util_write_be16(out + pq, id_ci_port);
+  pq += 2u;
+  memcpy(out + pq, ip_us, addr_len);
+  pq += addr_len;
+
+  out[pq++] = include_nat_oa ? IKE_PT_NAT_OA : IKE_PT_NONE;
+  out[pq++] = 0u;
+  util_write_be16(out + pq, (uint16_t)id_plen);
+  pq += 2u;
+  out[pq++] = id_type;
+  out[pq++] = id_proto;
+  util_write_be16(out + pq, id_cr_port);
+  pq += 2u;
+  memcpy(out + pq, ip_peer, addr_len);
+  pq += addr_len;
+
+  if (include_nat_oa) {
+    out[pq++] = IKE_PT_NAT_OA;
+    out[pq++] = 0u;
+    util_write_be16(out + pq, (uint16_t)natoa_plen);
+    pq += 2u;
+    out[pq++] = id_type;
+    out[pq++] = 0u;
+    out[pq++] = 0u;
+    out[pq++] = 0u;
+    memcpy(out + pq, ip_us, addr_len);
+    pq += addr_len;
+
+    out[pq++] = IKE_PT_NONE;
+    out[pq++] = 0u;
+    util_write_be16(out + pq, (uint16_t)natoa_plen);
+    pq += 2u;
+    out[pq++] = id_type;
+    out[pq++] = 0u;
+    out[pq++] = 0u;
+    out[pq++] = 0u;
+    memcpy(out + pq, ip_peer, addr_len);
+    pq += addr_len;
+  }
+
+  uint8_t hash_in[4u + 512u];
+  util_write_be32(hash_in, qm_mid);
+  memcpy(hash_in + 4u, out + hash_plen, after_hash_len);
+  if (ike_prf(use_sha256, skeyid_a, skeyid_a_len, hash_in, 4u + after_hash_len, out + 4u) != 0)
+    return -1;
+  *out_len = pq;
+  return 0;
+}
+
+/** Log non-PII QM2 payload types, lengths, Commit flag, ID selectors, and NAT-OA match metadata. */
+static void ike_log_qm2_payload_summary(uint8_t flags, uint8_t first_np, const uint8_t *dec_qm, size_t qm2_payload_end,
+                                        int ip_af, const uint8_t *ip_us, size_t ip_len_us, const uint8_t *ip_peer,
+                                        size_t ip_len_peer) {
+  char chain_buf[192];
+  size_t c_off = 0u;
+  chain_buf[0] = '\0';
+  int count = 0;
+  int id_idx = 0;
+  int natoa_idx = 0;
+  uint8_t expected_id_type = (ip_af == AF_INET6) ? 5u : 1u;
+
+  size_t walk = 0u;
+  uint8_t cur = first_np;
+  while (walk + 4u <= qm2_payload_end && cur != IKE_PT_NONE) {
+    uint16_t pl = util_read_be16(dec_qm + walk + 2u);
+    if (pl < 4u || walk + pl > qm2_payload_end)
+      break;
+    count++;
+    if (c_off + 16u < sizeof(chain_buf)) {
+      int w = snprintf(chain_buf + c_off, sizeof(chain_buf) - c_off, "%s%u:%u", c_off > 0u ? "," : "", (unsigned)cur,
+                       (unsigned)pl);
+      if (w > 0 && (size_t)w < sizeof(chain_buf) - c_off)
+        c_off += (size_t)w;
+    }
+    const uint8_t *bd = dec_qm + walk + 4u;
+    size_t bl = (size_t)pl - 4u;
+    if (cur == IKE_PT_ID && bl >= 4u) {
+      uint8_t id_type = bd[0];
+      uint8_t proto = bd[1];
+      uint16_t port = util_read_be16(bd + 2u);
+      size_t addr_len = bl - 4u;
+      int matches_us = (id_type == expected_id_type && addr_len == ip_len_us && memcmp(bd + 4u, ip_us, addr_len) == 0)
+                           ? 1
+                           : 0;
+      int matches_peer =
+          (id_type == expected_id_type && addr_len == ip_len_peer && memcmp(bd + 4u, ip_peer, addr_len) == 0) ? 1 : 0;
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                        "Quick Mode msg2 ID[%d]: type=%u proto=%u port=%u addr_len=%zu matches_us=%d matches_peer=%d",
+                        id_idx, (unsigned)id_type, (unsigned)proto, (unsigned)port, addr_len, matches_us, matches_peer);
+      id_idx++;
+    } else if (cur == IKE_PT_NAT_OA && bl >= 4u) {
+      uint8_t id_type = bd[0];
+      size_t addr_len = bl - 4u;
+      int matches_us = (id_type == expected_id_type && addr_len == ip_len_us && memcmp(bd + 4u, ip_us, addr_len) == 0)
+                           ? 1
+                           : 0;
+      int matches_peer =
+          (id_type == expected_id_type && addr_len == ip_len_peer && memcmp(bd + 4u, ip_peer, addr_len) == 0) ? 1 : 0;
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                        "Quick Mode msg2 NAT-OA[%d]: type=%u addr_len=%zu matches_us=%d matches_peer=%d", natoa_idx,
+                        (unsigned)id_type, addr_len, matches_us, matches_peer);
+      natoa_idx++;
+    }
+    cur = dec_qm[walk];
+    walk += pl;
+  }
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "Quick Mode msg2 summary: commit_bit=%d payloads=%d chain=[%s]",
+                    (flags & IKE_FLAG_COMMIT) ? 1 : 0, count, chain_buf);
+}
+
+/** Build, encrypt, and send Quick Mode message 1; returns raw reply length (>= 28), -2 on retryable timeout, or -1. */
+static int ike_neg_send_qm1(ike_neg_state_t *s, int qm_try, int qm_max_tries, int include_nat_oa, uint16_t id_ci_port) {
   /* M-ID must be non-zero so Quick Mode IV derivation differs from Phase 1 Informational. */
   mbedtls_ctr_drbg_random(&s->ctr, (uint8_t *)&s->qm_mid, sizeof(s->qm_mid));
-  if (s->qm_mid == 0)
-    s->qm_mid = 1;
+  if (s->qm_mid == 0u)
+    s->qm_mid = 1u;
   mbedtls_ctr_drbg_random(&s->ctr, (uint8_t *)&s->spi_i, sizeof(s->spi_i));
 
   uint8_t esp_sa[256];
   size_t esp_sa_len = build_p2_esp_sa(esp_sa, sizeof(esp_sa), s->spi_i, s->use4500);
-  if (esp_sa_len == 0) {
+  if (esp_sa_len == 0u) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: build_p2_esp_sa failed");
     return -1;
   }
   mbedtls_ctr_drbg_random(&s->ctr, s->ni_qm, sizeof(s->ni_qm));
 
-  /* ID payloads: [ID_type=1(IPv4) or 5(IPv6), Protocol, Port(BE), Address]. */
-  uint8_t id_ci[20], id_cr[20];
-  size_t qm_id_len = (s->ip_af == AF_INET6) ? 20u : 8u;
-  id_ci[0] = (s->ip_af == AF_INET6) ? 5u : 1u;
-  id_ci[1] = s->v3_ip115 ? 115 : 17;
-  util_write_be16(id_ci + 2, 0);
-  memcpy(id_ci + 4, s->ip_us, s->ip_len_us);
-  id_cr[0] = (s->ip_af == AF_INET6) ? 5u : 1u;
-  id_cr[1] = s->v3_ip115 ? 115 : 17;
-  util_write_be16(id_cr + 2, s->v3_ip115 ? 0 : 1701);
-  memcpy(id_cr + 4, s->ip_peer, s->ip_len_peer);
-
-  /* HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr) (RFC 2409 §5.5). */
-  uint8_t hash1_in[256];
-  size_t h1l = 0u;
-  util_write_be32(hash1_in + h1l, s->qm_mid);
-  h1l += 4u;
-  hash1_in[h1l++] = IKE_PT_NONCE;
-  hash1_in[h1l++] = 0u;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4u + esp_sa_len));
-  h1l += 2u;
-  memcpy(hash1_in + h1l, esp_sa, esp_sa_len);
-  h1l += esp_sa_len;
-  hash1_in[h1l++] = IKE_PT_ID;
-  hash1_in[h1l++] = 0u;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4u + sizeof(s->ni_qm)));
-  h1l += 2u;
-  memcpy(hash1_in + h1l, s->ni_qm, sizeof(s->ni_qm));
-  h1l += sizeof(s->ni_qm);
-  hash1_in[h1l++] = IKE_PT_ID;
-  hash1_in[h1l++] = 0u;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4u + qm_id_len));
-  h1l += 2u;
-  memcpy(hash1_in + h1l, id_ci, qm_id_len);
-  h1l += qm_id_len;
-  hash1_in[h1l++] = IKE_PT_NONE;
-  hash1_in[h1l++] = 0u;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4u + qm_id_len));
-  h1l += 2u;
-  memcpy(hash1_in + h1l, id_cr, qm_id_len);
-  h1l += qm_id_len;
-  uint8_t hv1[32];
-  if (ike_prf(s->p1_sha256, s->skeyid_a, s->hlen, hash1_in, h1l, hv1) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: prf HASH(1) failed");
-    return -1;
-  }
-
+  uint8_t qm_id_proto = s->v3_ip115 ? 115u : 17u;
+  uint16_t qm_cr_port = s->v3_ip115 ? 0u : L2TP_PORT;
   uint8_t plain_qm[512];
   size_t pq = 0u;
-  plain_qm[pq++] = IKE_PT_SA;
-  plain_qm[pq++] = 0u;
-  util_write_be16(plain_qm + pq, (uint16_t)(4u + s->hlen));
-  pq += 2u;
-  memcpy(plain_qm + pq, hv1, s->hlen);
-  pq += s->hlen;
-  /* Reuse the SA|Ni|IDci|IDcr payload sequence already assembled in hash1_in + 4. */
-  memcpy(plain_qm + pq, hash1_in + 4u, h1l - 4u);
-  pq += h1l - 4u;
+  if (ike_build_qm1_plaintext(s->p1_sha256, s->skeyid_a, s->hlen, s->qm_mid, esp_sa, esp_sa_len, s->ni_qm,
+                              sizeof(s->ni_qm), s->ip_af, s->ip_us, s->ip_len_us, s->ip_peer, s->ip_len_peer,
+                              qm_id_proto, id_ci_port, qm_cr_port, include_nat_oa, plain_qm, sizeof(plain_qm),
+                              &pq) != 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: ike_build_qm1_plaintext failed");
+    return -1;
+  }
 
   uint8_t ct_qm[768];
   size_t ct_qm_len = 0u;
@@ -3791,18 +4025,24 @@ static int ike_neg_send_qm1(ike_neg_state_t *s) {
   o += ct_qm_len;
   util_write_be32(pkt + len_mark, (uint32_t)o);
 
-  tunnel_log("IKE Quick Mode msg1 -> %zu bytes (nat_t=%d)", o, s->prefix);
+  tunnel_log("IKE Quick Mode msg1 try=%d/%d -> %zu bytes (nat_t=%d nat_oa=%d idci_port=%u)", qm_try + 1, qm_max_tries,
+             o, s->prefix, include_nat_oa, (unsigned)id_ci_port);
   int inlen = ike_send_recv(s->fd, s->root, (struct sockaddr *)&s->peer_active, s->peer_active_len, pkt, o, s->in,
                             IKE_MAX_MSG_BYTES, 10000, s->prefix);
   if (inlen < 28) {
+    if (!tunnel_should_stop() && qm_try + 1 < qm_max_tries) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                        "Quick Mode msg1: no reply (timeout); retrying legacy QM1 (port=0, no NAT-OA)");
+      return -2;
+    }
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: no reply (timeout or send error; see ike_send_recv)");
     return -1;
   }
   return inlen;
 }
 
-/** Filter Informational notifies arriving before QM2 and return the validated QM2 packet length. */
-static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
+/** Filter Informational notifies arriving before QM2; returns QM2 length, -2 if legacy QM1 retry is warranted, or -1. */
+static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen, int can_retry_legacy) {
   for (int qm_info_skips = 0;;) {
     if (inlen < 28 || util_read_be32(s->in + 24) != (uint32_t)inlen ||
         memcmp(s->in, s->ike->icookie, 8u) != 0 || memcmp(s->in + 8, s->ike->rcookie, 8u) != 0) {
@@ -3891,7 +4131,20 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "Quick Mode: non-fatal Informational received, waiting for QM2 (skip %d)", qm_info_skips);
       inlen = ike_recv_only(s->fd, s->root, s->in, IKE_MAX_MSG_BYTES, 2500, s->prefix);
+      if (inlen < 28) {
+        if (!tunnel_should_stop() && can_retry_legacy) {
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                            "Quick Mode: timed out waiting for QM2; retrying legacy QM1 (port=0, no NAT-OA)");
+          return -2;
+        }
+        return -1;
+      }
       continue;
+    }
+    if (!tunnel_should_stop() && can_retry_legacy) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                        "Quick Mode: server rejected QM1 with Informational; retrying legacy QM1 (port=0, no NAT-OA)");
+      return -2;
     }
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                       "Quick Mode: server replied with Informational Exchange (not QM2); ESP proposal likely rejected");
@@ -3901,10 +4154,10 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
 
 /** Decrypt QM2, extract peer ESP SA + Nr, and verify HASH(2). */
 static int ike_neg_parse_verify_qm2(ike_neg_state_t *s, int inlen) {
-  if ((s->in[19] & IKE_FLAG_ENC) == 0 || util_read_be32(s->in + 20) != s->qm_mid) {
+  if (s->in[18] != IKE_EXCH_QUICK || (s->in[19] & IKE_FLAG_ENC) == 0 || util_read_be32(s->in + 20) != s->qm_mid) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                      "Quick Mode: unexpected reply flags/msgid (want enc+mid=%u got flags=0x%02x mid=%u)",
-                      s->qm_mid, s->in[19], util_read_be32(s->in + 20));
+                      "Quick Mode: unexpected reply exch/flags/msgid (want exch=32 enc+mid=%u got exch=%u flags=0x%02x mid=%u)",
+                      s->qm_mid, s->in[18], s->in[19], util_read_be32(s->in + 20));
     return -1;
   }
   size_t enc_len = (size_t)inlen - 28u;
@@ -3979,9 +4232,15 @@ static int ike_neg_parse_verify_qm2(ike_neg_state_t *s, int inlen) {
   }
   if (!qm2_chain_terminated && !qm2_chain_malformed && walk >= dec_len)
     qm2_chain_malformed = 1;
-  if (!qm2_chain_terminated || qm2_payload_end == 0u || qm2_chain_malformed || nr_ptr == NULL || hash2 == NULL ||
-      s->spi_r == 0u || s->qm_selection.cipher == 0u || after_hash_off == 0u || after_hash_off >= qm2_payload_end ||
-      nr_len == 0u || nr_len > sizeof(s->nr_qm)) {
+  if (!qm2_chain_terminated || qm2_payload_end == 0u || qm2_chain_malformed) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: invalid QM2 payloads (terminated=%d nr_len=%zu)",
+                      qm2_chain_terminated, nr_len);
+    return -1;
+  }
+  ike_log_qm2_payload_summary(s->in[19], s->in[16], dec_qm, qm2_payload_end, s->ip_af, s->ip_us, s->ip_len_us,
+                              s->ip_peer, s->ip_len_peer);
+  if (nr_ptr == NULL || hash2 == NULL || s->spi_r == 0u || s->qm_selection.cipher == 0u || after_hash_off == 0u ||
+      after_hash_off >= qm2_payload_end || nr_len == 0u || nr_len > sizeof(s->nr_qm)) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: invalid QM2 payloads (terminated=%d nr_len=%zu)",
                       qm2_chain_terminated, nr_len);
     return -1;
@@ -4041,17 +4300,17 @@ static int ike_neg_send_qm3(ike_neg_state_t *s) {
 
   uint8_t ct3b[64];
   size_t c3l = 0u;
+  uint8_t qm3_iv_out[16];
+  memset(qm3_iv_out, 0, sizeof(qm3_iv_out));
   if (s->p1_aes_bits != 0) {
-    uint8_t iv_qm3[16];
-    memcpy(iv_qm3, s->qm2_iv_out, 16u);
-    if (isakmp_aes_encrypt(s->aeskey, s->p1_aes_bits, iv_qm3, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
+    memcpy(qm3_iv_out, s->qm2_iv_out, 16u);
+    if (isakmp_aes_encrypt(s->aeskey, s->p1_aes_bits, qm3_iv_out, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: encrypt msg3 AES failed");
       return -1;
     }
   } else {
-    uint8_t iv_qm3[8];
-    memcpy(iv_qm3, s->qm2_iv_out, 8u);
-    if (isakmp_3des_encrypt_cap(s->deskey, iv_qm3, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
+    memcpy(qm3_iv_out, s->qm2_iv_out, 8u);
+    if (isakmp_3des_encrypt_cap(s->deskey, qm3_iv_out, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: encrypt msg3 3DES failed");
       return -1;
     }
@@ -4077,8 +4336,8 @@ static int ike_neg_send_qm3(ike_neg_state_t *s) {
 
   tunnel_log("IKE Quick Mode msg3 -> %zu bytes", o);
   if (ike_qm3_finish_recv_loop(s->fd, s->root, (struct sockaddr *)&s->peer_active, s->peer_active_len, pkt, o, s->in,
-                               IKE_MAX_MSG_BYTES, s->prefix, s->qm_mid, s->p1_aes_bits, s->aeskey, s->deskey,
-                               s->qm1_tail) != 0) {
+                               IKE_MAX_MSG_BYTES, s->prefix, s->qm_mid, s->p1_aes_bits, s->p1_sha256, s->aeskey,
+                               s->deskey, s->qm1_tail, s->skeyid_a, s->hlen, s->p1_last_block, qm3_iv_out) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode msg3: send or recv loop failed");
     return -1;
   }
@@ -4179,9 +4438,25 @@ static int ipsec_negotiate_internal(const char *server, const ike_auth_config_t 
   if (mm6_len < 28 || ike_neg_verify_mm6(s, mm6_len) != 0)
     goto fail;
 
-  /* Phase 4: Quick Mode 1..3 (negotiate ESP SA, SPIs, nonces, and verify HASH(2)/HASH(3)). */
-  int qm2_raw_len = ike_neg_send_qm1(s);
-  int qm2_len = (qm2_raw_len >= 28) ? ike_neg_recv_qm2(s, qm2_raw_len) : -1;
+  /* Phase 4: Quick Mode 1..3 (propose NAT-OA + port 1701 on UDP 4500 with single-retry legacy QM1 fallback). */
+  const int qm_has_natoa = s->use4500 ? 1 : 0;
+  const uint16_t qm_primary_ci_port = (s->root == NULL && !s->v3_ip115) ? L2TP_PORT : 0u;
+  const int qm_max_tries = (qm_has_natoa || qm_primary_ci_port != 0u) ? 2 : 1;
+  int qm2_len = -1;
+  for (int qm_try = 0; qm_try < qm_max_tries; qm_try++) {
+    int include_nat_oa = (qm_try == 0) ? qm_has_natoa : 0;
+    uint16_t id_ci_port = (qm_try == 0) ? qm_primary_ci_port : 0u;
+    int can_retry_legacy = (qm_try + 1 < qm_max_tries) ? 1 : 0;
+    int qm2_raw_len = ike_neg_send_qm1(s, qm_try, qm_max_tries, include_nat_oa, id_ci_port);
+    if (qm2_raw_len == -2)
+      continue;
+    if (qm2_raw_len < 28)
+      goto fail;
+    qm2_len = ike_neg_recv_qm2(s, qm2_raw_len, can_retry_legacy);
+    if (qm2_len == -2)
+      continue;
+    break;
+  }
   if (qm2_len < 28 || ike_neg_parse_verify_qm2(s, qm2_len) != 0 || ike_neg_send_qm3(s) != 0)
     goto fail;
 
