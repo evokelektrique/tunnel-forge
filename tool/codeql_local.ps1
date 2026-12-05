@@ -8,8 +8,14 @@ param(
   [string[]]$Languages,
   [switch]$Setup
 )
-# Continue (not Stop): PS 5.1 turns native stderr into terminating errors under Stop.
+# Continue (not Stop): PS 5.1 turns native stderr into ErrorRecords under 2>&1.
 $ErrorActionPreference = 'Continue'
+function Invoke-Native {
+  param([string]$Exe, [string[]]$ArgList)
+  & $Exe @ArgList 2>&1 | ForEach-Object {
+    if ($_ -is [System.Management.Automation.ErrorRecord]) { $_.Exception.Message } else { $_ }
+  } | Out-Host
+}
 $root = (git rev-parse --show-toplevel).Trim()
 Set-Location $root
 $codeql = Join-Path $root '.codeql\codeql.exe'
@@ -21,7 +27,7 @@ $suite = @{
 }
 
 if ($Setup) {
-  & $codeql pack download @($suite.Values) 2>&1 | Out-Host
+  Invoke-Native $codeql (@('pack', 'download') + @($suite.Values))
   exit $LASTEXITCODE
 }
 
@@ -64,16 +70,19 @@ foreach ($l in $Languages) {
     $cm = @('-S', 'android/app/src/main/cpp', '-B', 'build/codeql-local/cmake', '-G', 'Ninja', '-Wno-deprecated',
       "-DCMAKE_TOOLCHAIN_FILE=$($ndk.FullName)\build\cmake\android.toolchain.cmake",
       '-DANDROID_ABI=arm64-v8a', '-DANDROID_PLATFORM=android-31', '-DCMAKE_BUILD_TYPE=Debug') + $fc
-    cmake @cm 2>&1 | Out-Host
+    Invoke-Native 'cmake' $cm
     if ($LASTEXITCODE) { $failed = $true; continue }
   }
-  $args1 = @('database', 'create', $db, "--language=$($lang[$l])", '--source-root', $(if ($l -eq 'go') { Join-Path $root 'android\gvisor' } else { $root }), '--overwrite', '--codescanning-config=.github/codeql/codeql-config.yml')
+  $args1 = @('database', 'create', $db, "--language=$($lang[$l])", '--source-root', $(if ($l -eq 'go') { Join-Path $root 'android\gvisor' } else { $root }), '--overwrite')
+  # CodeQL C/C++ ignores paths-ignore and emits a diagnostic warning when passed a codescanning config.
+  if ($l -ne 'cpp') { $args1 += '--codescanning-config=.github/codeql/codeql-config.yml' }
   if ($cfg[$l].build) { $args1 += @('--command', $cfg[$l].build) }
   elseif ($l -eq 'actions') { $args1 += '--build-mode=none' }
-  & $codeql @args1 2>&1 | Out-Host
+  Invoke-Native $codeql $args1
   if ($LASTEXITCODE) { $failed = $true; continue }
-  & $codeql database analyze $db "$($suite[$l]):codeql-suites/$($lang[$l] -replace 'java-kotlin','java')-security-extended.qls" `
-    --format=sarif-latest --output=$sarif --sarif-category="/language:$($lang[$l])" 2>&1 | Out-Host
+  $analyzeArgs = @('database', 'analyze', $db, "$($suite[$l]):codeql-suites/$($lang[$l] -replace 'java-kotlin','java')-security-extended.qls",
+    '--format=sarif-latest', "--output=$sarif", "--sarif-category=/language:$($lang[$l])")
+  Invoke-Native $codeql $analyzeArgs
   if ($LASTEXITCODE) { $failed = $true; continue }
   $hits = @((Get-Content $sarif -Raw | ConvertFrom-Json).runs.results | Where-Object { $_.level -in 'error', 'warning' })
   foreach ($h in $hits) {
