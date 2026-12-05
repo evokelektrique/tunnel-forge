@@ -780,7 +780,7 @@ class HttpConnectivityChecker implements ConnectivityChecker {
 
         final Socket transport;
         if (isHttps) {
-          await reader.detach();
+          reader.pause();
           final secure = await SecureSocket.secure(
             rawSocket,
             host: targetHost,
@@ -934,6 +934,7 @@ class _SocketHeaderReader {
         _error ?? const HttpException('Connection closed before HTTP headers'),
       );
     }
+    if (_sub.isPaused) _sub.resume();
     final completer = Completer<String>();
     _pending = completer;
     return completer.future;
@@ -944,6 +945,7 @@ class _SocketHeaderReader {
     if (pending == null || pending.isCompleted) return;
     final header = _consumeHeaderBlock();
     if (header != null) {
+      if (!_sub.isPaused) _sub.pause();
       _pending = null;
       pending.complete(header);
     }
@@ -963,5 +965,9 @@ class _SocketHeaderReader {
     return null;
   }
 
-  Future<void> detach() => _sub.cancel();
+  // Pause instead of canceling: canceling a dart:io Socket subscription shuts
+  // down the receive half and breaks SecureSocket.secure handover.
+  void pause() {
+    if (!_sub.isPaused) _sub.pause();
+  }
 }

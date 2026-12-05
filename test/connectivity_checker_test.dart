@@ -240,4 +240,64 @@ void main() {
       expect(seenFamilies, ['ipv6']);
     },
   );
+
+  test(
+    'HTTPS proxy CONNECT keeps socket open across TLS upgrade handover',
+    () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final clientHelloBytes = <int>[];
+
+      unawaited(() async {
+        await for (final socket in server) {
+          unawaited(() async {
+            final headerBuf = <int>[];
+            final iterator = StreamIterator<List<int>>(socket);
+            var headerEnd = -1;
+            while (await iterator.moveNext()) {
+              headerBuf.addAll(iterator.current);
+              for (var i = 0; i <= headerBuf.length - 4; i++) {
+                if (headerBuf[i] == 13 &&
+                    headerBuf[i + 1] == 10 &&
+                    headerBuf[i + 2] == 13 &&
+                    headerBuf[i + 3] == 10) {
+                  headerEnd = i + 4;
+                  break;
+                }
+              }
+              if (headerEnd != -1) break;
+            }
+            socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            await socket.flush();
+
+            // Expect a TLS ClientHello (record type 0x16) on the same socket.
+            if (headerEnd != -1 && headerEnd < headerBuf.length) {
+              clientHelloBytes.addAll(headerBuf.sublist(headerEnd));
+            }
+            while (clientHelloBytes.length < 5 && await iterator.moveNext()) {
+              clientHelloBytes.addAll(iterator.current);
+            }
+            // Reply with a TLS 1.2 fatal handshake_failure alert (0x15 03 03 00 02 02 28).
+            // Proves the client's receive half stayed open across SecureSocket.secure.
+            socket.add(const <int>[0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28]);
+            await socket.flush();
+            await iterator.cancel();
+            await socket.close();
+          }());
+        }
+      }());
+
+      final result = await HttpConnectivityChecker().ping(
+        ConnectivityPingRequest.localHttpProxy(
+          url: 'https://example.com/generate_204',
+          proxyPort: server.port,
+          tunnelIpStack: TunnelIpStack.ipv4Only,
+        ),
+      );
+
+      expect(clientHelloBytes, isNotEmpty);
+      expect(clientHelloBytes.first, 0x16);
+      expect(result.error, 'Handshake error in client');
+    },
+  );
 }
