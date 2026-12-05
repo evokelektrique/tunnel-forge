@@ -339,12 +339,12 @@ jobs:
       - name: Run Android JVM tests and lint
         if: github.event_name == 'pull_request'
         working-directory: android
-        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false :app:testDebugUnitTest :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -PtunnelForgeSkipNativeBuild=true :app:testDebugUnitTest :app:lintDebug
 
       - name: Run Android JVM tests with coverage and lint
         if: github.event_name != 'pull_request'
         working-directory: android
-        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -PtunnelForgeCoverage :app:createDebugUnitTestCoverageReport :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -PtunnelForgeSkipNativeBuild=true -PtunnelForgeCoverage :app:createDebugUnitTestCoverageReport :app:lintDebug
 
       - name: Save Android coverage
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}

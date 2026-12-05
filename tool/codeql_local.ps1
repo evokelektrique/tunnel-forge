@@ -49,7 +49,7 @@ $ndk = Get-ChildItem (Join-Path $env:ANDROID_HOME 'ndk') -Directory -ErrorAction
 $cfg = @{
   go = @{ build = 'go build -o NUL ./...' }
   cpp = @{ build = 'cmake --build build/codeql-local/cmake --clean-first --target tunnel_engine' }
-  java = @{ build = 'android\gradlew.bat -p android --console=plain :app:compileDebugKotlin --rerun :app:compileDebugJavaWithJavac --rerun' }
+  java = @{ build = 'android\gradlew.bat -p android --console=plain -PtunnelForgeSkipNativeBuild=true :app:compileDebugKotlin --rerun :app:compileDebugJavaWithJavac --rerun' }
   actions = @{ build = $null }
 }
 $lang = @{ go = 'go'; cpp = 'cpp'; java = 'java-kotlin'; actions = 'actions' }

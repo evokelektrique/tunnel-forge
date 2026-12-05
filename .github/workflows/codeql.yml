@@ -177,11 +177,9 @@ jobs:
             echo "sdk.dir=${android_sdk_root}"
           } > local.properties
 
-      - name: Install Android SDK platform and CMake
+      - name: Install Android SDK platform
         run: |
-          "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/cmdline-tools/latest/bin/sdkmanager" --install \
-            'platforms;android-37.0' \
-            'cmake;3.22.1'
+          "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
 
       - name: Build Kotlin targets for CodeQL
         working-directory: android
@@ -190,6 +188,7 @@ jobs:
 
           ./gradlew --no-daemon --no-build-cache --rerun-tasks --console=plain --stacktrace \
             -Dorg.gradle.vfs.watch=false \
+            -PtunnelForgeSkipNativeBuild=true \
             clean \
             :app:compileDebugKotlin \
             :app:compileDebugJavaWithJavac

@@ -230,9 +230,12 @@ configure<ApplicationExtension> {
     val innerUdpNoChecksum = providers.gradleProperty("tunnelForgeInnerUdpNoChecksum").orNull
     val keymatVariant = providers.gradleProperty("tunnelForgeKeymatVariant").orNull
     val mbedtlsSourceDir = providers.gradleProperty("tunnelForgeMbedtlsSourceDir").orNull
+    val skipNativeBuild = providers.gradleProperty("tunnelForgeSkipNativeBuild").orNull == "true"
     namespace = "io.github.evokelektrique.tunnelforge"
     compileSdk { version = release(37) }
-    ndkVersion = flutter.ndkVersion
+    if (!skipNativeBuild) {
+        ndkVersion = flutter.ndkVersion
+    }
 
     dependenciesInfo {
         includeInApk = false
@@ -265,24 +268,26 @@ configure<ApplicationExtension> {
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        externalNativeBuild {
-            cmake {
-                arguments += listOf(
-                    "-DANDROID_STL=c++_shared",
-                    "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
-                )
-                if (enableClangTidy != null) {
-                    arguments += listOf("-DTUNNEL_FORGE_CLANG_TIDY=$enableClangTidy")
-                    arguments += listOf("-DCLANG_TIDY_COMMAND=$clangTidyCommand")
-                }
-                if (innerUdpNoChecksum != null) {
-                    arguments += listOf("-DTUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM=$innerUdpNoChecksum")
-                }
-                if (keymatVariant != null) {
-                    arguments += listOf("-DTUNNEL_FORGE_KEYMAT_VARIANT=$keymatVariant")
-                }
-                if (mbedtlsSourceDir != null) {
-                    arguments += listOf("-DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR=$mbedtlsSourceDir")
+        if (!skipNativeBuild) {
+            externalNativeBuild {
+                cmake {
+                    arguments += listOf(
+                        "-DANDROID_STL=c++_shared",
+                        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+                    )
+                    if (enableClangTidy != null) {
+                        arguments += listOf("-DTUNNEL_FORGE_CLANG_TIDY=$enableClangTidy")
+                        arguments += listOf("-DCLANG_TIDY_COMMAND=$clangTidyCommand")
+                    }
+                    if (innerUdpNoChecksum != null) {
+                        arguments += listOf("-DTUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM=$innerUdpNoChecksum")
+                    }
+                    if (keymatVariant != null) {
+                        arguments += listOf("-DTUNNEL_FORGE_KEYMAT_VARIANT=$keymatVariant")
+                    }
+                    if (mbedtlsSourceDir != null) {
+                        arguments += listOf("-DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR=$mbedtlsSourceDir")
+                    }
                 }
             }
         }
@@ -321,7 +326,7 @@ configure<ApplicationExtension> {
 
             // Opt-in sensitive KEYMAT log: pass -PtunnelForgeDebugEspKeymat=1 when debugging IPsec interop.
             val debugEspKeymat = providers.gradleProperty("tunnelForgeDebugEspKeymat").orNull == "1"
-            if (debugEspKeymat) {
+            if (!skipNativeBuild && debugEspKeymat) {
                 externalNativeBuild {
                     cmake {
                         arguments += listOf("-DTUNNEL_FORGE_DEBUG_ESP_KEYMAT=1")
@@ -347,9 +352,11 @@ configure<ApplicationExtension> {
         }
     }
 
-    externalNativeBuild {
-        cmake {
-            path = file("src/main/cpp/CMakeLists.txt")
+    if (!skipNativeBuild) {
+        externalNativeBuild {
+            cmake {
+                path = file("src/main/cpp/CMakeLists.txt")
+            }
         }
     }
 
