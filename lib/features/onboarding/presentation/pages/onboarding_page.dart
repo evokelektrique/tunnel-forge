@@ -621,14 +621,16 @@ class _ActionSection extends StatelessWidget {
             padding: const EdgeInsets.only(top: 4),
             child: SizedBox(
               width: double.infinity,
-              child: TextButton(
+              child: FilledButton(
                 key: const Key('onboarding_cancel_button'),
                 onPressed: onCancel,
-                style: TextButton.styleFrom(
-                  overlayColor: Colors.transparent,
-                  animationDuration: Duration.zero,
+                style: FilledButton.styleFrom(
+                  shape: const StadiumBorder(),
                   minimumSize: const Size.fromHeight(52),
-                  alignment: Alignment.center,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 14,
+                  ),
                 ),
                 child: Text(t.dismiss),
               ),
