@@ -66,6 +66,9 @@
 #define TUNNEL_EXIT_PPP_AUTH_MISMATCH 17
 #define TUNNEL_EXIT_COMPRESSION_FAILED 18
 #define TUNNEL_EXIT_MULTILINK_FAILED 19
+#define TUNNEL_EXIT_IPV6_NATT_REQUIRED 20
+#define TUNNEL_EXIT_PPTP_IPV6_UNSUPPORTED 21
+#define TUNNEL_EXIT_IPV6_MTU_TOO_SMALL 22
 
 /** Structured failure namespaces for tunnel_set_failure(). */
 #define TUNNEL_FAILURE_MSCHAP 1
@@ -81,26 +84,31 @@
 int util_protect_fd(int fd);
 void engine_set_socket_protection_enabled(int enabled);
 void engine_set_pptp_runtime_config(const char *helper_path, const char *bind_iface);
-void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, int use_root, int v3_ip_encap);
+void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, const char *bind_iface_v6,
+                                    int use_root, int v3_ip_encap);
 int engine_probe_root_access(int timeout_ms);
 
 int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,
                     int tun_mtu, int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode,
-                    int sw_compression_mode, int multilink_mode);
+                    int sw_compression_mode, int multilink_mode, int disable_ipv6);
 
 /** Phase 1: L2TP (IKE+L2TP+PPP) or PPTP (TCP 1723+GRE+PPP/MPPE) negotiation (no TUN fd needed). */
 int tunnel_negotiate(const char *server, const char *user, const char *password, const char *psk, int tun_mtu,
                      int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode, int sw_compression_mode,
-                     int multilink_mode);
+                     int multilink_mode, int disable_ipv6);
 
 /* Worker-local failure: kind 1=MS-CHAP, 2=StopCCN, 3=CDN, 4=CHAP, 5=PAP.
  * No peer-provided text or credentials cross this diagnostic boundary. */
 void tunnel_set_failure(int kind, int code, int general_error);
 void tunnel_get_failure(int out[3]);
 
-/** After successful tunnel_negotiate(), copies negotiated PPP client IPv4 (same as IPCP local_ip). */
+/** After successful tunnel_negotiate(), copies negotiated IP state, addresses, DNS, MTU, and connected peer IP. */
+void tunnel_negotiated_ip_state(int *have_ipv4, int *have_ipv6);
 void tunnel_negotiated_client_ipv4(uint8_t out[4]);
 void tunnel_negotiated_dns_ipv4(uint8_t primary_out[4], uint8_t secondary_out[4]);
+void tunnel_negotiated_client_ipv6(uint8_t out[16], int *prefix_len_out);
+void tunnel_negotiated_dns_ipv6(uint8_t primary_out[16], uint8_t secondary_out[16]);
+void tunnel_negotiated_peer_ip(int *af_out, uint8_t out[16]);
 int tunnel_negotiated_mtu(void);
 
 /** Phase 2: poll loop over TUN + ESP. Call after VPN establish(). Requires prior tunnel_negotiate() success. */
@@ -112,8 +120,9 @@ int tunnel_proxy_is_bridge_active(void);
 int tunnel_proxy_enqueue_outbound_packet(const uint8_t *packet, size_t len);
 ssize_t tunnel_proxy_dequeue_inbound_packet(uint8_t *packet, size_t len);
 ssize_t tunnel_proxy_dequeue_inbound_packet_wait(uint8_t *packet, size_t len, int timeout_ms);
-/** Configure DNS intercept forward address (used with tunnel VPN DNS queue). */
+/** Configure DNS intercept forward addresses (used with tunnel VPN DNS queue). */
 int tunnel_vpn_dns_set_intercept_ipv4(const char *ipv4);
+int tunnel_vpn_dns_set_intercept_ipv6(const char *ipv6);
 /** Wait for intercepted DNS query from tunnel thread (Kotlin services it). */
 ssize_t tunnel_vpn_dns_dequeue_query_wait(uint8_t *packet, size_t len, int timeout_ms);
 /** Inject DNS response bytes toward TUN via tunnel loop. */

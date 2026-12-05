@@ -21,8 +21,12 @@
 #endif
 #endif
 
-#ifndef AF_INET
-#define AF_INET 2
+#ifdef __linux__
+#define TF_XFRM_AF_INET ((uint16_t)AF_INET)
+#define TF_XFRM_AF_INET6 ((uint16_t)AF_INET6)
+#else
+#define TF_XFRM_AF_INET 2u
+#define TF_XFRM_AF_INET6 10u
 #endif
 #ifndef IPPROTO_ESP
 #define IPPROTO_ESP 50
@@ -216,6 +220,8 @@ static uint16_t tf_htons(uint16_t v) {
 static int tf_spec_is_valid(const tf_l2tp_xfrm_spec_t *spec) {
   if (spec == NULL)
     return 0;
+  if (spec->family != TF_L2TP_XFRM_FAMILY_IPV4 && spec->family != TF_L2TP_XFRM_FAMILY_IPV6)
+    return 0;
   if (spec->cipher != TF_L2TP_XFRM_CIPHER_AES && spec->cipher != TF_L2TP_XFRM_CIPHER_3DES)
     return 0;
   size_t expect_enc = (spec->cipher == TF_L2TP_XFRM_CIPHER_AES) ? 16u : 24u;
@@ -226,14 +232,37 @@ static int tf_spec_is_valid(const tf_l2tp_xfrm_spec_t *spec) {
   return 1;
 }
 
+static uint16_t tf_xfrm_nl_af(uint8_t family) {
+  return (family == TF_L2TP_XFRM_FAMILY_IPV6) ? TF_XFRM_AF_INET6 : TF_XFRM_AF_INET;
+}
+
+static void tf_xfrm_copy_addr(xfrm_address_t *dst, uint8_t family, const uint8_t ip[16]) {
+  memset(dst, 0, sizeof(*dst));
+  if (family == TF_L2TP_XFRM_FAMILY_IPV6) {
+    memcpy(dst->a6, ip, 16u);
+  } else {
+    memcpy(&dst->a4, ip, 4u);
+  }
+}
+
 int tf_l2tp_xfrm_spec_pack(const tf_l2tp_xfrm_spec_t *spec, uint8_t *out, size_t cap) {
   if (!tf_spec_is_valid(spec) || out == NULL || cap < TF_L2TP_XFRM_WIRE_LEN)
     return -1;
   size_t o = 0u;
-  memcpy(out + o, spec->local_ipv4, 4u);
-  o += 4u;
-  memcpy(out + o, spec->peer_ipv4, 4u);
-  o += 4u;
+  out[o++] = spec->family;
+  if (spec->family == TF_L2TP_XFRM_FAMILY_IPV6) {
+    memcpy(out + o, spec->local_ip, 16u);
+    o += 16u;
+    memcpy(out + o, spec->peer_ip, 16u);
+    o += 16u;
+  } else {
+    memset(out + o, 0, 16u);
+    memcpy(out + o, spec->local_ip, 4u);
+    o += 16u;
+    memset(out + o, 0, 16u);
+    memcpy(out + o, spec->peer_ip, 4u);
+    o += 16u;
+  }
   memcpy(out + o, &spec->l2tp_local_port_be, 2u);
   o += 2u;
   memcpy(out + o, &spec->ike_local_port_be, 2u);
@@ -264,10 +293,18 @@ int tf_l2tp_xfrm_spec_unpack(const uint8_t *in, size_t len, tf_l2tp_xfrm_spec_t 
     return -1;
   memset(spec, 0, sizeof(*spec));
   size_t o = 0u;
-  memcpy(spec->local_ipv4, in + o, 4u);
-  o += 4u;
-  memcpy(spec->peer_ipv4, in + o, 4u);
-  o += 4u;
+  spec->family = in[o++];
+  if (spec->family == TF_L2TP_XFRM_FAMILY_IPV6) {
+    memcpy(spec->local_ip, in + o, 16u);
+    o += 16u;
+    memcpy(spec->peer_ip, in + o, 16u);
+    o += 16u;
+  } else {
+    memcpy(spec->local_ip, in + o, 4u);
+    o += 16u;
+    memcpy(spec->peer_ip, in + o, 4u);
+    o += 16u;
+  }
   memcpy(&spec->l2tp_local_port_be, in + o, 2u);
   o += 2u;
   memcpy(&spec->ike_local_port_be, in + o, 2u);
@@ -349,21 +386,22 @@ static size_t tf_nl_finish(uint8_t *buf, size_t off) {
 
 static void tf_fill_policy_selector(struct xfrm_selector *sel, const tf_l2tp_xfrm_spec_t *spec, int dir) {
   memset(sel, 0, sizeof(*sel));
-  sel->family = (uint16_t)AF_INET;
+  int is_v6 = (spec->family == TF_L2TP_XFRM_FAMILY_IPV6);
+  sel->family = tf_xfrm_nl_af(spec->family);
   uint8_t proto = (spec->proto == (uint8_t)IPPROTO_L2TP) ? (uint8_t)IPPROTO_L2TP : (uint8_t)IPPROTO_UDP;
   sel->proto = proto;
-  sel->prefixlen_s = 32u;
-  sel->prefixlen_d = 32u;
+  sel->prefixlen_s = is_v6 ? 128u : 32u;
+  sel->prefixlen_d = is_v6 ? 128u : 32u;
   if (dir == (int)TF_XFRM_DIR_OUT) {
-    memcpy(&sel->saddr.a4, spec->local_ipv4, 4u);
-    memcpy(&sel->daddr.a4, spec->peer_ipv4, 4u);
+    tf_xfrm_copy_addr(&sel->saddr, spec->family, spec->local_ip);
+    tf_xfrm_copy_addr(&sel->daddr, spec->family, spec->peer_ip);
     if (proto == (uint8_t)IPPROTO_UDP) {
       sel->sport = spec->l2tp_local_port_be;
       sel->dport = tf_htons(1701u);
     }
   } else {
-    memcpy(&sel->saddr.a4, spec->peer_ipv4, 4u);
-    memcpy(&sel->daddr.a4, spec->local_ipv4, 4u);
+    tf_xfrm_copy_addr(&sel->saddr, spec->family, spec->peer_ip);
+    tf_xfrm_copy_addr(&sel->daddr, spec->family, spec->local_ip);
     if (proto == (uint8_t)IPPROTO_UDP) {
       sel->sport = tf_htons(1701u);
       sel->dport = spec->l2tp_local_port_be;
@@ -379,24 +417,26 @@ size_t tf_xfrm_nl_build_newsa(uint8_t *buf, size_t cap, uint32_t seq, const tf_l
   if (!tf_spec_is_valid(spec))
     return 0u;
 
+  int is_v6 = (spec->family == TF_L2TP_XFRM_FAMILY_IPV6);
+  uint16_t nl_af = tf_xfrm_nl_af(spec->family);
   struct xfrm_usersa_info sa;
   memset(&sa, 0, sizeof(sa));
-  sa.sel.family = (uint16_t)AF_INET;
+  sa.sel.family = nl_af;
   sa.id.proto = (uint8_t)IPPROTO_ESP;
   sa.id.spi = inbound ? spec->spi_in_be : spec->spi_out_be;
   if (inbound) {
-    memcpy(&sa.saddr.a4, spec->peer_ipv4, 4u);
-    memcpy(&sa.id.daddr.a4, spec->local_ipv4, 4u);
+    tf_xfrm_copy_addr(&sa.saddr, spec->family, spec->peer_ip);
+    tf_xfrm_copy_addr(&sa.id.daddr, spec->family, spec->local_ip);
   } else {
-    memcpy(&sa.saddr.a4, spec->local_ipv4, 4u);
-    memcpy(&sa.id.daddr.a4, spec->peer_ipv4, 4u);
+    tf_xfrm_copy_addr(&sa.saddr, spec->family, spec->local_ip);
+    tf_xfrm_copy_addr(&sa.id.daddr, spec->family, spec->peer_ip);
   }
   tf_fill_lifetime_inf(&sa.lft);
   sa.reqid = spec->reqid;
-  sa.family = (uint16_t)AF_INET;
+  sa.family = nl_af;
   sa.mode = (uint8_t)XFRM_MODE_TRANSPORT;
   sa.replay_window = inbound ? 32u : 0u;
-  sa.flags = (uint8_t)XFRM_STATE_NOPMTUDISC;
+  sa.flags = is_v6 ? 0u : (uint8_t)XFRM_STATE_NOPMTUDISC;
 
   size_t off = tf_nl_begin(buf, cap, (uint16_t)XFRM_MSG_NEWSA, seq, &sa, sizeof(sa));
   if (off == 0u)
@@ -441,14 +481,15 @@ size_t tf_xfrm_nl_build_newsa(uint8_t *buf, size_t cap, uint32_t seq, const tf_l
   return tf_nl_finish(buf, off);
 }
 
-size_t tf_xfrm_nl_build_delsa(uint8_t *buf, size_t cap, uint32_t seq, const uint8_t daddr[4], uint32_t spi_be) {
-  if (daddr == NULL)
+size_t tf_xfrm_nl_build_delsa(uint8_t *buf, size_t cap, uint32_t seq, uint8_t family, const uint8_t daddr[16],
+                              uint32_t spi_be) {
+  if (daddr == NULL || (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6))
     return 0u;
   struct xfrm_usersa_id id;
   memset(&id, 0, sizeof(id));
-  memcpy(&id.daddr.a4, daddr, 4u);
+  tf_xfrm_copy_addr(&id.daddr, family, daddr);
   id.spi = spi_be;
-  id.family = (uint16_t)AF_INET;
+  id.family = tf_xfrm_nl_af(family);
   id.proto = (uint8_t)IPPROTO_ESP;
   size_t off = tf_nl_begin(buf, cap, (uint16_t)XFRM_MSG_DELSA, seq, &id, sizeof(id));
   return tf_nl_finish(buf, off);
@@ -473,7 +514,7 @@ size_t tf_xfrm_nl_build_newpolicy(uint8_t *buf, size_t cap, uint32_t seq, const 
   struct xfrm_user_tmpl tmpl;
   memset(&tmpl, 0, sizeof(tmpl));
   tmpl.id.proto = (uint8_t)IPPROTO_ESP;
-  tmpl.family = (uint16_t)AF_INET;
+  tmpl.family = tf_xfrm_nl_af(spec->family);
   tmpl.saddr = pol.sel.saddr;
   tmpl.id.daddr = pol.sel.daddr;
   tmpl.reqid = spec->reqid;
@@ -636,11 +677,11 @@ rollback:;
     (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
   }
   if (has_sa_in) {
-    mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->local_ipv4, spec->spi_in_be);
+    mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->family, spec->local_ip, spec->spi_in_be);
     (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
   }
   if (has_sa_out) {
-    mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->peer_ipv4, spec->spi_out_be);
+    mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->family, spec->peer_ip, spec->spi_out_be);
     (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
   }
   close(nl_fd);
@@ -661,9 +702,9 @@ void tf_xfrm_delete_pair(const tf_l2tp_xfrm_spec_t *spec) {
   (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
   mlen = tf_xfrm_nl_build_delpolicy(msg, sizeof(msg), seq, spec, (int)TF_XFRM_DIR_OUT);
   (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
-  mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->local_ipv4, spec->spi_in_be);
+  mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->family, spec->local_ip, spec->spi_in_be);
   (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
-  mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->peer_ipv4, spec->spi_out_be);
+  mlen = tf_xfrm_nl_build_delsa(msg, sizeof(msg), seq, spec->family, spec->peer_ip, spec->spi_out_be);
   (void)tf_xfrm_send_and_ack(nl_fd, msg, mlen, seq++, NULL);
   close(nl_fd);
 }

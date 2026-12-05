@@ -142,6 +142,32 @@ class AppLogTest {
         assertTrue(rendered.contains("peer=[REDACTED_HOST]:443"))
     }
 
+    @Test
+    fun renderForwardedMessageRedactsIpv6EdgeCasesAndExemptsLoopbackOnly() {
+        val rendered =
+            AppLog.renderForwardedMessage(
+                "peerIpv6=2001:db8::5 localIpv6=fd00::7 remoteIpv6=fe80::9 " +
+                    "mapped=::ffff:198.51.100.7 nat64=64:ff9b::198.51.100.8 " +
+                    "bracket=[::ffff:198.51.100.9]:443 key:2001:db8::aa 2001:db8::bb: " +
+                    "loop=::1 loopBracket=[::1]:8080",
+                null,
+            )
+
+        assertFalse(rendered.contains("198.51.100.7"))
+        assertFalse(rendered.contains("198.51.100.8"))
+        assertFalse(rendered.contains("198.51.100.9"))
+        assertFalse(rendered.contains("2001:db8::5"))
+        assertFalse(rendered.contains("fd00::7"))
+        assertFalse(rendered.contains("fe80::9"))
+        assertFalse(rendered.contains("2001:db8::aa"))
+        assertFalse(rendered.contains("2001:db8::bb"))
+        assertTrue(rendered.contains("peerIpv6=[REDACTED_HOST]"))
+        assertTrue(rendered.contains("localIpv6=[REDACTED_HOST]"))
+        assertTrue(rendered.contains("remoteIpv6=[REDACTED_HOST]"))
+        assertTrue(rendered.contains("loop=::1"))
+        assertTrue(rendered.contains("loopBracket=[::1]:8080"))
+    }
+
     private fun captureThrowable(): Throwable {
         return try {
             throw IllegalStateException("boom")

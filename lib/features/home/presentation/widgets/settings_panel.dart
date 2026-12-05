@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 
+import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
@@ -293,6 +294,9 @@ class _SettingsPanelState extends State<SettingsPanel> {
       ],
     );
   }
+
+  String _formatProxyHostPort(String host, int port) =>
+      formatHostPort(host, port);
 
   Widget _buildGeneralGroup(AppLocalizations t, String languageSummary) {
     final children = <Widget>[
@@ -654,8 +658,8 @@ class _SettingsPanelState extends State<SettingsPanel> {
             const SizedBox(height: 8),
             _cardText(
               [
-                'HTTP: ${proxyDisplayHosts.map((host) => '$host:$proxyHttpPort').join(', ')}',
-                'SOCKS5: ${proxyDisplayHosts.map((host) => '$host:$proxySocksPort').join(', ')}',
+                'HTTP: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxyHttpPort)).join(', ')}',
+                'SOCKS5: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxySocksPort)).join(', ')}',
                 proxyEndpointStatus,
               ].join('\n'),
             ),

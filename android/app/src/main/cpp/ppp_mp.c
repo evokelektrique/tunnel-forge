@@ -5,13 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-static uint32_t mp_seq_mask(int short_seq) {
-  return short_seq ? PPP_MP_SHORT_SEQ_MASK : PPP_MP_LONG_SEQ_MASK;
-}
+static uint32_t mp_seq_mask(int short_seq) { return short_seq ? PPP_MP_SHORT_SEQ_MASK : PPP_MP_LONG_SEQ_MASK; }
 
-static uint32_t mp_seq_diff(uint32_t a, uint32_t b, uint32_t mask) {
-  return (a - b) & mask;
-}
+static uint32_t mp_seq_diff(uint32_t a, uint32_t b, uint32_t mask) { return (a - b) & mask; }
 
 static int mp_seq_lt(uint32_t a, uint32_t b, uint32_t mask) {
   uint32_t half = (mask + 1u) >> 1;
@@ -310,7 +306,8 @@ int ppp_mp_reassemble(ppp_mp_state_t *s, const uint8_t *mp_payload, size_t mp_le
         }
       }
     }
-    if (has_b && mp_seq_diff(seq, b_seq, mask) < PPP_MP_MAX_RX_SLOTS && mp_seq_diff(b_seq, s->rx_next_seq, mask) >= 8u) {
+    if (has_b && mp_seq_diff(seq, b_seq, mask) < PPP_MP_MAX_RX_SLOTS &&
+        mp_seq_diff(b_seq, s->rx_next_seq, mask) >= 8u) {
       mp_drop_slots_before(s, b_seq, mask);
       s->rx_next_seq = b_seq;
       return mp_try_emit_complete(s, mask, out, cap, out_len);

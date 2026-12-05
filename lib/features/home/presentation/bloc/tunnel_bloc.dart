@@ -9,6 +9,7 @@ import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 import '../../../home/domain/home_models.dart';
 import '../../../home/domain/home_repositories.dart';
 import '../../../home/domain/log_redaction.dart';
@@ -106,6 +107,7 @@ class TunnelState extends Equatable {
     this.stopRequested = false,
     this.timedOutThisAttempt = false,
     this.connectionMode = ConnectionMode.vpnTunnel,
+    this.tunnelIpStack = TunnelIpStack.unknown,
     this.activeAttemptId,
     this.connectStartedAt,
     this.proxyExposure,
@@ -119,6 +121,7 @@ class TunnelState extends Equatable {
   final bool stopRequested;
   final bool timedOutThisAttempt;
   final ConnectionMode connectionMode;
+  final TunnelIpStack tunnelIpStack;
   final String? activeAttemptId;
   final DateTime? connectStartedAt;
   final ProxyExposure? proxyExposure;
@@ -132,6 +135,7 @@ class TunnelState extends Equatable {
     bool? stopRequested,
     bool? timedOutThisAttempt,
     ConnectionMode? connectionMode,
+    TunnelIpStack? tunnelIpStack,
     String? activeAttemptId,
     bool clearActiveAttemptId = false,
     DateTime? connectStartedAt,
@@ -149,6 +153,7 @@ class TunnelState extends Equatable {
       stopRequested: stopRequested ?? this.stopRequested,
       timedOutThisAttempt: timedOutThisAttempt ?? this.timedOutThisAttempt,
       connectionMode: connectionMode ?? this.connectionMode,
+      tunnelIpStack: tunnelIpStack ?? this.tunnelIpStack,
       activeAttemptId: clearActiveAttemptId
           ? null
           : (activeAttemptId ?? this.activeAttemptId),
@@ -171,6 +176,7 @@ class TunnelState extends Equatable {
     stopRequested,
     timedOutThisAttempt,
     connectionMode,
+    tunnelIpStack,
     activeAttemptId,
     connectStartedAt,
     proxyExposure,
@@ -366,6 +372,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         awaitingTunnel: replaceActiveSession ? false : null,
         recoveryPhase: replaceActiveSession ? TunnelRecoveryPhase.none : null,
         connectionMode: request.connectionMode,
+        tunnelIpStack: TunnelIpStack.unknown,
         activeAttemptId: attemptId,
         connectStartedAt: DateTime.now(),
         stopRequested: false,
@@ -461,6 +468,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           lcpExtensions: request.lcpExtensions,
           swCompression: request.swCompression,
           multilink: request.multilink,
+          disableIpv6: request.disableIpv6,
           forceUserspaceVpn:
               !request.protocol.isPptp && request.forceUserspaceVpn,
           l2tpv3Mode: request.protocol == TunnelProtocol.l2tpv3
@@ -641,6 +649,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             recoveryPhase: TunnelRecoveryPhase.none,
             stopRequested: state.stopRequested,
             timedOutThisAttempt: false,
+            tunnelIpStack: update.tunnelIpStack,
           ),
         );
         _logInfo(
@@ -667,6 +676,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             tunnelUp: false,
             recoveryPhase: TunnelRecoveryPhase.waitingForNetwork,
             timedOutThisAttempt: false,
+            tunnelIpStack: TunnelIpStack.unknown,
             clearProxyExposure: true,
           ),
         );
@@ -684,6 +694,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             tunnelUp: false,
             recoveryPhase: TunnelRecoveryPhase.reconnecting,
             timedOutThisAttempt: false,
+            tunnelIpStack: TunnelIpStack.unknown,
             clearProxyExposure: true,
           ),
         );
@@ -704,6 +715,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
               recoveryPhase: TunnelRecoveryPhase.none,
               stopRequested: false,
               timedOutThisAttempt: false,
+              tunnelIpStack: TunnelIpStack.unknown,
               clearActiveAttemptId: true,
               clearConnectStartedAt: true,
               clearProxyExposure: true,
@@ -723,6 +735,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             recoveryPhase: TunnelRecoveryPhase.none,
             stopRequested: false,
             timedOutThisAttempt: false,
+            tunnelIpStack: TunnelIpStack.unknown,
             clearActiveAttemptId: true,
             clearConnectStartedAt: true,
             clearProxyExposure: true,
@@ -755,6 +768,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             recoveryPhase: TunnelRecoveryPhase.none,
             stopRequested: false,
             timedOutThisAttempt: false,
+            tunnelIpStack: TunnelIpStack.unknown,
             clearActiveAttemptId: true,
             clearConnectStartedAt: true,
             clearProxyExposure: true,
@@ -914,6 +928,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             recoveryPhase: TunnelRecoveryPhase.none,
             stopRequested: false,
             timedOutThisAttempt: false,
+            tunnelIpStack: TunnelIpStack.unknown,
             clearActiveAttemptId: true,
             clearConnectStartedAt: true,
             clearProxyExposure: true,
@@ -977,6 +992,9 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         stopRequested: false,
         timedOutThisAttempt: false,
         connectionMode: runtimeState.connectionMode,
+        tunnelIpStack: connected
+            ? runtimeState.tunnelIpStack
+            : TunnelIpStack.unknown,
         activeAttemptId: runtimeState.attemptId.isEmpty
             ? null
             : runtimeState.attemptId,

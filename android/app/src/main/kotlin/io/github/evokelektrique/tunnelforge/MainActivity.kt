@@ -382,7 +382,7 @@ class MainActivity : FlutterActivity() {
                                 try {
                                     val bindHosts =
                                         if (!allowLan) {
-                                            listOf(ProxyExposureInfo.LOOPBACK)
+                                            listOf(ProxyExposureInfo.LOOPBACK, ProxyExposureInfo.LOOPBACK_IPV6)
                                         } else {
                                             LanProxyAddressResolver(this).resolve(
                                                 httpPort = port,

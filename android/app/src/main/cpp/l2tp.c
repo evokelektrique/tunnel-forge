@@ -488,8 +488,7 @@ int l2tp_send_teardown(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer,
 }
 
 int l2tp_send_hello(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s) {
-  if (esp == NULL || peer == NULL || s == NULL ||
-      (s->version == 3 ? s->v3_remote_ccid == 0u : s->tunnel_id == 0u)) {
+  if (esp == NULL || peer == NULL || s == NULL || (s->version == 3 ? s->v3_remote_ccid == 0u : s->tunnel_id == 0u)) {
     errno = EINVAL;
     return -1;
   }
@@ -622,19 +621,21 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
       uint32_t pkt_ccid = util_read_be32(in + 4);
       if (s->v3_local_ccid != 0u && pkt_ccid != 0u && pkt_ccid != s->v3_local_ccid) {
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                          "l2tpv3 recv_ctrl: ignoring control packet for wrong ccid=%u want=%u",
-                          (unsigned)pkt_ccid, (unsigned)s->v3_local_ccid);
+                          "l2tpv3 recv_ctrl: ignoring control packet for wrong ccid=%u want=%u", (unsigned)pkt_ccid,
+                          (unsigned)s->v3_local_ccid);
         continue;
       }
     } else {
       if (s != NULL && s->peer_tunnel_id != 0u && pkt_tid != 0u && pkt_tid != s->peer_tunnel_id) {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong tid=%u want=%u",
-                          (unsigned)pkt_tid, (unsigned)s->peer_tunnel_id);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                          "l2tp recv_ctrl: ignoring control packet for wrong tid=%u want=%u", (unsigned)pkt_tid,
+                          (unsigned)s->peer_tunnel_id);
         continue;
       }
       if (s != NULL && s->peer_session_id != 0u && pkt_sid != 0u && pkt_sid != s->peer_session_id) {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp recv_ctrl: ignoring control packet for wrong sid=%u want=%u",
-                          (unsigned)pkt_sid, (unsigned)s->peer_session_id);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                          "l2tp recv_ctrl: ignoring control packet for wrong sid=%u want=%u", (unsigned)pkt_sid,
+                          (unsigned)s->peer_session_id);
         continue;
       }
     }
@@ -952,7 +953,8 @@ static uint32_t derive_v3_router_id(int esp_fd, uint32_t fallback_id) {
   return fallback_id != 0u ? fallback_id : 1u;
 }
 
-/** Run RFC 3931 (L2TPv3 over UDP or IP protocol 115) control-plane handshake (SCCRQ through ICCN) with PPP PW 0x0007. */
+/** Run RFC 3931 (L2TPv3 over UDP or IP protocol 115) control-plane handshake (SCCRQ through ICCN) with PPP PW 0x0007.
+ */
 static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                                   l2tp_session_t *s) {
   /* Preserve caller-configured IP protocol 115 encapsulation flag across session struct zeroing. */
@@ -1033,9 +1035,9 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
                             0) != 0) {
     return -1;
   }
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                    "l2tpv3 icrq: local_sid=%u pw=0x%04x rx_l2ss=%u rx_cookie_len=%u", (unsigned)local_sid,
-                    (unsigned)L2TP_PW_TYPE_PPP, (unsigned)s->v3_rx_l2ss, (unsigned)s->v3_rx_cookie_len);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 icrq: local_sid=%u pw=0x%04x rx_l2ss=%u rx_cookie_len=%u",
+                    (unsigned)local_sid, (unsigned)L2TP_PW_TYPE_PPP, (unsigned)s->v3_rx_l2ss,
+                    (unsigned)s->v3_rx_cookie_len);
   if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
     return -1;
 
@@ -1129,9 +1131,8 @@ static void l2tp_warn_data_extract(const char *why, uint16_t flags, size_t plain
     return;
   last = now;
   if (have_tid_sid && s != NULL && s->version == 3) {
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
-                      "l2tpv3_data extract: %s len=%zu flags=0x%04x want_sid=%u got_sid=%u", why, plain_len,
-                      (unsigned)flags, (unsigned)s->v3_local_sid, (unsigned)sid);
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tpv3_data extract: %s len=%zu flags=0x%04x want_sid=%u got_sid=%u",
+                      why, plain_len, (unsigned)flags, (unsigned)s->v3_local_sid, (unsigned)sid);
   } else if (have_tid_sid && s != NULL) {
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                       "l2tp_data extract: %s len=%zu flags=0x%04x want_tid=%u want_sid=%u got_tid=%u got_sid=%u", why,

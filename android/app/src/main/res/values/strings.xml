@@ -89,6 +89,9 @@
     <string name="tunnel_reason_engine_15">VPN server closed the connection.</string>
     <string name="tunnel_reason_engine_16">PPTP server requires MPPE encryption, but MPPE is turned off in this profile.</string>
     <string name="tunnel_reason_engine_17">The VPN server did not accept the selected PPP authentication method.</string>
+    <string name="tunnel_reason_engine_20">IPsec over IPv6 without root requires the server to accept NAT-T (UDP 4500).</string>
+    <string name="tunnel_reason_engine_21">PPTP outer transport does not support IPv6-only servers. Use an IPv4 server address.</string>
+    <string name="tunnel_reason_engine_22">IPv6-only tunnels require an MTU of at least 1280 bytes.</string>
 
     <string name="tunnel_reason_android_1">VPN was revoked by Android.</string>
     <string name="tunnel_reason_android_2">Tunnel was stopped by Android system.</string>

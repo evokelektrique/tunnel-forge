@@ -30,6 +30,8 @@
 #define PPTP_DISPATCH_REMOTE_CLOSED 1
 #define PPTP_DISPATCH_INBOUND_ACTIVITY 2
 
+#define PPTP_CONNECT_ERR_IPV6_UNSUPPORTED (-2)
+
 typedef struct {
   int ctrl_fd;
   uint8_t peer_ipv4[4];

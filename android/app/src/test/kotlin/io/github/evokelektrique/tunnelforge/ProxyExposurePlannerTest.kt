@@ -121,4 +121,74 @@ class ProxyExposurePlannerTest {
         assertFalse(exposure.lanActive)
         assertEquals("127.0.0.1", exposure.displayAddress)
     }
+
+    @Test
+    fun exposesLanIpv6UlaWithBracketsAndRejectsGlobalIpv6() {
+        val exposure =
+            ProxyExposurePlanner.choose(
+                httpPort = 8080,
+                socksPort = 1080,
+                lanRequested = true,
+                candidates =
+                    listOf(
+                        ProxyInterfaceCandidate(
+                            interfaceName = "wlan0",
+                            address = "192.168.1.24",
+                            transport = ProxyInterfaceTransport.WIFI,
+                            isActive = true,
+                            isPrivateAddress = true,
+                        ),
+                        ProxyInterfaceCandidate(
+                            interfaceName = "wlan0",
+                            address = "fd12:3456:789a::1",
+                            transport = ProxyInterfaceTransport.WIFI,
+                            isActive = true,
+                            isPrivateAddress = true,
+                        ),
+                        ProxyInterfaceCandidate(
+                            interfaceName = "wlan0",
+                            address = "2001:db8::99",
+                            transport = ProxyInterfaceTransport.WIFI,
+                            isActive = true,
+                            isPrivateAddress = false,
+                        ),
+                    ),
+            )
+
+        assertTrue(exposure.lanActive)
+        assertEquals("192.168.1.24", exposure.displayAddress)
+        assertEquals("fd12:3456:789a::1", exposure.lanIpv6Address)
+        assertEquals(
+            listOf("127.0.0.1", "::1", "192.168.1.24", "fd12:3456:789a::1"),
+            exposure.listenerBindAddresses(),
+        )
+        assertEquals(
+            listOf("127.0.0.1", "192.168.1.24", "fd12:3456:789a::1"),
+            exposure.displayAddresses(),
+        )
+        assertEquals(
+            "HTTP 127.0.0.1:8080, 192.168.1.24:8080, [fd12:3456:789a::1]:8080; " +
+                "SOCKS5 127.0.0.1:1080, 192.168.1.24:1080, [fd12:3456:789a::1]:1080",
+            exposure.endpointSummary(),
+        )
+
+        val guaOnly =
+            ProxyExposurePlanner.choose(
+                httpPort = 8080,
+                socksPort = 1080,
+                lanRequested = true,
+                candidates =
+                    listOf(
+                        ProxyInterfaceCandidate(
+                            interfaceName = "wlan0",
+                            address = "2001:db8::99",
+                            transport = ProxyInterfaceTransport.WIFI,
+                            isActive = true,
+                            isPrivateAddress = false,
+                        ),
+                    ),
+            )
+        assertFalse(guaOnly.lanActive)
+        assertEquals(null, guaOnly.lanIpv6Address)
+    }
 }

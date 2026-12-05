@@ -209,6 +209,67 @@ void main() {
         expect(cancelBloc.state, const ConnectivityState());
       },
     );
+
+    test('formats badge label with v4+v6, v4, and v6 stack suffixes', () async {
+      final repo = _FakeConnectivityRepository();
+      final logs = _RecordingLogsRepository();
+      repo.enqueue(
+        Future.value(
+          ConnectivityPingResult.success(
+            latencyMs: 42,
+            statusCode: 204,
+            ipv4: ConnectivityFamilyResult.success(
+              latencyMs: 42,
+              statusCode: 204,
+            ),
+            ipv6: ConnectivityFamilyResult.success(
+              latencyMs: 55,
+              statusCode: 204,
+            ),
+          ),
+        ),
+      );
+      repo.enqueue(
+        Future.value(
+          ConnectivityPingResult.success(
+            latencyMs: 42,
+            statusCode: 204,
+            ipv4: ConnectivityFamilyResult.success(
+              latencyMs: 42,
+              statusCode: 204,
+            ),
+            ipv6: ConnectivityFamilyResult.failure(error: 'No route'),
+          ),
+        ),
+      );
+      repo.enqueue(
+        Future.value(
+          ConnectivityPingResult.success(
+            latencyMs: 58,
+            statusCode: 204,
+            ipv6: ConnectivityFamilyResult.success(
+              latencyMs: 58,
+              statusCode: 204,
+            ),
+          ),
+        ),
+      );
+
+      final bloc = ConnectivityBloc(repo, logs, retryDelay: Duration.zero);
+      addTearDown(bloc.close);
+
+      bloc.add(const ConnectivityRunRequested(request));
+      await Future<void>.delayed(Duration.zero);
+      expect(bloc.state.badgeLabel, '42 ms · v4+v6');
+
+      bloc.add(const ConnectivityRunRequested(request));
+      await Future<void>.delayed(Duration.zero);
+      expect(bloc.state.badgeLabel, '42 ms · v4');
+
+      bloc.add(const ConnectivityRunRequested(request));
+      await Future<void>.delayed(Duration.zero);
+      expect(bloc.state.badgeLabel, '58 ms · v6');
+    });
   });
 }
 

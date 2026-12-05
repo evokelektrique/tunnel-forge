@@ -387,7 +387,7 @@ void main() {
         ProfileTransferErrorCode.invalidDns,
       );
       expectErrorCode(
-        'tf://vpn.example.com?dns=tls://1.1.1.1',
+        'tf://vpn.example.com?dns=tls://bad host',
         ProfileTransferErrorCode.invalidDns,
       );
       expectErrorCode(
@@ -398,7 +398,66 @@ void main() {
         'tf://vpn.example.com?dns=1.1.1.1&dns=8.8.8.8&dns=9.9.9.9',
         ProfileTransferErrorCode.tooManyDnsServers,
       );
+      expectErrorCode(
+        'tf://[2001:db8::1]?protocol=pptp',
+        ProfileTransferErrorCode.ipv6ServerUnsupportedForPptp,
+      );
+      expectErrorCode(
+        'tf://[2001:db8::1]?disableIpv6=1',
+        ProfileTransferErrorCode.ipv6ServerDisabledConflict,
+      );
+      expectErrorCode(
+        'tf://vpn.example.com?disableIpv6=1&dns=tls%3A%2F%2F%5B2606%3A4700%3A4700%3A%3A1111%5D',
+        ProfileTransferErrorCode.ipv6DnsDisabledConflict,
+      );
     });
+
+    test(
+      'round-trips IPv6 servers, IPv6 DNS URIs, and disableIpv6 across protocols',
+      () {
+        const original = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tp,
+          displayName: 'IPv6 Office',
+          server: '2001:db8::1',
+          user: 'alice',
+          password: 'pw',
+          psk: 'psk',
+          dnsAutomatic: false,
+          dns1Host: '2606:4700:4700::1111',
+          dns1Protocol: DnsProtocol.dnsOverTls,
+          dns2Host: 'https://[2606:4700:4700::1001]/dns-query',
+          dns2Protocol: DnsProtocol.dnsOverHttps,
+        );
+        final uri = original.toTfUri();
+        expect(uri, startsWith('tf://[2001:db8::1]?'));
+        final decoded = ProfileTransferEnvelope.fromTfUri(uri);
+        expect(decoded.server, '2001:db8::1');
+        expect(decoded.dns1Host, '2606:4700:4700::1111');
+        expect(decoded.dns1Protocol, DnsProtocol.dnsOverTls);
+        expect(decoded.dns2Host, 'https://[2606:4700:4700::1001]/dns-query');
+        expect(decoded.dns2Protocol, DnsProtocol.dnsOverHttps);
+
+        // PPTP preserves disableIpv6 for IPv4/hostname servers
+        final pptpUri = const ProfileTransferEnvelope(
+          protocol: TunnelProtocol.pptp,
+          displayName: 'PPTP v4',
+          server: 'pptp.example.com',
+          user: 'bob',
+          password: 'pw',
+          psk: '',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+          disableIpv6: true,
+        ).toTfUri();
+        expect(pptpUri, contains('disableIpv6=1'));
+        final decodedPptp = ProfileTransferEnvelope.fromTfUri(pptpUri);
+        expect(decodedPptp.protocol, TunnelProtocol.pptp);
+        expect(decodedPptp.disableIpv6, isTrue);
+      },
+    );
 
     test('rejects unsupported version', () {
       expect(

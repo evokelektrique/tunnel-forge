@@ -81,6 +81,9 @@
     <string name="tunnel_reason_engine_15">سرور وی‌پی‌ان اتصال را بست.</string>
     <string name="tunnel_reason_engine_16">سرور PPTP رمزگذاری MPPE را الزامی می‌داند، اما MPPE در این پروفایل خاموش است.</string>
     <string name="tunnel_reason_engine_17">سرور وی‌پی‌ان روش احراز هویت PPP انتخاب‌شده را نپذیرفت.</string>
+    <string name="tunnel_reason_engine_20">استفاده از IPsec روی IPv6 بدون دسترسی روت نیازمند پشتیبانی سرور از NAT-T (پورت UDP 4500) است.</string>
+    <string name="tunnel_reason_engine_21">پروتکل PPTP از سرورهای فقط-IPv6 پشتیبانی نمی‌کند. از نشانی IPv4 استفاده کنید.</string>
+    <string name="tunnel_reason_engine_22">تونل‌های فقط-IPv6 به MTU حداقل ۱۲۸۰ بایت نیاز دارند.</string>
 
     <string name="tunnel_reason_android_1">دسترسی وی‌پی‌ان توسط اندروید لغو شد.</string>
     <string name="tunnel_reason_android_2">تونل توسط سیستم اندروید متوقف شد.</string>

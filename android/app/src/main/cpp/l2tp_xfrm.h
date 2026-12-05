@@ -10,15 +10,19 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define TF_L2TP_XFRM_WIRE_LEN 156u
+#define TF_L2TP_XFRM_WIRE_LEN 181u
+#define TF_L2TP_XFRM_FAMILY_IPV4 4u
+#define TF_L2TP_XFRM_FAMILY_IPV6 6u
 #define TF_L2TP_XFRM_CIPHER_3DES 3u
 #define TF_L2TP_XFRM_CIPHER_AES 12u
 #define TF_XFRM_DIR_IN 0u
 #define TF_XFRM_DIR_OUT 1u
 
 typedef struct {
-  uint8_t local_ipv4[4];
-  uint8_t peer_ipv4[4];
+  /** Canonical address family: TF_L2TP_XFRM_FAMILY_IPV4 (4) or TF_L2TP_XFRM_FAMILY_IPV6 (6). */
+  uint8_t family;
+  uint8_t local_ip[16];
+  uint8_t peer_ip[16];
   uint16_t l2tp_local_port_be;
   uint16_t ike_local_port_be;
   uint32_t spi_out_be;
@@ -45,8 +49,9 @@ int tf_l2tp_xfrm_spec_unpack(const uint8_t *in, size_t len, tf_l2tp_xfrm_spec_t 
 /** Build XFRM_MSG_NEWSA Netlink request for outbound (inbound=0) or inbound (inbound=1) SA. Returns length or 0. */
 size_t tf_xfrm_nl_build_newsa(uint8_t *buf, size_t cap, uint32_t seq, const tf_l2tp_xfrm_spec_t *spec, int inbound);
 
-/** Build XFRM_MSG_DELSA Netlink request for exact (daddr, spi_be, ESP). Returns length or 0. */
-size_t tf_xfrm_nl_build_delsa(uint8_t *buf, size_t cap, uint32_t seq, const uint8_t daddr[4], uint32_t spi_be);
+/** Build XFRM_MSG_DELSA Netlink request for exact (family, daddr, spi_be, ESP). Returns length or 0. */
+size_t tf_xfrm_nl_build_delsa(uint8_t *buf, size_t cap, uint32_t seq, uint8_t family, const uint8_t daddr[16],
+                              uint32_t spi_be);
 
 /** Build XFRM_MSG_NEWPOLICY Netlink request for dir (TF_XFRM_DIR_IN/OUT). Returns length or 0. */
 size_t tf_xfrm_nl_build_newpolicy(uint8_t *buf, size_t cap, uint32_t seq, const tf_l2tp_xfrm_spec_t *spec, int dir);

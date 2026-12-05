@@ -38,6 +38,7 @@ object VpnContract {
     const val ARG_MULTILINK = "multilink"
     const val ARG_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
     const val ARG_L2TPV3_MODE = "l2tpv3Mode"
+    const val ARG_DISABLE_IPV6 = "disableIpv6"
     const val ARG_DNS_AUTOMATIC = "dnsAutomatic"
     const val ARG_DNS_SERVERS = "dnsServers"
     const val ARG_DNS_SERVER_HOST = "host"
@@ -134,7 +135,13 @@ object VpnContract {
     const val ARG_TUNNEL_STATE = "tunnelState"
     const val ARG_TUNNEL_DETAIL = "tunnelDetail"
     const val ARG_TUNNEL_FAILURE = "failure"
+    const val ARG_TUNNEL_IP_STACK = "tunnelIpStack"
     const val ARG_LAST_TERMINAL = "lastTerminal"
+
+    const val IP_STACK_UNKNOWN = "unknown"
+    const val IP_STACK_IPV4_ONLY = "ipv4Only"
+    const val IP_STACK_DUAL_STACK = "dualStack"
+    const val IP_STACK_IPV6_ONLY = "ipv6Only"
 
     const val ON_ENGINE_LOG_BATCH = "onEngineLogBatch"
 
@@ -154,6 +161,7 @@ object VpnContract {
     const val ARG_PROXY_EXPOSURE_SOCKS_PORT = "proxyExposureSocksPort"
     const val ARG_PROXY_EXPOSURE_LAN_REQUESTED = "proxyExposureLanRequested"
     const val ARG_PROXY_EXPOSURE_LAN_ACTIVE = "proxyExposureLanActive"
+    const val ARG_PROXY_EXPOSURE_LAN_IPV6 = "proxyExposureLanIpv6"
     const val ARG_PROXY_EXPOSURE_WARNING = "proxyExposureWarning"
 
     const val LOG_SOURCE_DART = "dart"

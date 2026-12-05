@@ -163,8 +163,9 @@ int ppp_mppe_encrypt_with_flags(ppp_mppe_state_t *s, uint8_t extra_flags, const 
     return -1;
 
   uint16_t ccount = s->tx_ccount;
-  uint8_t flags = (uint8_t)(MPPE_HDR_FLAG_ENCRYPTED |
-                            (extra_flags & (MPPE_HDR_FLAG_FLUSHED | MPPE_HDR_FLAG_RESTARTED | MPPE_HDR_FLAG_COMPRESSED)));
+  uint8_t flags =
+      (uint8_t)(MPPE_HDR_FLAG_ENCRYPTED |
+                (extra_flags & (MPPE_HDR_FLAG_FLUSHED | MPPE_HDR_FLAG_RESTARTED | MPPE_HDR_FLAG_COMPRESSED)));
 
   if (s->stateful) {
     int caller_flushed = (extra_flags & MPPE_HDR_FLAG_FLUSHED) != 0u && (ccount != 0u || s->tx_packets_seen);

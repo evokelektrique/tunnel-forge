@@ -24,6 +24,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -40,15 +41,16 @@ type tcpSession struct {
 	conn net.Conn
 }
 
-// tcpFlowKey is stored in network byte order and matches packets as they appear on the IPv4 wire.
+// tcpFlowKey is stored in network byte order and matches packets as they appear on the IPv4/IPv6 wire.
 type tcpFlowKey struct {
-	src   [4]byte
-	dst   [4]byte
+	af    uint8
+	src   [16]byte
+	dst   [16]byte
 	sport uint16
 	dport uint16
 }
 
-type ipv4TCPPacket struct {
+type ipTCPPacket struct {
 	flow  tcpFlowKey
 	flags byte
 }
@@ -59,7 +61,8 @@ type ipv4TCPPacket struct {
 // counters make it possible to distinguish "no SYN left gVisor" from "SYN went out but no reply".
 type tcpOpenDiag struct {
 	openID        int
-	remoteIPv4    [4]byte
+	af            uint8
+	remoteIP      [16]byte
 	remotePort    uint16
 	localPort     uint16
 	synCount      int
@@ -76,6 +79,8 @@ type gvisorState struct {
 	mu                  sync.Mutex
 	stack               *stack.Stack
 	linkEP              *channel.Endpoint
+	hasIPv4             bool
+	hasIPv6             bool
 	sessions            map[int]*tcpSession
 	pendingOpens        map[int]*tcpOpenDiag
 	pendingOpenCancels  map[int]context.CancelFunc
@@ -118,11 +123,41 @@ func ipv4AddrFromOctets(octets []byte) tcpip.Address {
 	return tcpip.AddrFrom4(raw)
 }
 
+func ipv6AddrFromBytes(octets []byte) tcpip.Address {
+	var raw [16]byte
+	copy(raw[:], octets)
+	return tcpip.AddrFrom16(raw)
+}
+
 //export tf_gvisor_start
-func tf_gvisor_start(clientIPv4 unsafe.Pointer, mtu C.int) C.int {
-	ip := bytesFromPtr(clientIPv4, 4)
-	if len(ip) != 4 || mtu < 576 || mtu > 1500 {
+func tf_gvisor_start(clientIPv4 unsafe.Pointer, hasIPv4 C.int, clientIPv6 unsafe.Pointer, prefixLen C.int, hasIPv6 C.int, mtu C.int) C.int {
+	v4Enabled := hasIPv4 != 0
+	v6Enabled := hasIPv6 != 0
+	if (!v4Enabled && !v6Enabled) || mtu < 576 || mtu > 1500 {
 		return -1
+	}
+	var ip4 []byte
+	if v4Enabled {
+		ip4 = bytesFromPtr(clientIPv4, 4)
+		if len(ip4) != 4 {
+			return -1
+		}
+	}
+	var ip6 []byte
+	v6Prefix := int(prefixLen)
+	if v6Enabled {
+		if mtu < 1280 {
+			return -1
+		}
+		if v6Prefix <= 0 || v6Prefix > 128 {
+			v6Prefix = 128
+		} else if v6Prefix < 64 {
+			v6Prefix = 64
+		}
+		ip6 = bytesFromPtr(clientIPv6, 16)
+		if len(ip6) != 16 {
+			return -1
+		}
 	}
 
 	state.mu.Lock()
@@ -132,34 +167,60 @@ func tf_gvisor_start(clientIPv4 unsafe.Pointer, mtu C.int) C.int {
 		stopLocked()
 	}
 
+	var netProtos []stack.NetworkProtocolFactory
+	if v4Enabled {
+		netProtos = append(netProtos, ipv4.NewProtocol)
+	}
+	if v6Enabled {
+		netProtos = append(netProtos, ipv6.NewProtocol)
+	}
+
 	// The channel endpoint is the packet boundary between native PPP/L2TP and gVisor netstack.
 	linkEP := channel.New(4096, uint32(mtu), "")
 	s := stack.New(stack.Options{
-		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+		NetworkProtocols:   netProtos,
 		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol, udp.NewProtocol},
 	})
-	return startStackLocked(s, linkEP, ipv4AddrFromOctets(ip))
+	return startStackLocked(s, linkEP, v4Enabled, ip4, v6Enabled, ip6, v6Prefix)
 }
 
-func startStackLocked(s *stack.Stack, linkEP *channel.Endpoint, address tcpip.Address) C.int {
+func startStackLocked(s *stack.Stack, linkEP *channel.Endpoint, v4Enabled bool, ip4 []byte, v6Enabled bool, ip6 []byte, prefixLen6 int) C.int {
 	if err := s.CreateNIC(nicID, linkEP); err != nil {
 		s.Close()
 		linkEP.Close()
 		return -2
 	}
-	protocolAddr := tcpip.ProtocolAddress{
-		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: address, PrefixLen: 32},
+	var routes []tcpip.Route
+	if v4Enabled {
+		protocolAddr := tcpip.ProtocolAddress{
+			Protocol:          ipv4.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: ipv4AddrFromOctets(ip4), PrefixLen: 32},
+		}
+		if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
+			s.Close()
+			linkEP.Close()
+			return -3
+		}
+		routes = append(routes, tcpip.Route{Destination: header.IPv4EmptySubnet, NIC: nicID})
 	}
-	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
-		s.Close()
-		linkEP.Close()
-		return -3
+	if v6Enabled {
+		protocolAddr6 := tcpip.ProtocolAddress{
+			Protocol:          ipv6.ProtocolNumber,
+			AddressWithPrefix: tcpip.AddressWithPrefix{Address: ipv6AddrFromBytes(ip6), PrefixLen: prefixLen6},
+		}
+		if err := s.AddProtocolAddress(nicID, protocolAddr6, stack.AddressProperties{}); err != nil {
+			s.Close()
+			linkEP.Close()
+			return -3
+		}
+		routes = append(routes, tcpip.Route{Destination: header.IPv6EmptySubnet, NIC: nicID})
 	}
-	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
+	s.SetRouteTable(routes)
 
 	state.stack = s
 	state.linkEP = linkEP
+	state.hasIPv4 = v4Enabled
+	state.hasIPv6 = v6Enabled
 	state.sessions = make(map[int]*tcpSession)
 	state.pendingOpens = make(map[int]*tcpOpenDiag)
 	state.pendingOpenCancels = make(map[int]context.CancelFunc)
@@ -198,6 +259,8 @@ func stopLocked() {
 	}
 	state.stack = nil
 	state.linkEP = nil
+	state.hasIPv4 = false
+	state.hasIPv6 = false
 	state.sessions = nil
 	state.pendingOpens = nil
 	state.pendingOpenCancels = nil
@@ -230,16 +293,30 @@ func tf_gvisor_inject_inbound(packet unsafe.Pointer, length C.int) C.int {
 	state.mu.Lock()
 	linkEP := state.linkEP
 	running := state.running
+	hasV4 := state.hasIPv4
+	hasV6 := state.hasIPv6
 	state.mu.Unlock()
 	if !running || linkEP == nil {
 		return -2
+	}
+	var netProto tcpip.NetworkProtocolNumber
+	switch data[0] >> 4 {
+	case 4:
+		netProto = ipv4.ProtocolNumber
+	case 6:
+		netProto = ipv6.ProtocolNumber
+	default:
+		return -1
+	}
+	if (netProto == ipv4.ProtocolNumber && !hasV4) || (netProto == ipv6.ProtocolNumber && !hasV6) {
+		return 0
 	}
 	// Inbound is from the negotiated PPP/L2TP tunnel into gVisor.
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: buffer.MakeWithData(data),
 	})
 	defer pkt.DecRef()
-	linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+	linkEP.InjectInbound(netProto, pkt)
 	state.inboundPackets.Add(1)
 	noteInboundPacket(data)
 	return 0
@@ -287,28 +364,44 @@ func tf_gvisor_read_outbound(out unsafe.Pointer, maxLen C.int, timeoutMs C.int) 
 }
 
 //export tf_gvisor_tcp_open_cancelable
-func tf_gvisor_tcp_open_cancelable(openID C.int, remoteIPv4 unsafe.Pointer, port C.int, timeoutMs C.int) C.int {
-	ip := bytesFromPtr(remoteIPv4, 4)
-	if openID <= 0 || len(ip) != 4 || port <= 0 || port > 65535 {
+func tf_gvisor_tcp_open_cancelable(openID C.int, af C.int, remoteIP unsafe.Pointer, port C.int, timeoutMs C.int) C.int {
+	if openID <= 0 || (af != 4 && af != 6) || port <= 0 || port > 65535 {
+		return -1
+	}
+	addrLen := C.int(4)
+	if af == 6 {
+		addrLen = 16
+	}
+	ip := bytesFromPtr(remoteIP, addrLen)
+	if len(ip) != int(addrLen) {
 		return -1
 	}
 	state.openAttempts.Add(1)
 	state.mu.Lock()
 	s := state.stack
 	running := state.running
+	hasV4 := state.hasIPv4
+	hasV6 := state.hasIPv6
 	if state.pendingOpens[int(openID)] != nil {
 		state.mu.Unlock()
 		state.openFailed.Add(1)
 		state.openImmediate.Add(1)
 		return -1
 	}
-	open := beginOpenLocked(int(openID), ip, uint16(port))
+	open := beginOpenLocked(int(openID), uint8(af), ip, uint16(port))
 	if !running || s == nil {
 		state.mu.Unlock()
 		state.openFailed.Add(1)
 		state.openImmediate.Add(1)
 		finishOpenFailure(open, -2, "stack-not-running")
 		return -2
+	}
+	if (af == 4 && !hasV4) || (af == 6 && !hasV6) {
+		state.mu.Unlock()
+		state.openFailed.Add(1)
+		state.openImmediate.Add(1)
+		finishOpenFailure(open, -6, "unreachable")
+		return -6
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutMs)*time.Millisecond)
@@ -321,12 +414,20 @@ func tf_gvisor_tcp_open_cancelable(openID C.int, remoteIPv4 unsafe.Pointer, port
 		delete(state.pendingOpenCancels, open)
 		state.mu.Unlock()
 	}()
+	netProto := ipv4.ProtocolNumber
+	dstAddr := tcpip.Address{}
+	if af == 6 {
+		netProto = ipv6.ProtocolNumber
+		dstAddr = ipv6AddrFromBytes(ip)
+	} else {
+		dstAddr = ipv4AddrFromOctets(ip)
+	}
 	conn, err := gonet.DialTCPWithBind(
 		ctx,
 		s,
 		tcpip.FullAddress{NIC: nicID},
-		tcpip.FullAddress{NIC: nicID, Addr: ipv4AddrFromOctets(ip), Port: uint16(port)},
-		ipv4.ProtocolNumber,
+		tcpip.FullAddress{NIC: nicID, Addr: dstAddr, Port: uint16(port)},
+		netProto,
 	)
 	if err != nil {
 		return C.int(recordDialFailure(open, ctx.Err(), err))
@@ -403,15 +504,16 @@ func tf_gvisor_tcp_cancel_open(openID C.int) C.int {
 	return 0
 }
 
-func beginOpenLocked(openID int, remoteIPv4 []byte, remotePort uint16) int {
+func beginOpenLocked(openID int, af uint8, remoteIP []byte, remotePort uint16) int {
 	if state.pendingOpens == nil {
 		state.pendingOpens = make(map[int]*tcpOpenDiag)
 	}
-	var ip [4]byte
-	copy(ip[:], remoteIPv4)
+	var ip [16]byte
+	copy(ip[:], remoteIP)
 	state.pendingOpens[openID] = &tcpOpenDiag{
 		openID:     openID,
-		remoteIPv4: ip,
+		af:         af,
+		remoteIP:   ip,
 		remotePort: remotePort,
 		startedAt:  time.Now(),
 	}
@@ -490,7 +592,7 @@ func classifyOpenError(err error) (int, string) {
 	switch {
 	case strings.Contains(msg, "reset"):
 		return -5, "reset"
-	case strings.Contains(msg, "unreachable"):
+	case strings.Contains(msg, "unreachable") || strings.Contains(msg, "no route"):
 		return -6, "unreachable"
 	default:
 		return -3, "internal"
@@ -640,36 +742,88 @@ func tf_gvisor_open_diagnostics(openID C.int, out unsafe.Pointer, count C.int) C
 	return C.int(n)
 }
 
-func parseIPv4TCPPacket(data []byte) (ipv4TCPPacket, bool) {
-	if len(data) < 40 || data[0]>>4 != 4 {
-		return ipv4TCPPacket{}, false
+func parseTCPPacket(data []byte) (ipTCPPacket, bool) {
+	if len(data) < 40 {
+		return ipTCPPacket{}, false
 	}
-	ihl := int(data[0]&0x0f) * 4
-	if ihl < 20 || ihl+20 > len(data) {
-		return ipv4TCPPacket{}, false
+	var pkt ipTCPPacket
+	switch data[0] >> 4 {
+	case 4:
+		ihl := int(data[0]&0x0f) * 4
+		if ihl < 20 || ihl+20 > len(data) {
+			return ipTCPPacket{}, false
+		}
+		totalLen := int(data[2])<<8 | int(data[3])
+		if totalLen < ihl+20 || totalLen > len(data) || data[9] != tcpProtocol {
+			return ipTCPPacket{}, false
+		}
+		tcpHeaderLen := int(data[ihl+12]>>4) * 4
+		if tcpHeaderLen < 20 || ihl+tcpHeaderLen > totalLen {
+			return ipTCPPacket{}, false
+		}
+		pkt.flow.af = 4
+		copy(pkt.flow.src[:4], data[12:16])
+		copy(pkt.flow.dst[:4], data[16:20])
+		pkt.flow.sport = uint16(data[ihl])<<8 | uint16(data[ihl+1])
+		pkt.flow.dport = uint16(data[ihl+2])<<8 | uint16(data[ihl+3])
+		pkt.flags = data[ihl+13]
+		return pkt, true
+	case 6:
+		payloadLen := int(data[4])<<8 | int(data[5])
+		totalLen := 40 + payloadLen
+		if totalLen > len(data) {
+			return ipTCPPacket{}, false
+		}
+		nextHdr := data[6]
+		off := 40
+		for depth := 0; depth < 8; depth++ {
+			if nextHdr == 44 {
+				if off+8 > totalLen {
+					return ipTCPPacket{}, false
+				}
+				fragOff := uint16(data[off+2])<<8 | uint16(data[off+3])
+				if (fragOff & 0xFFF8) != 0 {
+					return ipTCPPacket{}, false
+				}
+				nextHdr = data[off]
+				off += 8
+				continue
+			}
+			if nextHdr == 0 || nextHdr == 43 || nextHdr == 60 {
+				if off+2 > totalLen {
+					return ipTCPPacket{}, false
+				}
+				extLen := (int(data[off+1]) + 1) * 8
+				if extLen > totalLen-off {
+					return ipTCPPacket{}, false
+				}
+				nextHdr = data[off]
+				off += extLen
+				continue
+			}
+			break
+		}
+		if nextHdr != tcpProtocol || off+20 > totalLen {
+			return ipTCPPacket{}, false
+		}
+		tcpHeaderLen := int(data[off+12]>>4) * 4
+		if tcpHeaderLen < 20 || off+tcpHeaderLen > totalLen {
+			return ipTCPPacket{}, false
+		}
+		pkt.flow.af = 6
+		copy(pkt.flow.src[:], data[8:24])
+		copy(pkt.flow.dst[:], data[24:40])
+		pkt.flow.sport = uint16(data[off])<<8 | uint16(data[off+1])
+		pkt.flow.dport = uint16(data[off+2])<<8 | uint16(data[off+3])
+		pkt.flags = data[off+13]
+		return pkt, true
+	default:
+		return ipTCPPacket{}, false
 	}
-	totalLen := int(data[2])<<8 | int(data[3])
-	if totalLen < ihl+20 || totalLen > len(data) {
-		return ipv4TCPPacket{}, false
-	}
-	if data[9] != tcpProtocol {
-		return ipv4TCPPacket{}, false
-	}
-	tcpHeaderLen := int(data[ihl+12]>>4) * 4
-	if tcpHeaderLen < 20 || ihl+tcpHeaderLen > totalLen {
-		return ipv4TCPPacket{}, false
-	}
-	var pkt ipv4TCPPacket
-	copy(pkt.flow.src[:], data[12:16])
-	copy(pkt.flow.dst[:], data[16:20])
-	pkt.flow.sport = uint16(data[ihl])<<8 | uint16(data[ihl+1])
-	pkt.flow.dport = uint16(data[ihl+2])<<8 | uint16(data[ihl+3])
-	pkt.flags = data[ihl+13]
-	return pkt, true
 }
 
 func noteOutboundPacket(data []byte) {
-	pkt, ok := parseIPv4TCPPacket(data)
+	pkt, ok := parseTCPPacket(data)
 	if !ok || pkt.flags&tcpFlagSyn == 0 || pkt.flags&tcpFlagAck != 0 {
 		return
 	}
@@ -690,13 +844,13 @@ func noteOutboundPacket(data []byte) {
 	state.openSynOut.Add(1)
 }
 
-func findPendingOpenForOutboundSynLocked(pkt ipv4TCPPacket) *tcpOpenDiag {
+func findPendingOpenForOutboundSynLocked(pkt ipTCPPacket) *tcpOpenDiag {
 	if attempt, ok := state.flowToOpenAttemptID[pkt.flow]; ok {
 		return state.pendingOpens[attempt]
 	}
 	var selected *tcpOpenDiag
 	for _, diag := range state.pendingOpens {
-		if diag.remotePort != pkt.flow.dport || diag.remoteIPv4 != pkt.flow.dst {
+		if diag.af != pkt.flow.af || diag.remotePort != pkt.flow.dport || diag.remoteIP != pkt.flow.dst {
 			continue
 		}
 		if diag.localPort != 0 && diag.localPort != pkt.flow.sport {
@@ -710,11 +864,12 @@ func findPendingOpenForOutboundSynLocked(pkt ipv4TCPPacket) *tcpOpenDiag {
 }
 
 func noteInboundPacket(data []byte) {
-	pkt, ok := parseIPv4TCPPacket(data)
+	pkt, ok := parseTCPPacket(data)
 	if !ok {
 		return
 	}
 	reverse := tcpFlowKey{
+		af:    pkt.flow.af,
 		src:   pkt.flow.dst,
 		dst:   pkt.flow.src,
 		sport: pkt.flow.dport,

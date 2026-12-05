@@ -289,4 +289,41 @@ class TunnelReconnectPolicyTest {
         assertTrue(TunnelReconnectPolicy.shouldPostStalledReconnectAlert(onlineFailureCount = 3, alreadyNotified = false))
         assertFalse(TunnelReconnectPolicy.shouldPostStalledReconnectAlert(onlineFailureCount = 3, alreadyNotified = true))
     }
+
+    @Test
+    fun ipv6ExitCodesAreTerminalAndMapToDisconnectNotifications() {
+        assertTrue(TunnelReconnectPolicy.isTerminalFailure(VpnBridge.EXIT_IPV6_NATT_REQUIRED, null))
+        assertTrue(TunnelReconnectPolicy.isTerminalFailure(VpnBridge.EXIT_PPTP_IPV6_UNSUPPORTED, null))
+        assertTrue(TunnelReconnectPolicy.isTerminalFailure(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL, null))
+
+        assertEquals(
+            TunnelDisconnectNotification.LocalizedReasonSpec(R.string.tunnel_reason_engine_20),
+            TunnelDisconnectNotification.resolveReasonSpec(failure = null, exitCode = VpnBridge.EXIT_IPV6_NATT_REQUIRED),
+        )
+        assertEquals(
+            TunnelDisconnectNotification.LocalizedReasonSpec(R.string.tunnel_reason_engine_21),
+            TunnelDisconnectNotification.resolveReasonSpec(failure = null, exitCode = VpnBridge.EXIT_PPTP_IPV6_UNSUPPORTED),
+        )
+        assertEquals(
+            TunnelDisconnectNotification.LocalizedReasonSpec(R.string.tunnel_reason_engine_22),
+            TunnelDisconnectNotification.resolveReasonSpec(failure = null, exitCode = VpnBridge.EXIT_IPV6_MTU_TOO_SMALL),
+        )
+    }
+
+    @Test
+    fun networkLinkSnapshotHandles464XlatStackedInterface() {
+        val xlat =
+            NetworkLinkSnapshot(
+                baseInterfaceName = "rmnet_data0",
+                stackedIpv4InterfaceName = "v4-rmnet_data0",
+                hasDefaultV4 = false,
+                hasDefaultV6 = true,
+                hasIpv4Address = false,
+                hasGlobalIpv6Address = true,
+            )
+        assertTrue(xlat.hasUsableIpv4())
+        assertTrue(xlat.hasUsableIpv6())
+        assertEquals("v4-rmnet_data0", xlat.interfaceNameForFamily(forIpv6 = false))
+        assertEquals("rmnet_data0", xlat.interfaceNameForFamily(forIpv6 = true))
+    }
 }

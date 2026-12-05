@@ -395,6 +395,52 @@ int ppp_ipcp_build_cr(uint8_t *out, size_t cap, uint8_t id, const uint8_t ip[4],
                               include_primary_dns_opt, secondary_dns, include_secondary_dns_opt, 0, 15u, 1);
 }
 
+int ppp_ipv6cp_build_cr(uint8_t *out, size_t cap, uint8_t id, const uint8_t iid[8], int include_address_control) {
+  if (out == NULL || iid == NULL)
+    return -1;
+  size_t o = 0u;
+  if (include_address_control) {
+    if (cap < 18u)
+      return -1;
+    out[o++] = 0xffu;
+    out[o++] = 0x03u;
+  } else {
+    if (cap < 16u)
+      return -1;
+  }
+  util_write_be16(out + o, PPP_WIRE_PROTO_IPV6CP);
+  o += 2u;
+  out[o++] = 1u; /* Configure-Request */
+  out[o++] = id;
+  util_write_be16(out + o, 14u);
+  o += 2u;
+  out[o++] = IPV6CP_OPT_IFACE_ID;
+  out[o++] = 10u;
+  memcpy(out + o, iid, 8u);
+  o += 8u;
+  return (int)o;
+}
+
+int ppp_ipv6cp_parse_iid(const uint8_t *ipv6cp, uint16_t len, uint8_t iid_out[8]) {
+  if (ipv6cp == NULL || iid_out == NULL || len < 4u)
+    return -1;
+  const uint8_t *opts = ipv6cp + 4u;
+  size_t rem = (size_t)len - 4u;
+  size_t i = 0u;
+  while (i + 2u <= rem) {
+    uint8_t t = opts[i];
+    uint8_t ol = opts[i + 1u];
+    if (ol < 2u || i + (size_t)ol > rem)
+      break;
+    if (t == IPV6CP_OPT_IFACE_ID && ol == 10u) {
+      memcpy(iid_out, opts + i + 2u, 8u);
+      return 0;
+    }
+    i += (size_t)ol;
+  }
+  return -1;
+}
+
 size_t ppp_write_frame_prefix(uint8_t *buf, size_t cap, uint16_t proto, int lcp_acfc, int lcp_pfc) {
   if (buf == NULL)
     return 0u;

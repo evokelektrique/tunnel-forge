@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
@@ -27,6 +28,9 @@ enum ProfileTransferErrorCode {
   invalidIntField,
   invalidFlagField,
   missingField,
+  ipv6ServerUnsupportedForPptp,
+  ipv6ServerDisabledConflict,
+  ipv6DnsDisabledConflict,
 }
 
 class ProfileTransferFormatException extends FormatException {
@@ -100,6 +104,12 @@ class ProfileTransferFormatException extends FormatException {
       ProfileTransferErrorCode.missingField => t.profileTransferMissingField(
         field ?? '',
       ),
+      ProfileTransferErrorCode.ipv6ServerUnsupportedForPptp =>
+        t.profileTransferIpv6ServerUnsupportedForPptp,
+      ProfileTransferErrorCode.ipv6ServerDisabledConflict =>
+        t.profileTransferIpv6ServerDisabledConflict,
+      ProfileTransferErrorCode.ipv6DnsDisabledConflict =>
+        t.profileTransferIpv6DnsDisabledConflict(field ?? 'DNS'),
     };
   }
 }
@@ -125,6 +135,7 @@ class ProfileTransferEnvelope {
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
+    this.disableIpv6 = false,
     this.version = currentVersion,
   });
 
@@ -164,6 +175,7 @@ class ProfileTransferEnvelope {
   final int? mtu;
   final bool forceUserspaceVpn;
   final L2tpv3Mode l2tpv3Mode;
+  final bool disableIpv6;
 
   Profile toProfile(
     String id, {
@@ -171,15 +183,16 @@ class ProfileTransferEnvelope {
     String? subscriptionId,
     bool favorite = false,
   }) {
+    final normalizedServer = Profile.normalizeServer(server);
     final trimmedName = displayName.trim();
     final trimmedFallback = fallbackDisplayName?.trim() ?? '';
     final resolvedName = trimmedName.isNotEmpty
         ? trimmedName
-        : (trimmedFallback.isNotEmpty ? trimmedFallback : server.trim());
+        : (trimmedFallback.isNotEmpty ? trimmedFallback : normalizedServer);
     return Profile(
       id: id,
       displayName: resolvedName,
-      server: server.trim(),
+      server: normalizedServer,
       user: user,
       protocol: protocol,
       pppAuth: pppAuth,
@@ -199,6 +212,7 @@ class ProfileTransferEnvelope {
       l2tpv3Mode: protocol == TunnelProtocol.l2tpv3
           ? l2tpv3Mode
           : L2tpv3Mode.udp1701,
+      disableIpv6: disableIpv6,
     );
   }
 
@@ -227,6 +241,7 @@ class ProfileTransferEnvelope {
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
       l2tpv3Mode: protocol == TunnelProtocol.l2tpv3 ? mode : L2tpv3Mode.udp1701,
+      disableIpv6: disableIpv6,
     );
   }
 
@@ -277,6 +292,7 @@ class ProfileTransferEnvelope {
     if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': 1,
     if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
       'l2tpv3Mode': l2tpv3Mode.jsonValue,
+    if (disableIpv6) 'disableIpv6': 1,
   };
 
   String toFileJson() => const JsonEncoder.withIndent('  ').convert(toJson());
@@ -343,7 +359,11 @@ class ProfileTransferEnvelope {
     if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701) {
       addParam('l2tpv3Mode', l2tpv3Mode.jsonValue);
     }
-    final base = '$uriScheme://${server.trim()}';
+    if (disableIpv6) {
+      addParam('disableIpv6', '1');
+    }
+    final authorityServer = formatHostForAuthority(server.trim());
+    final base = '$uriScheme://$authorityServer';
     return params.isEmpty ? base : '$base?${params.join('&')}';
   }
 
@@ -374,6 +394,7 @@ class ProfileTransferEnvelope {
       l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
           ? profile.l2tpv3Mode
           : L2tpv3Mode.udp1701,
+      disableIpv6: profile.disableIpv6,
     );
   }
 
@@ -475,7 +496,7 @@ class ProfileTransferEnvelope {
         code: ProfileTransferErrorCode.invalidShareLink,
       );
     }
-    final server = uri.host.trim();
+    final server = Profile.normalizeServer(uri.host);
     if (server.isEmpty) {
       throw const ProfileTransferFormatException(
         'Profile transfer server is required',
@@ -504,6 +525,7 @@ class ProfileTransferEnvelope {
     String? rawMtu;
     String? rawForceUserspaceVpn;
     String? rawL2tpv3Mode;
+    String? rawDisableIpv6;
     final rawDnsValues = <String>[];
 
     for (final pair in queryPairs) {
@@ -534,6 +556,8 @@ class ProfileTransferEnvelope {
           rawForceUserspaceVpn = pair.value;
         case 'l2tpv3Mode':
           rawL2tpv3Mode = pair.value;
+        case 'disableIpv6':
+          rawDisableIpv6 = pair.value;
         case 'dns':
           final trimmedDns = pair.value.trim();
           if (trimmedDns.isNotEmpty) {
@@ -635,6 +659,19 @@ class ProfileTransferEnvelope {
     final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
         ? L2tpv3Mode.fromJson(rawL2tpv3Mode)
         : L2tpv3Mode.udp1701;
+    final disableIpv6 = _parseOptionalFlag(rawDisableIpv6, 'disableIpv6');
+    if (Profile.isIpv6ServerUnsupportedForPptp(protocol, server)) {
+      throw const ProfileTransferFormatException(
+        'PPTP does not support IPv6 server addresses',
+        code: ProfileTransferErrorCode.ipv6ServerUnsupportedForPptp,
+      );
+    }
+    if (Profile.isIpv6ServerDisabledConflict(disableIpv6, server)) {
+      throw const ProfileTransferFormatException(
+        'Disable IPv6 conflicts with an IPv6 server address',
+        code: ProfileTransferErrorCode.ipv6ServerDisabledConflict,
+      );
+    }
 
     final dnsEntries = <DnsServerConfig>[];
     final seenDns = <String>{};
@@ -661,6 +698,17 @@ class ProfileTransferEnvelope {
         parsed.host,
         parsed.protocol,
       );
+      if (Profile.isIpv6DnsDisabledConflict(
+        disableIpv6,
+        normalizedHost,
+        parsed.protocol,
+      )) {
+        throw ProfileTransferFormatException(
+          '$label: IPv6 DNS server conflicts with Disable IPv6',
+          code: ProfileTransferErrorCode.ipv6DnsDisabledConflict,
+          field: label,
+        );
+      }
       final fingerprint = '${parsed.protocol.jsonValue}:$normalizedHost';
       if (!seenDns.add(fingerprint)) continue;
       if (dnsEntries.length >= maxDnsServers) {
@@ -698,18 +746,22 @@ class ProfileTransferEnvelope {
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
       l2tpv3Mode: l2tpv3Mode,
+      disableIpv6: disableIpv6,
     );
   }
 
   static String _formatDnsUriValue(DnsServerConfig entry) {
+    final hostAuthority = formatHostForAuthority(entry.host);
     return switch (entry.protocol) {
       DnsProtocol.dnsOverUdp => entry.host,
-      DnsProtocol.dnsOverTcp => 'tcp://${entry.host}',
-      DnsProtocol.dnsOverTls => 'tls://${entry.host}',
+      DnsProtocol.dnsOverTcp => 'tcp://$hostAuthority',
+      DnsProtocol.dnsOverTls => 'tls://$hostAuthority',
       DnsProtocol.dnsOverHttps =>
         entry.host.toLowerCase().startsWith('https://')
             ? entry.host
-            : 'https://${entry.host}',
+            : (isIpv6Literal(entry.host)
+                  ? 'https://[${normalizeIpv6Literal(entry.host)}]'
+                  : 'https://${entry.host}'),
     };
   }
 
@@ -719,7 +771,10 @@ class ProfileTransferEnvelope {
   }) {
     final schemeIndex = raw.indexOf('://');
     if (schemeIndex < 0) {
-      return DnsServerConfig(host: raw, protocol: DnsProtocol.dnsOverUdp);
+      return DnsServerConfig(
+        host: unwrapBracketedHost(raw),
+        protocol: DnsProtocol.dnsOverUdp,
+      );
     }
     final scheme = raw.substring(0, schemeIndex).toLowerCase();
     final remainder = raw.substring(schemeIndex + 3);
@@ -738,16 +793,23 @@ class ProfileTransferEnvelope {
         dnsProtocol: effectiveProtocol,
       );
     }
-    final host =
-        protocol == DnsProtocol.dnsOverHttps &&
-            !remainder.contains('/') &&
-            !remainder.contains('?') &&
-            !remainder.contains(':')
-        ? remainder
-        : (protocol == DnsProtocol.dnsOverHttps
-              ? 'https://$remainder'
-              : remainder);
-    return DnsServerConfig(host: host, protocol: protocol);
+    if (protocol == DnsProtocol.dnsOverHttps) {
+      final hasPathOrQuery = remainder.contains('/') || remainder.contains('?');
+      if (!hasPathOrQuery) {
+        final v6 = normalizeIpv6Literal(remainder);
+        if (v6 != null) {
+          return DnsServerConfig(host: v6, protocol: protocol);
+        }
+        if (!remainder.contains(':')) {
+          return DnsServerConfig(host: remainder, protocol: protocol);
+        }
+      }
+      return DnsServerConfig(host: 'https://$remainder', protocol: protocol);
+    }
+    return DnsServerConfig(
+      host: unwrapBracketedHost(remainder),
+      protocol: protocol,
+    );
   }
 
   static String _extractRawQuery(String uriText) {
@@ -911,7 +973,7 @@ class ProfileTransferEnvelope {
       );
     }
     final displayName = _requireString(map, 'displayName');
-    final server = _requireString(map, 'server');
+    final server = Profile.normalizeServer(_requireString(map, 'server'));
     final user = _requireString(map, 'user');
     final password = _requireString(map, 'password');
     final String psk;
@@ -944,10 +1006,23 @@ class ProfileTransferEnvelope {
     final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
         ? L2tpv3Mode.fromJson(_optionalStringField(map, 'l2tpv3Mode'))
         : L2tpv3Mode.udp1701;
+    final disableIpv6 = _parseOptionalFlag(map['disableIpv6'], 'disableIpv6');
     if (server.trim().isEmpty) {
       throw const ProfileTransferFormatException(
         'Profile transfer server is required',
         code: ProfileTransferErrorCode.serverRequired,
+      );
+    }
+    if (Profile.isIpv6ServerUnsupportedForPptp(protocol, server)) {
+      throw const ProfileTransferFormatException(
+        'PPTP does not support IPv6 server addresses',
+        code: ProfileTransferErrorCode.ipv6ServerUnsupportedForPptp,
+      );
+    }
+    if (Profile.isIpv6ServerDisabledConflict(disableIpv6, server)) {
+      throw const ProfileTransferFormatException(
+        'Disable IPv6 conflicts with an IPv6 server address',
+        code: ProfileTransferErrorCode.ipv6ServerDisabledConflict,
       );
     }
     final invalidDns1 = Profile.invalidDnsServer(dns1Host, dns1Protocol);
@@ -977,6 +1052,30 @@ class ProfileTransferEnvelope {
         dnsHost: dns2Host,
         dnsProtocol: dns2Protocol,
       );
+    }
+    if (!dnsAutomatic) {
+      if (Profile.isIpv6DnsDisabledConflict(
+        disableIpv6,
+        dns1Host,
+        dns1Protocol,
+      )) {
+        throw const ProfileTransferFormatException(
+          'DNS 1: IPv6 DNS server conflicts with Disable IPv6',
+          code: ProfileTransferErrorCode.ipv6DnsDisabledConflict,
+          field: 'DNS 1',
+        );
+      }
+      if (Profile.isIpv6DnsDisabledConflict(
+        disableIpv6,
+        dns2Host,
+        dns2Protocol,
+      )) {
+        throw const ProfileTransferFormatException(
+          'DNS 2: IPv6 DNS server conflicts with Disable IPv6',
+          code: ProfileTransferErrorCode.ipv6DnsDisabledConflict,
+          field: 'DNS 2',
+        );
+      }
     }
     if (!dnsAutomatic &&
         Profile.orderedDnsServers(
@@ -1011,6 +1110,7 @@ class ProfileTransferEnvelope {
       mtu: mtu,
       forceUserspaceVpn: forceUserspaceVpn,
       l2tpv3Mode: l2tpv3Mode,
+      disableIpv6: disableIpv6,
     );
   }
 

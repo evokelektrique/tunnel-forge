@@ -6,6 +6,7 @@
 #include "esp_udp.h"
 
 #include "engine.h"
+#include "ipv6_dataplane.h"
 #include "nat_t_keepalive.h"
 
 #include <android/log.h>
@@ -676,17 +677,22 @@ int esp_encrypt_send(int fd, esp_keys_t *k, const struct sockaddr *peer, socklen
       return -1;
     memcpy(inner_buf + 8, plain, plain_len);
     build_inner_udp(inner_buf, L2TP_PORT, L2TP_PORT, (uint16_t)plain_len);
-    /* CMake TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM (default ON): inner csum 0 often improves server interop. */
+    /* CMake TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM (default ON): IPv4 inner csum 0 improves server interop,
+     * while RFC 8200 forbids zero UDP checksums over IPv6 transport mode. */
+    if (k->ip_af == AF_INET6) {
+      size_t ulen = 8 + plain_len;
+      uint16_t csum = tf_ipv6_l4_checksum(k->ip_src, k->ip_dst, IPPROTO_UDP, inner_buf, ulen);
+      util_write_be16(inner_buf + 6, csum);
+    } else {
 #if defined(TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM) && TUNNEL_FORGE_ESP_INNER_UDP_NO_CHECKSUM
-    /* RFC 768: IPv4 UDP checksum optional; 0 = transmitter did not generate checksum. */
-    util_write_be16(inner_buf + 6, 0);
+      /* RFC 768: IPv4 UDP checksum optional; 0 = transmitter did not generate checksum. */
+      util_write_be16(inner_buf + 6, 0);
 #else
-    {
       size_t ulen = 8 + plain_len;
       uint16_t csum = ipv4_udp_checksum(k->ip_src, k->ip_dst, inner_buf, ulen);
       util_write_be16(inner_buf + 6, csum);
-    }
 #endif
+    }
     esp_plain = inner_buf;
     esp_plain_len = plain_len + 8;
     inner_csum_logged = util_read_be16(inner_buf + 6);

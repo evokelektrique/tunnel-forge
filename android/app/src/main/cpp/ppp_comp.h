@@ -93,8 +93,8 @@ int ppp_comp_decompress(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, u
  * Decompress MPPC body after MPPE decryption using @p flags (FLUSHED|RESTARTED|COMPRESSED) and @p ccount.
  * Returns PPP_COMP_OK, PPP_COMP_NEED_RESET, or PPP_COMP_ERR.
  */
-int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t ccount, const uint8_t *in,
-                                  size_t in_len, uint8_t *out, size_t cap, size_t *out_len);
+int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t ccount, const uint8_t *in, size_t in_len,
+                                  uint8_t *out, size_t cap, size_t *out_len);
 
 /**
  * Feed an uncompressed inbound PPP packet (e.g. 0x0021 or 0x002D) into RX history for RFC 1979/1977

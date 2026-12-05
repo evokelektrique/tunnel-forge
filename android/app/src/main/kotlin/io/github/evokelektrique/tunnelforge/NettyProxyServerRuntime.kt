@@ -197,12 +197,22 @@ class NettyProxyServerRuntime(
                 writeHttpError(ctx, HttpResponseStatus.BAD_REQUEST, "Invalid CONNECT target.")
                 return
             }
-            if (target.first.isUnsupportedIpv6Target()) {
-                warn("netty proxy reject proto=http-connect reason=ipv6-unsupported target=${target.first}:${target.second}")
-                writeHttpError(ctx, HttpResponseStatus.NOT_IMPLEMENTED, "IPv6 targets are not supported in proxy mode.")
-                return
-            }
-            val connectRequest = ProxyConnectRequest(target.first, target.second, "http-connect")
+            val rawFamilyHeader = request.headers().get(FAMILY_HINT_HEADER)
+            request.headers().remove(FAMILY_HINT_HEADER)
+            val isLoopbackPeer = (ctx.channel().remoteAddress() as? InetSocketAddress)?.address?.isLoopbackAddress == true
+            val familyHint =
+                if (isLoopbackPeer) {
+                    parseFamilyHintHeader(rawFamilyHeader)
+                } else {
+                    ProxyIpFamily.AUTO
+                }
+            val connectRequest =
+                ProxyConnectRequest(
+                    host = target.first,
+                    port = target.second,
+                    protocol = "http-connect",
+                    familyHint = familyHint,
+                )
             debug("netty proxy request proto=http-connect target=${connectRequest.host}:${connectRequest.port} ${runtimeDiagnostics()}")
             val initialBytes =
                 if (request.content().isReadable) {
@@ -301,16 +311,6 @@ class NettyProxyServerRuntime(
                         ctx.writeAndFlush(
                             DefaultSocks5CommandResponse(
                                 Socks5CommandStatus.COMMAND_UNSUPPORTED,
-                                Socks5AddressType.IPv4,
-                            ),
-                        ).addListener(ChannelFutureListener.CLOSE)
-                        return
-                    }
-                    if (msg.dstAddr().isUnsupportedIpv6Target()) {
-                        warn("netty proxy reject proto=socks5-connect reason=ipv6-unsupported target=${msg.dstAddr()}:${msg.dstPort()}")
-                        ctx.writeAndFlush(
-                            DefaultSocks5CommandResponse(
-                                Socks5CommandStatus.HOST_UNREACHABLE,
                                 Socks5AddressType.IPv4,
                             ),
                         ).addListener(ChannelFutureListener.CLOSE)
@@ -881,13 +881,30 @@ class NettyProxyServerRuntime(
 
     private fun parseConnectTarget(raw: String): Pair<String, Int>? {
         val trimmed = raw.trim()
-        val colon = trimmed.lastIndexOf(':')
+        if (trimmed.startsWith("[")) {
+            val close = trimmed.indexOf(']')
+            if (close <= 1 || close + 2 > trimmed.length || trimmed[close + 1] != ':') return null
+            val rawHost = trimmed.substring(1, close)
+            val host = rawHost.toIpv6LiteralOrNull() ?: return null
+            val port = trimmed.substring(close + 2).toIntOrNull() ?: return null
+            if (port !in 1..65535) return null
+            return host to port
+        }
+        if (trimmed.count { it == ':' } != 1) return null
+        val colon = trimmed.indexOf(':')
         if (colon <= 0 || colon == trimmed.lastIndex) return null
-        val host = trimmed.substring(0, colon).removePrefix("[").removeSuffix("]")
+        val host = trimmed.substring(0, colon)
         val port = trimmed.substring(colon + 1).toIntOrNull() ?: return null
         if (port !in 1..65535) return null
         return host to port
     }
+
+    private fun parseFamilyHintHeader(raw: String?): ProxyIpFamily =
+        when (raw?.trim()?.lowercase()) {
+            "ipv4" -> ProxyIpFamily.IPV4
+            "ipv6" -> ProxyIpFamily.IPV6
+            else -> ProxyIpFamily.AUTO
+        }
 
     private fun failureReasonForLog(error: IOException): String =
         (error as? ProxyTransportException)?.failureReason?.name ?: "io"
@@ -955,11 +972,9 @@ class NettyProxyServerRuntime(
         private const val SOCKS_DECODER_COMMAND = "socks5-command-decoder"
         private const val FRONTEND_HANDLER = "proxy-frontend-handler"
         private const val PENDING_HTTP_CONNECT_HANDLER = "pending-http-connect-handler"
+        private const val FAMILY_HINT_HEADER = "X-TF-IP-Family"
     }
 }
-
-private fun String.isUnsupportedIpv6Target(): Boolean =
-    contains(':') && toIpv4LiteralOrNull() == null
 
 private fun String.toLogToken(): String =
     lowercase(Locale.US).replace(Regex("[^a-z0-9_.:-]+"), "-")

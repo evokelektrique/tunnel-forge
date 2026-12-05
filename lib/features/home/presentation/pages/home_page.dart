@@ -242,6 +242,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
             l2tpv3Mode: row.profile.protocol == TunnelProtocol.l2tpv3
                 ? row.profile.l2tpv3Mode
                 : L2tpv3Mode.udp1701,
+            disableIpv6: row.profile.disableIpv6,
             secretsMissing: row.secretsMissing,
             dnsAutomatic: row.profile.dnsAutomatic,
             dnsServers: row.profile.dnsAutomatic
@@ -309,8 +310,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
 
   ConnectivityPingRequest _connectivityPingRequest(
     SettingsState settingsState,
-    TunnelState tunnelState,
-  ) {
+    TunnelState tunnelState, {
+    required bool disableIpv6,
+  }) {
     final connectivitySettings = settingsState.connectivityCheckSettings;
     final url = connectivitySettings.url;
     final timeoutMs = connectivitySettings.timeoutMs;
@@ -328,11 +330,15 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         ),
         proxyUsername: useProxyAuth ? proxySettings.authUsername.trim() : null,
         proxyPassword: useProxyAuth ? proxySettings.authPassword : null,
+        tunnelIpStack: tunnelState.tunnelIpStack,
+        disableIpv6: disableIpv6,
       );
     }
     return ConnectivityPingRequest.directWithTimeout(
       url: url,
       timeoutMs: timeoutMs,
+      tunnelIpStack: tunnelState.tunnelIpStack,
+      disableIpv6: disableIpv6,
     );
   }
 
@@ -372,9 +378,21 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         unawaited(_playConnectionHaptic(failure: false));
       }
       _connectionAttemptActive = false;
+      final activeDisableIpv6 =
+          context
+              .read<ProfilesBloc>()
+              .state
+              .activeProfileRow
+              ?.profile
+              .disableIpv6 ??
+          false;
       context.read<ConnectivityBloc>().add(
         ConnectivityRunRequested(
-          _connectivityPingRequest(settingsState, current),
+          _connectivityPingRequest(
+            settingsState,
+            current,
+            disableIpv6: activeDisableIpv6,
+          ),
           retryOnTransientFailure: true,
         ),
       );
@@ -653,6 +671,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
       l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
           ? profile.l2tpv3Mode
           : L2tpv3Mode.udp1701,
+      disableIpv6: profile.disableIpv6,
       dnsAutomatic: profile.dnsAutomatic,
       dnsServers: dnsServers,
       mtu: profile.mtu,
@@ -798,7 +817,12 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     return switch (state.badgeState) {
       ConnectivityBadgeState.idle => t.tapToCheck,
       ConnectivityBadgeState.checking => t.checking,
-      ConnectivityBadgeState.success => '${state.latencyMs ?? 0} ms',
+      ConnectivityBadgeState.success => () {
+        final suffix = state.stackSuffix;
+        return suffix == null
+            ? '${state.latencyMs ?? 0} ms'
+            : '${state.latencyMs ?? 0} ms · $suffix';
+      }(),
       ConnectivityBadgeState.failure => t.unreachable,
     };
   }
@@ -1069,6 +1093,8 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                               _connectivityPingRequest(
                                 settingsState,
                                 tunnelState,
+                                disableIpv6:
+                                    activeProfile?.disableIpv6 ?? false,
                               ),
                             ),
                           ),

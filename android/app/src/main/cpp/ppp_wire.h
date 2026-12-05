@@ -8,8 +8,10 @@
 #define PPP_WIRE_PROTO_VJ_COMP 0x002du
 #define PPP_WIRE_PROTO_VJ_UNCOMP 0x002fu
 #define PPP_WIRE_PROTO_MP 0x003du
+#define PPP_WIRE_PROTO_IPV6 0x0057u
 #define PPP_WIRE_PROTO_MPPE_DATA 0x00fdu
 #define PPP_WIRE_PROTO_IPCP 0x8021u
+#define PPP_WIRE_PROTO_IPV6CP 0x8057u
 #define PPP_WIRE_PROTO_CCP 0x80fdu
 #define PPP_WIRE_PROTO_LCP 0xc021u
 #define PPP_WIRE_PROTO_PAP 0xc023u
@@ -39,6 +41,9 @@
 #define IPCP_OPT_IP_ADDRESS 3u
 #define IPCP_OPT_PRIMARY_DNS 129u
 #define IPCP_OPT_SECONDARY_DNS 131u
+
+#define IPV6CP_OPT_IFACE_ID 1u
+#define IPV6CP_OPT_COMP_PROTO 2u
 
 typedef enum {
   PPP_AUTH_PAP = 0,
@@ -97,6 +102,10 @@ int ppp_ipcp_build_cr_ex(uint8_t *out, size_t cap, uint8_t id, const uint8_t ip[
 int ppp_ipcp_build_cr(uint8_t *out, size_t cap, uint8_t id, const uint8_t ip[4], int include_address_control,
                       int include_ip_opt, const uint8_t primary_dns[4], int include_primary_dns_opt,
                       const uint8_t secondary_dns[4], int include_secondary_dns_opt);
+
+int ppp_ipv6cp_build_cr(uint8_t *out, size_t cap, uint8_t id, const uint8_t iid[8], int include_address_control);
+
+int ppp_ipv6cp_parse_iid(const uint8_t *ipv6cp, uint16_t len, uint8_t iid_out[8]);
 
 size_t ppp_write_frame_prefix(uint8_t *buf, size_t cap, uint16_t proto, int lcp_acfc, int lcp_pfc);
 

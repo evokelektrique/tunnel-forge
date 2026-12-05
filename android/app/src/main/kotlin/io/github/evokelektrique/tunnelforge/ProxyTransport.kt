@@ -8,6 +8,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -53,10 +54,17 @@ class ProxyTransportException(
     cause: Throwable? = null,
 ) : IOException(message, cause)
 
+enum class ProxyIpFamily {
+    AUTO,
+    IPV4,
+    IPV6,
+}
+
 data class ProxyConnectRequest(
     val host: String,
     val port: Int,
     val protocol: String,
+    val familyHint: ProxyIpFamily = ProxyIpFamily.AUTO,
 )
 
 data class ProxySessionDescriptor(
@@ -131,6 +139,8 @@ class DirectSocketProxyTransport(
     private val threadFactory: (String, Runnable) -> Thread = { name, task -> Thread(task, name) },
     private val logger: (Int, String) -> Unit = { _, _ -> },
     internal val allowLoopbackTargets: Boolean = false,
+    private val allowIpv4: Boolean = true,
+    private val allowIpv6: Boolean = true,
 ) : ProxyTransport {
     private val nextSessionId = AtomicInteger(1)
 
@@ -138,10 +148,12 @@ class DirectSocketProxyTransport(
         DirectSocketProxyTransportSession(
             descriptor = ProxySessionDescriptor(nextSessionId.getAndIncrement(), request, System.currentTimeMillis()),
             resolver = resolver,
-            socket = socketFactory(),
+            socketFactory = socketFactory,
             threadFactory = threadFactory,
             logger = logger,
             allowLoopbackTargets = allowLoopbackTargets,
+            allowIpv4 = allowIpv4,
+            allowIpv6 = allowIpv6,
         )
 
     override fun openUdpAssociation(request: ProxyConnectRequest): ProxyUdpAssociation =
@@ -161,7 +173,7 @@ interface GvisorTcpBackend {
      * [openId] is the Android-side descriptor ID. The native bridge uses it for cancellation and
      * diagnostics until it returns a positive native session ID.
      */
-    fun open(openId: Int, remoteIpv4: IntArray, port: Int, timeoutMs: Int): Int
+    fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int
 
     fun cancelOpen(openId: Int): Int = -2
 
@@ -188,8 +200,8 @@ fun formatGvisorStats(stats: IntArray): String {
 }
 
 object VpnBridgeGvisorTcpBackend : GvisorTcpBackend {
-    override fun open(openId: Int, remoteIpv4: IntArray, port: Int, timeoutMs: Int): Int =
-        VpnBridge.nativeGvisorTcpOpenCancelable(openId, remoteIpv4, port, timeoutMs)
+    override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int =
+        VpnBridge.nativeGvisorTcpOpenCancelable(openId, af, remoteIp, port, timeoutMs)
 
     override fun cancelOpen(openId: Int): Int =
         VpnBridge.nativeGvisorTcpCancelOpen(openId)
@@ -219,10 +231,13 @@ object VpnBridgeGvisorTcpBackend : GvisorTcpBackend {
 class GvisorProxyTransport(
     private val resolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
     private val tunneledResolver: ((String) -> String)? = null,
+    private val tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)? = null,
     private val requireTunneledDns: Boolean = false,
     private val backend: GvisorTcpBackend = VpnBridgeGvisorTcpBackend,
     private val threadFactory: (String, Runnable) -> Thread = { name, task -> Thread(task, name) },
     private val logger: (Int, String) -> Unit = { _, _ -> },
+    private val allowIpv4: Boolean = true,
+    private val allowIpv6: Boolean = true,
 ) : ProxyTransport {
     private val nextSessionId = AtomicInteger(1)
 
@@ -231,10 +246,13 @@ class GvisorProxyTransport(
             descriptor = ProxySessionDescriptor(nextSessionId.getAndIncrement(), request, System.currentTimeMillis()),
             resolver = resolver,
             tunneledResolver = tunneledResolver,
+            tunneledCandidatesResolver = tunneledCandidatesResolver,
             requireTunneledDns = requireTunneledDns,
             backend = backend,
             threadFactory = threadFactory,
             logger = logger,
+            allowIpv4 = allowIpv4,
+            allowIpv6 = allowIpv6,
         )
 }
 
@@ -242,10 +260,13 @@ private class GvisorProxyTransportSession(
     override val descriptor: ProxySessionDescriptor,
     private val resolver: (String) -> List<InetAddress>,
     private val tunneledResolver: ((String) -> String)?,
+    private val tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)?,
     private val requireTunneledDns: Boolean,
     private val backend: GvisorTcpBackend,
     private val threadFactory: (String, Runnable) -> Thread,
     private val logger: (Int, String) -> Unit,
+    private val allowIpv4: Boolean,
+    private val allowIpv6: Boolean,
 ) : ProxyTransportSession {
     private val connected = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
@@ -254,7 +275,7 @@ private class GvisorProxyTransportSession(
     private val openStarted = AtomicBoolean(false)
 
     /**
-     * Resolves the target and opens the native gVisor session.
+     * Resolves candidate targets (IPv4-first with IPv6 fallback) and opens the native gVisor session.
      *
      * Native returns <= 0 for classified open failures and > 0 for a live session. If the client
      * closes while native open is pending, [close] cancels by descriptor ID and this method reports
@@ -264,49 +285,83 @@ private class GvisorProxyTransportSession(
         if (closed.get()) throw IOException("Proxy transport session is already closed.")
         if (connected.get()) return
         val resolveStartMs = System.currentTimeMillis()
-        val remoteAddress = resolveIpv4Target()
+        val candidates = resolveTargets()
         val resolveElapsedMs = System.currentTimeMillis() - resolveStartMs
-        val octets = remoteAddress.address.map { it.toInt() and 0xff }.toIntArray()
-        val timeout = timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        logger(
-            Log.DEBUG,
-            "proxy gvisor connect sid=${descriptor.sessionId} target=${descriptor.request.host}:${descriptor.request.port} " +
-                "ip=${remoteAddress.hostAddress} timeoutMs=$timeout resolveMs=$resolveElapsedMs thread=${Thread.currentThread().name} " +
-                formatGvisorStats(backend.stats()),
-        )
-        val openStartMs = System.currentTimeMillis()
-        openStarted.set(true)
-        val id = backend.open(descriptor.sessionId, octets, descriptor.request.port, timeout)
-        val openElapsedMs = System.currentTimeMillis() - openStartMs
-        if (id <= 0) {
+        val totalTimeoutMs = timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong())
+        val deadlineMs = System.currentTimeMillis() + totalTimeoutMs
+        var lastFailure: ProxyTransportException? = null
+
+        for ((index, remoteAddress) in candidates.withIndex()) {
+            if (closed.get()) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.clientAborted,
+                    "gVisor TCP connect canceled because the client closed before establishment.",
+                )
+            }
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            val remainingCount = candidates.size - index
+            val attemptTimeout =
+                if (remainingCount > 1) {
+                    (remainingMs / remainingCount).coerceAtLeast(1L).toInt()
+                } else {
+                    remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                }
+            val af = if (remoteAddress is Inet6Address) 6 else 4
+            val ipBytes = remoteAddress.address
+            logger(
+                Log.DEBUG,
+                "proxy gvisor connect sid=${descriptor.sessionId} cand=${index + 1}/${candidates.size} target=${descriptor.request.host}:${descriptor.request.port} " +
+                    "ip=${remoteAddress.hostAddress} timeoutMs=$attemptTimeout resolveMs=$resolveElapsedMs thread=${Thread.currentThread().name} " +
+                    formatGvisorStats(backend.stats()),
+            )
+            val openStartMs = System.currentTimeMillis()
+            openStarted.set(true)
+            val id = backend.open(descriptor.sessionId, af, ipBytes, descriptor.request.port, attemptTimeout)
+            val openElapsedMs = System.currentTimeMillis() - openStartMs
+            if (id > 0) {
+                if (closed.get()) {
+                    backend.close(id)
+                    throw ProxyTransportException(
+                        ProxyTransportFailureReason.clientAborted,
+                        "gVisor TCP connect canceled because the client closed before establishment.",
+                    )
+                }
+                nativeSessionId.set(id)
+                connected.set(true)
+                val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+                logger(
+                    Log.DEBUG,
+                    "proxy gvisor connect ok sid=${descriptor.sessionId} native=$id target=${descriptor.request.host}:${descriptor.request.port} " +
+                        "ip=${remoteAddress.hostAddress} openMs=$openElapsedMs$diagnostics " + formatGvisorStats(backend.stats()),
+                )
+                return
+            }
             val reason = failureReasonForOpenCode(id)
             val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
             if (reason != ProxyTransportFailureReason.clientAborted) {
                 logger(
                     Log.WARN,
-                    "proxy gvisor connect failed sid=${descriptor.sessionId} target=${descriptor.request.host}:${descriptor.request.port} " +
+                    "proxy gvisor connect failed sid=${descriptor.sessionId} cand=${index + 1}/${candidates.size} target=${descriptor.request.host}:${descriptor.request.port} " +
                         "ip=${remoteAddress.hostAddress} openMs=$openElapsedMs code=$id reason=$reason$diagnostics " + formatGvisorStats(backend.stats()),
                 )
             }
-            throw ProxyTransportException(
-                reason,
-                "gVisor TCP connect failed code=$id.${diagnostics.ifBlank { "" }}",
-            )
+            val failure =
+                ProxyTransportException(
+                    reason,
+                    "gVisor TCP connect failed code=$id.${diagnostics.ifBlank { "" }}",
+                )
+            if (reason == ProxyTransportFailureReason.clientAborted ||
+                reason == ProxyTransportFailureReason.localServiceUnavailable ||
+                reason == ProxyTransportFailureReason.protocolError
+            ) {
+                throw failure
+            }
+            lastFailure = failure
+            if (System.currentTimeMillis() >= deadlineMs) break
         }
-        if (closed.get()) {
-            backend.close(id)
-            throw ProxyTransportException(
-                ProxyTransportFailureReason.clientAborted,
-                "gVisor TCP connect canceled because the client closed before establishment.",
-            )
-        }
-        nativeSessionId.set(id)
-        connected.set(true)
-        val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
-        logger(
-            Log.DEBUG,
-            "proxy gvisor connect ok sid=${descriptor.sessionId} native=$id target=${descriptor.request.host}:${descriptor.request.port} " +
-                "ip=${remoteAddress.hostAddress} openMs=$openElapsedMs$diagnostics " + formatGvisorStats(backend.stats()),
+        throw lastFailure ?: ProxyTransportException(
+            ProxyTransportFailureReason.networkUnreachable,
+            "No compatible IP address available for ${descriptor.request.host}.",
         )
     }
 
@@ -422,19 +477,62 @@ private class GvisorProxyTransportSession(
         }
     }
 
-    private fun resolveIpv4Target(): InetAddress {
-        descriptor.request.host.toIpv4LiteralOrNull()?.let { literal ->
-            return validateProxyTargetAddress(InetAddress.getByName(literal), allowLoopbackTargets = false)
+    private fun resolveTargets(): List<InetAddress> {
+        val hint = descriptor.request.familyHint
+        val effectiveV4 = allowIpv4 && hint != ProxyIpFamily.IPV6
+        val effectiveV6 = allowIpv6 && hint != ProxyIpFamily.IPV4
+        descriptor.request.host.toIpAddressOrNull()?.let { literal ->
+            if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.networkUnreachable,
+                    "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
+                )
+            }
+            return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = false))
+        }
+        val tunneledListResolve = tunneledCandidatesResolver
+        if (tunneledListResolve != null) {
+            try {
+                val raw = tunneledListResolve(descriptor.request.host, hint)
+                return filterAndOrderProxyTargets(
+                    candidates = raw,
+                    host = descriptor.request.host,
+                    allowIpv4 = effectiveV4,
+                    allowIpv6 = effectiveV6,
+                    allowLoopbackTargets = false,
+                )
+            } catch (e: ProxyTransportException) {
+                throw e
+            } catch (e: IOException) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.dnsFailed,
+                    e.message ?: "Tunneled DNS lookup failed.",
+                    e,
+                )
+            } catch (e: RuntimeException) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.dnsFailed,
+                    e.message ?: "Tunneled DNS lookup failed.",
+                    e,
+                )
+            }
         }
         val tunneledResolve = tunneledResolver
         if (tunneledResolve != null) {
             try {
-                val resolvedIpv4 = tunneledResolve(descriptor.request.host)
+                val resolvedIp = tunneledResolve(descriptor.request.host)
+                val addr = resolvedIp.toIpAddressOrNull() ?: InetAddress.getByName(resolvedIp)
+                if ((addr is Inet4Address && !effectiveV4) || (addr is Inet6Address && !effectiveV6)) {
+                    throw ProxyTransportException(
+                        ProxyTransportFailureReason.networkUnreachable,
+                        "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
+                    )
+                }
                 logger(
                     Log.DEBUG,
-                    "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} mode=tunneled ip=$resolvedIpv4",
+                    "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} mode=tunneled ip=$resolvedIp",
                 )
-                return validateProxyTargetAddress(InetAddress.getByName(resolvedIpv4), allowLoopbackTargets = false)
+                return listOf(validateProxyTargetAddress(addr, allowLoopbackTargets = false))
             } catch (e: ProxyTransportException) {
                 throw e
             } catch (e: IOException) {
@@ -457,14 +555,20 @@ private class GvisorProxyTransportSession(
                 "Proxy-only mode requires tunneled DNS for hostname targets.",
             )
         }
-        val resolved =
-            resolver(descriptor.request.host).firstOrNull { it is Inet4Address }
-                ?: throw ProxyTransportException(ProxyTransportFailureReason.networkUnreachable, "IPv6 destinations are not supported in proxy mode.")
+        val candidates = resolver(descriptor.request.host)
+        val ordered =
+            filterAndOrderProxyTargets(
+                candidates = candidates,
+                host = descriptor.request.host,
+                allowIpv4 = effectiveV4,
+                allowIpv6 = effectiveV6,
+                allowLoopbackTargets = false,
+            )
         logger(
             Log.DEBUG,
-            "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} ip=${resolved.hostAddress}",
+            "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} count=${ordered.size} first=${ordered.first().hostAddress}",
         )
-        return validateProxyTargetAddress(resolved, allowLoopbackTargets = false)
+        return ordered
     }
 
     private fun shutdownSocketOutput(socket: Socket) {
@@ -535,7 +639,7 @@ private class DirectSocketProxyUdpAssociation(
 
     override fun send(datagram: ProxyUdpDatagram) {
         if (closed.get()) throw IOException("UDP association is already closed.")
-        val remoteAddress = resolveIpv4Target(datagram.host)
+        val remoteAddress = resolveTarget(datagram.host)
         val remote = InetSocketAddress(remoteAddress, datagram.port)
         val addedRemote = remotes.add(remote)
         val packet = DatagramPacket(datagram.payload, datagram.payload.size, remoteAddress, datagram.port)
@@ -587,13 +691,18 @@ private class DirectSocketProxyUdpAssociation(
         socket.close()
     }
 
-    private fun resolveIpv4Target(host: String): InetAddress {
-        host.toIpv4LiteralOrNull()?.let { literal ->
-            return validateProxyTargetAddress(InetAddress.getByName(literal), allowLoopbackTargets = allowLoopbackTargets)
+    private fun resolveTarget(host: String): InetAddress {
+        host.toIpAddressOrNull()?.let { literal ->
+            return validateProxyTargetAddress(literal, allowLoopbackTargets = allowLoopbackTargets)
         }
+        val candidates = resolver(host)
         val resolved =
-            resolver(host).firstOrNull { it is Inet4Address }
-                ?: throw ProxyTransportException(ProxyTransportFailureReason.networkUnreachable, "IPv6 destinations are not supported in proxy mode.")
+            candidates.firstOrNull { it is Inet4Address }
+                ?: candidates.firstOrNull { it is Inet6Address }
+                ?: throw ProxyTransportException(
+                    ProxyTransportFailureReason.networkUnreachable,
+                    "No IP address resolved for $host.",
+                )
         logger(
             Log.DEBUG,
             "proxy direct udp resolve sid=${descriptor.sessionId} host=$host ip=${resolved.hostAddress}",
@@ -610,41 +719,98 @@ private class DirectSocketProxyUdpAssociation(
 private class DirectSocketProxyTransportSession(
     override val descriptor: ProxySessionDescriptor,
     private val resolver: (String) -> List<InetAddress>,
-    private val socket: Socket,
+    private val socketFactory: () -> Socket,
     private val threadFactory: (String, Runnable) -> Thread,
     private val logger: (Int, String) -> Unit,
     private val allowLoopbackTargets: Boolean = false,
+    private val allowIpv4: Boolean = true,
+    private val allowIpv6: Boolean = true,
 ) : ProxyTransportSession {
     private val connected = AtomicBoolean(false)
     private val closed = AtomicBoolean(false)
     private val tearingDown = AtomicBoolean(false)
+    private val activeSocket = AtomicReference<Socket?>(null)
 
     override fun awaitConnected(timeoutMs: Long) {
         if (closed.get()) {
             throw IOException("Proxy transport session is already closed.")
         }
         if (connected.get()) return
-        val remoteAddress = resolveIpv4Target()
-        val timeout = timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
-        logger(
-            Log.DEBUG,
-            "proxy direct connect sid=${descriptor.sessionId} target=${descriptor.request.host}:${descriptor.request.port} ip=${remoteAddress.hostAddress} timeoutMs=$timeout",
-        )
-        try {
-            socket.connect(InetSocketAddress(remoteAddress, descriptor.request.port), timeout)
-            socket.tcpNoDelay = true
-            connected.set(true)
-        } catch (e: SocketTimeoutException) {
-            closeQuietly(socket)
-            throw ProxyTransportException(ProxyTransportFailureReason.upstreamTimeout, e.message ?: "TCP connect timed out.", e)
-        } catch (e: IOException) {
-            closeQuietly(socket)
-            throw ProxyTransportException(ProxyTransportFailureReason.upstreamConnectFailed, e.message ?: "TCP connect failed.", e)
+        val candidates = resolveTargets()
+        val totalTimeoutMs = timeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong())
+        val deadlineMs = System.currentTimeMillis() + totalTimeoutMs
+        var lastFailure: ProxyTransportException? = null
+
+        for ((index, remoteAddress) in candidates.withIndex()) {
+            if (closed.get()) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.clientAborted,
+                    "TCP connect canceled because the client closed before establishment.",
+                )
+            }
+            val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+            val remainingCount = candidates.size - index
+            val attemptTimeout =
+                if (remainingCount > 1) {
+                    (remainingMs / remainingCount).coerceAtLeast(1L).toInt()
+                } else {
+                    remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                }
+            val socket = socketFactory()
+            activeSocket.set(socket)
+            if (closed.get()) {
+                closeQuietly(socket)
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.clientAborted,
+                    "TCP connect canceled because the client closed before establishment.",
+                )
+            }
+            logger(
+                Log.DEBUG,
+                "proxy direct connect sid=${descriptor.sessionId} cand=${index + 1}/${candidates.size} target=${descriptor.request.host}:${descriptor.request.port} ip=${remoteAddress.hostAddress} timeoutMs=$attemptTimeout",
+            )
+            try {
+                socket.connect(InetSocketAddress(remoteAddress, descriptor.request.port), attemptTimeout)
+                socket.tcpNoDelay = true
+                if (closed.get()) {
+                    closeQuietly(socket)
+                    throw ProxyTransportException(
+                        ProxyTransportFailureReason.clientAborted,
+                        "TCP connect canceled because the client closed before establishment.",
+                    )
+                }
+                connected.set(true)
+                return
+            } catch (e: SocketTimeoutException) {
+                closeQuietly(socket)
+                activeSocket.compareAndSet(socket, null)
+                lastFailure =
+                    ProxyTransportException(
+                        ProxyTransportFailureReason.upstreamTimeout,
+                        e.message ?: "TCP connect timed out.",
+                        e,
+                    )
+            } catch (e: IOException) {
+                closeQuietly(socket)
+                activeSocket.compareAndSet(socket, null)
+                lastFailure =
+                    ProxyTransportException(
+                        ProxyTransportFailureReason.upstreamConnectFailed,
+                        e.message ?: "TCP connect failed.",
+                        e,
+                    )
+            }
+            if (System.currentTimeMillis() >= deadlineMs) break
         }
+        throw lastFailure ?: ProxyTransportException(
+            ProxyTransportFailureReason.networkUnreachable,
+            "No compatible IP address available for ${descriptor.request.host}.",
+        )
     }
 
     override fun pumpBidirectional(client: ProxyClientConnection) {
-        if (!connected.get()) {
+        val socket = activeSocket.get()
+        if (!connected.get() || socket == null) {
             throw IOException("TCP session is not connected.")
         }
         val failure = AtomicReference<IOException?>(null)
@@ -688,21 +854,36 @@ private class DirectSocketProxyTransportSession(
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         tearingDown.set(true)
-        closeQuietly(socket)
+        activeSocket.getAndSet(null)?.let(::closeQuietly)
     }
 
-    private fun resolveIpv4Target(): InetAddress {
-        descriptor.request.host.toIpv4LiteralOrNull()?.let { literal ->
-            return validateProxyTargetAddress(InetAddress.getByName(literal), allowLoopbackTargets = allowLoopbackTargets)
+    private fun resolveTargets(): List<InetAddress> {
+        val hint = descriptor.request.familyHint
+        val effectiveV4 = allowIpv4 && hint != ProxyIpFamily.IPV6
+        val effectiveV6 = allowIpv6 && hint != ProxyIpFamily.IPV4
+        descriptor.request.host.toIpAddressOrNull()?.let { literal ->
+            if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.networkUnreachable,
+                    "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
+                )
+            }
+            return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = allowLoopbackTargets))
         }
-        val resolved =
-            resolver(descriptor.request.host).firstOrNull { it is Inet4Address }
-                ?: throw ProxyTransportException(ProxyTransportFailureReason.networkUnreachable, "IPv6 destinations are not supported in proxy mode.")
+        val candidates = resolver(descriptor.request.host)
+        val ordered =
+            filterAndOrderProxyTargets(
+                candidates = candidates,
+                host = descriptor.request.host,
+                allowIpv4 = effectiveV4,
+                allowIpv6 = effectiveV6,
+                allowLoopbackTargets = allowLoopbackTargets,
+            )
         logger(
             Log.DEBUG,
-            "proxy direct resolve sid=${descriptor.sessionId} host=${descriptor.request.host} ip=${resolved.hostAddress}",
+            "proxy direct resolve sid=${descriptor.sessionId} host=${descriptor.request.host} count=${ordered.size} first=${ordered.first().hostAddress}",
         )
-        return validateProxyTargetAddress(resolved, allowLoopbackTargets = allowLoopbackTargets)
+        return ordered
     }
 
     private fun relay(
@@ -745,7 +926,7 @@ private class DirectSocketProxyTransportSession(
     private fun tearDown(clientSocket: Socket) {
         if (!tearingDown.compareAndSet(false, true)) return
         closeQuietly(clientSocket)
-        closeQuietly(socket)
+        activeSocket.getAndSet(null)?.let(::closeQuietly)
     }
 
     private companion object {
@@ -760,15 +941,51 @@ private class DirectSocketProxyTransportSession(
     }
 }
 
+private fun filterAndOrderProxyTargets(
+    candidates: List<InetAddress>,
+    host: String,
+    allowIpv4: Boolean,
+    allowIpv6: Boolean,
+    allowLoopbackTargets: Boolean,
+): List<InetAddress> {
+    val v4 = if (allowIpv4) candidates.filterIsInstance<Inet4Address>() else emptyList()
+    val v6 = if (allowIpv6) candidates.filterIsInstance<Inet6Address>() else emptyList()
+    val ordered = (v4 + v6).distinctBy { it.address.contentHashCode() to it.address.size }
+    if (ordered.isEmpty()) {
+        throw ProxyTransportException(
+            ProxyTransportFailureReason.networkUnreachable,
+            "No compatible IP address available for $host.",
+        )
+    }
+    return ordered.map { validateProxyTargetAddress(it, allowLoopbackTargets = allowLoopbackTargets) }
+}
+
 private fun validateProxyTargetAddress(
     address: InetAddress,
     allowLoopbackTargets: Boolean,
 ): InetAddress {
-    if ((!allowLoopbackTargets && address.isLoopbackAddress) || address.isAnyLocalAddress) {
+    if ((!allowLoopbackTargets && address.isLoopbackAddress) ||
+        address.isAnyLocalAddress ||
+        address.isLinkLocalAddress ||
+        address.isMulticastAddress
+    ) {
         throw ProxyTransportException(
             ProxyTransportFailureReason.networkUnreachable,
             "Connections to local or unspecified addresses are not allowed.",
         )
+    }
+    if (address is Inet6Address) {
+        val bytes = address.address
+        // Check IPv4-mapped IPv6 (::ffff:0:0/96) embedded IPv4 target.
+        val isIpv4Mapped =
+            bytes.size == 16 &&
+                (0..9).all { bytes[it] == 0.toByte() } &&
+                bytes[10] == 0xff.toByte() &&
+                bytes[11] == 0xff.toByte()
+        if (isIpv4Mapped) {
+            val embedded = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+            validateProxyTargetAddress(embedded, allowLoopbackTargets = allowLoopbackTargets)
+        }
     }
     return address
 }

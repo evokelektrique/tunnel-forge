@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/generated/app_localizations_en.dart';
 
@@ -399,8 +400,7 @@ enum DnsProtocol {
   final String shortLabel;
   final String displayLabel;
 
-  bool get requiresHostname =>
-      this == DnsProtocol.dnsOverTls || this == DnsProtocol.dnsOverHttps;
+  bool get requiresHostname => false;
 
   static const List<DnsProtocol> orderedValues = <DnsProtocol>[
     DnsProtocol.dnsOverTcp,
@@ -553,6 +553,7 @@ class ProxyExposure {
     required this.active,
     required this.bindAddress,
     required this.displayAddress,
+    this.lanIpv6Address,
     required this.httpPort,
     required this.socksPort,
     required this.lanRequested,
@@ -561,10 +562,12 @@ class ProxyExposure {
   });
 
   static const String loopbackAddress = '127.0.0.1';
+  static const String loopbackIpv6Address = '::1';
 
   final bool active;
   final String bindAddress;
   final String displayAddress;
+  final String? lanIpv6Address;
   final int httpPort;
   final int socksPort;
   final bool lanRequested;
@@ -572,10 +575,22 @@ class ProxyExposure {
   final String? warning;
 
   List<String> get displayAddresses {
-    if (lanActive && displayAddress != loopbackAddress) {
-      return [loopbackAddress, displayAddress];
+    final out = <String>[];
+    void addUnique(String? value) {
+      final trimmed = value?.trim() ?? '';
+      if (trimmed.isNotEmpty && !out.contains(trimmed)) {
+        out.add(trimmed);
+      }
     }
-    return [displayAddress];
+
+    if (lanActive) {
+      addUnique(loopbackAddress);
+      addUnique(displayAddress);
+      addUnique(lanIpv6Address);
+    } else {
+      addUnique(displayAddress);
+    }
+    return out;
   }
 
   bool get hasWarning => warning != null && warning!.trim().isNotEmpty;
@@ -585,6 +600,7 @@ class ProxyExposure {
     required String activeKey,
     required String bindAddressKey,
     required String displayAddressKey,
+    String? lanIpv6AddressKey,
     required String httpPortKey,
     required String socksPortKey,
     required String lanRequestedKey,
@@ -594,6 +610,12 @@ class ProxyExposure {
     if (raw is! Map) return null;
     final bindAddress = raw[bindAddressKey]?.toString() ?? '';
     final displayAddress = raw[displayAddressKey]?.toString() ?? '';
+    final rawLanIpv6 = lanIpv6AddressKey == null
+        ? null
+        : raw[lanIpv6AddressKey]?.toString().trim();
+    final lanIpv6Address = (rawLanIpv6 == null || rawLanIpv6.isEmpty)
+        ? null
+        : rawLanIpv6;
     final httpPort = _parsePort(raw[httpPortKey]);
     final socksPort = _parsePort(raw[socksPortKey]);
     if (bindAddress.isEmpty ||
@@ -606,6 +628,7 @@ class ProxyExposure {
       active: _parseBool(raw[activeKey]),
       bindAddress: bindAddress,
       displayAddress: displayAddress,
+      lanIpv6Address: lanIpv6Address,
       httpPort: httpPort,
       socksPort: socksPort,
       lanRequested: _parseBool(raw[lanRequestedKey]),
@@ -635,6 +658,7 @@ class ProxyExposure {
         active == other.active &&
         bindAddress == other.bindAddress &&
         displayAddress == other.displayAddress &&
+        lanIpv6Address == other.lanIpv6Address &&
         httpPort == other.httpPort &&
         socksPort == other.socksPort &&
         lanRequested == other.lanRequested &&
@@ -647,6 +671,7 @@ class ProxyExposure {
     active,
     bindAddress,
     displayAddress,
+    lanIpv6Address,
     httpPort,
     socksPort,
     lanRequested,
@@ -771,6 +796,7 @@ class Profile {
     this.subscriptionId,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
+    this.disableIpv6 = false,
   });
 
   /// Maximum number of profiles a user can mark as favorites.
@@ -820,6 +846,38 @@ class Profile {
   /// L2TPv3 transport encapsulation mode (IP protocol 115 requires root).
   final L2tpv3Mode l2tpv3Mode;
 
+  /// When true, skips IPV6CP negotiation (forces IPv4-only tunnel).
+  final bool disableIpv6;
+
+  static String normalizeServer(String value) => unwrapBracketedHost(value);
+
+  static bool isIpv6ServerUnsupportedForPptp(
+    TunnelProtocol protocol,
+    String server,
+  ) => protocol.isPptp && isIpv6Literal(server);
+
+  static bool isIpv6ServerDisabledConflict(bool disableIpv6, String server) =>
+      disableIpv6 && isIpv6Literal(server);
+
+  static String? dnsEndpointHost(String text, DnsProtocol protocol) {
+    final token = normalizeDnsServer(text);
+    if (token.isEmpty) return null;
+    if (protocol == DnsProtocol.dnsOverHttps) {
+      return _parseDoHEndpointHost(token);
+    }
+    return unwrapBracketedHost(token);
+  }
+
+  static bool isIpv6DnsDisabledConflict(
+    bool disableIpv6,
+    String dnsHost,
+    DnsProtocol dnsProtocol,
+  ) {
+    if (!disableIpv6) return false;
+    final host = dnsEndpointHost(dnsHost, dnsProtocol);
+    return host != null && isIpv6Literal(host);
+  }
+
   static bool isIncompatiblePppAuthAndMppe(
     TunnelProtocol protocol,
     PppAuthMethod pppAuth,
@@ -855,6 +913,7 @@ class Profile {
       if (previous.forceUserspaceVpn != next.forceUserspaceVpn)
         'forceUserspace',
       if (previous.l2tpv3Mode != next.l2tpv3Mode) 'l2tpv3Mode',
+      if (previous.disableIpv6 != next.disableIpv6) 'disableIpv6',
     ];
   }
 
@@ -870,6 +929,7 @@ class Profile {
     bool clearSubscriptionId = false,
     bool? forceUserspaceVpn,
     L2tpv3Mode? l2tpv3Mode,
+    bool? disableIpv6,
   }) {
     final nextProtocol = protocol ?? this.protocol;
     return Profile(
@@ -901,6 +961,7 @@ class Profile {
       l2tpv3Mode: nextProtocol == TunnelProtocol.l2tpv3
           ? (l2tpv3Mode ?? this.l2tpv3Mode)
           : L2tpv3Mode.udp1701,
+      disableIpv6: disableIpv6 ?? this.disableIpv6,
     );
   }
 
@@ -938,6 +999,12 @@ class Profile {
     return true;
   }
 
+  static bool isValidIpv6DnsServer(String value) =>
+      normalizeIpv6Literal(value) != null;
+
+  static bool isValidIpDnsServer(String value) =>
+      isValidIpv4DnsServer(value) || isValidIpv6DnsServer(value);
+
   static String normalizeDnsServer(String text) => text.trim();
 
   static const String _dohPath = '/dns-query';
@@ -964,11 +1031,19 @@ class Profile {
     return labels.every(labelPattern.hasMatch);
   }
 
-  static String? _normalizedDoHEndpoint(String text) {
-    final token = normalizeDnsServer(text);
-    if (token.isEmpty) return null;
+  static String? _parseDoHEndpointHost(String token) {
     final hasScheme = token.contains('://');
-    final uri = Uri.tryParse(hasScheme ? token : 'https://$token');
+    final bareIpv6 =
+        !hasScheme &&
+            !token.startsWith('[') &&
+            !token.contains('/') &&
+            !token.contains('?')
+        ? normalizeIpv6Literal(token)
+        : null;
+    final parseTarget = hasScheme
+        ? token
+        : (bareIpv6 != null ? 'https://[$bareIpv6]' : 'https://$token');
+    final uri = Uri.tryParse(parseTarget);
     if (uri == null ||
         uri.host.isEmpty ||
         uri.fragment.isNotEmpty ||
@@ -976,23 +1051,74 @@ class Profile {
       return null;
     }
     if (uri.scheme.toLowerCase() != 'https') return null;
-    final host = uri.host;
-    if (isValidIpv4DnsServer(host) || !isValidDnsHostname(host)) {
+    final rawHost = uri.host;
+    final unwrappedHost =
+        rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2
+        ? rawHost.substring(1, rawHost.length - 1)
+        : rawHost;
+    final canonicalV6 = normalizeIpv6Literal(unwrappedHost);
+    if (canonicalV6 != null) return canonicalV6;
+    final canonicalV4 = parseIpv4Literal(unwrappedHost)?.address;
+    if (canonicalV4 != null) return canonicalV4;
+    return isValidDnsHostname(unwrappedHost) ? unwrappedHost : null;
+  }
+
+  static String? _normalizedDoHEndpoint(String text) {
+    final token = normalizeDnsServer(text);
+    if (token.isEmpty) return null;
+    final hasScheme = token.contains('://');
+    final bareIpv6 =
+        !hasScheme &&
+            !token.startsWith('[') &&
+            !token.contains('/') &&
+            !token.contains('?')
+        ? normalizeIpv6Literal(token)
+        : null;
+    final parseTarget = hasScheme
+        ? token
+        : (bareIpv6 != null ? 'https://[$bareIpv6]' : 'https://$token');
+    final uri = Uri.tryParse(parseTarget);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.fragment.isNotEmpty ||
+        uri.userInfo.isNotEmpty) {
       return null;
     }
+    if (uri.scheme.toLowerCase() != 'https') return null;
+    final rawHost = uri.host;
+    final unwrappedHost =
+        rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2
+        ? rawHost.substring(1, rawHost.length - 1)
+        : rawHost;
+    final canonicalV6 = normalizeIpv6Literal(unwrappedHost);
+    final canonicalV4 = canonicalV6 == null
+        ? parseIpv4Literal(unwrappedHost)?.address
+        : null;
+    final String normalizedHost;
+    if (canonicalV6 != null) {
+      normalizedHost = canonicalV6;
+    } else if (canonicalV4 != null) {
+      normalizedHost = canonicalV4;
+    } else if (isValidDnsHostname(unwrappedHost)) {
+      normalizedHost = unwrappedHost;
+    } else {
+      return null;
+    }
+    final authorityHost = canonicalV6 != null
+        ? '[$normalizedHost]'
+        : normalizedHost;
     final hasExplicitTarget =
-        hasScheme ||
-        token.contains('/') ||
-        token.contains('?') ||
-        token.contains(':');
-    final authority = uri.hasPort ? '$host:${uri.port}' : host;
+        hasScheme || token.contains('/') || token.contains('?') || uri.hasPort;
+    final authority = uri.hasPort
+        ? '$authorityHost:${uri.port}'
+        : authorityHost;
     final path = uri.path.isEmpty
         ? (hasExplicitTarget ? '/' : _dohPath)
         : uri.path;
     final query = uri.hasQuery ? '?${uri.query}' : '';
     if (hasScheme) return 'https://$authority$path$query';
     if (hasExplicitTarget) return '$authority$path$query';
-    return host;
+    return normalizedHost;
   }
 
   static String normalizeDnsServerForProtocol(
@@ -1004,7 +1130,7 @@ class Profile {
     if (protocol == DnsProtocol.dnsOverHttps) {
       return _normalizedDoHEndpoint(token) ?? token;
     }
-    return token;
+    return canonicalizeIpLiteral(token) ?? token;
   }
 
   static String? invalidDnsServer(String text, DnsProtocol protocol) {
@@ -1013,12 +1139,7 @@ class Profile {
     if (protocol == DnsProtocol.dnsOverHttps) {
       return _normalizedDoHEndpoint(token) == null ? token : null;
     }
-    if (protocol.requiresHostname) {
-      return !isValidIpv4DnsServer(token) && isValidDnsHostname(token)
-          ? null
-          : token;
-    }
-    return isValidIpv4DnsServer(token) || isValidDnsHostname(token)
+    return isValidIpDnsServer(token) || isValidDnsHostname(token)
         ? null
         : token;
   }
@@ -1033,8 +1154,8 @@ class Profile {
     final t = l10n ?? AppL10n.current;
     final requirement = switch (protocol) {
       DnsProtocol.dnsOverTcp ||
-      DnsProtocol.dnsOverUdp => t.dnsRequirementHostnameOrIpv4,
-      DnsProtocol.dnsOverTls => t.dnsRequirementHostname,
+      DnsProtocol.dnsOverUdp ||
+      DnsProtocol.dnsOverTls => t.dnsRequirementHostnameOrIp,
       DnsProtocol.dnsOverHttps => t.dnsRequirementHostnameOrHttpsUrl,
     };
     return t.dnsValidationError(label, requirement);
@@ -1102,6 +1223,7 @@ class Profile {
     if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': true,
     if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
       'l2tpv3Mode': l2tpv3Mode.jsonValue,
+    if (disableIpv6) 'disableIpv6': true,
   };
 
   static Profile? tryFromJson(Object? raw) {
@@ -1127,7 +1249,8 @@ class Profile {
         dns2Protocol is! String) {
       return null;
     }
-    if (id.isEmpty || server.isEmpty) return null;
+    final normalizedServer = normalizeServer(server);
+    if (id.isEmpty || normalizedServer.isEmpty) return null;
     int? mtu;
     final mtuRaw = m['mtu'];
     final parsedDns1Protocol = DnsProtocol.fromJson(dns1Protocol);
@@ -1159,10 +1282,11 @@ class Profile {
     final l2tpv3Mode = protocol == TunnelProtocol.l2tpv3
         ? L2tpv3Mode.fromJson(m['l2tpv3Mode'])
         : L2tpv3Mode.udp1701;
+    final disableIpv6 = m['disableIpv6'] is bool && (m['disableIpv6'] as bool);
     return Profile(
       id: id,
       displayName: displayName,
-      server: server,
+      server: normalizedServer,
       user: user,
       protocol: protocol,
       pppAuth: pppAuth,
@@ -1180,6 +1304,7 @@ class Profile {
       subscriptionId: subscriptionId,
       forceUserspaceVpn: forceUserspaceVpn,
       l2tpv3Mode: l2tpv3Mode,
+      disableIpv6: disableIpv6,
     );
   }
 
@@ -1205,11 +1330,12 @@ class Profile {
         favorite == other.favorite &&
         subscriptionId == other.subscriptionId &&
         forceUserspaceVpn == other.forceUserspaceVpn &&
-        l2tpv3Mode == other.l2tpv3Mode;
+        l2tpv3Mode == other.l2tpv3Mode &&
+        disableIpv6 == other.disableIpv6;
   }
 
   @override
-  int get hashCode => Object.hash(
+  int get hashCode => Object.hashAll(<Object?>[
     id,
     displayName,
     server,
@@ -1230,5 +1356,6 @@ class Profile {
     subscriptionId,
     forceUserspaceVpn,
     l2tpv3Mode,
-  );
+    disableIpv6,
+  ]);
 }

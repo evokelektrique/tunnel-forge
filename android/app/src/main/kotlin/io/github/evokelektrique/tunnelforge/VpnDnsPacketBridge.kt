@@ -12,12 +12,13 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 internal class VpnDnsPacketBridge(
-    private val virtualDnsIpv4: String,
+    private val virtualDnsIpv4: String = TunnelVpnService.MANUAL_DNS_VIRTUAL_IPV4,
     private val exchangeClient: DnsExchangeClient,
     private val logger: (Int, String) -> Unit,
     private val nativeIo: VpnDnsNativeIo = VpnDnsNativeIo.Default,
     workerCount: Int = DEFAULT_WORKER_COUNT,
     queueCapacity: Int = DEFAULT_QUEUE_CAPACITY,
+    private val virtualDnsIpv6: String? = null,
 ) : Closeable {
     private val running = AtomicBoolean(false)
     private val executor =
@@ -85,20 +86,20 @@ internal class VpnDnsPacketBridge(
         } catch (_: RejectedExecutionException) {
             if (!running.get()) return
             logger(Log.WARN, "vpn dns query dropped: worker queue full")
-            buildServfailResponsePacket(packet, virtualDnsIpv4)?.let(::queueResponse)
+            buildServfailResponsePacket(packet, virtualDnsIpv4, virtualDnsIpv6)?.let(::queueResponse)
         }
     }
 
     private fun handleQueryPacket(packet: ByteArray) {
         val response =
             try {
-                buildResponsePacket(packet, virtualDnsIpv4, exchangeClient)
+                buildResponsePacket(packet, virtualDnsIpv4, exchangeClient, virtualDnsIpv6)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 null
             } catch (e: IOException) {
                 logger(Log.WARN, "vpn dns upstream error=${e.message}")
-                buildServfailResponsePacket(packet, virtualDnsIpv4)
+                buildServfailResponsePacket(packet, virtualDnsIpv4, virtualDnsIpv6)
             } catch (e: IllegalArgumentException) {
                 logger(Log.WARN, "vpn dns malformed query error=${e.message}")
                 null
@@ -130,15 +131,17 @@ internal class VpnDnsPacketBridge(
             queryPacket: ByteArray,
             virtualDnsIpv4: String,
             exchangeClient: DnsExchangeClient,
+            virtualDnsIpv6: String? = null,
         ): ByteArray {
             val parsed = parseQueryPacket(queryPacket)
             val responsePayload = exchangeClient.exchange(parsed.payload)
-            return buildUdpResponsePacket(parsed, virtualDnsIpv4, responsePayload)
+            return buildUdpResponsePacket(parsed, virtualDnsIpv4, virtualDnsIpv6, responsePayload)
         }
 
         internal fun buildServfailResponsePacket(
             queryPacket: ByteArray,
             virtualDnsIpv4: String,
+            virtualDnsIpv6: String? = null,
         ): ByteArray? {
             val parsed =
                 try {
@@ -147,40 +150,70 @@ internal class VpnDnsPacketBridge(
                     return null
                 }
             val responsePayload = buildServfailPayload(parsed.payload)
-            return buildUdpResponsePacket(parsed, virtualDnsIpv4, responsePayload)
+            return buildUdpResponsePacket(parsed, virtualDnsIpv4, virtualDnsIpv6, responsePayload)
         }
 
         private fun parseQueryPacket(packet: ByteArray): ParsedDnsQueryPacket {
-            val ipv4 = IpPacketParser.parseIpv4(packet)
-                ?: throw IllegalArgumentException("not IPv4")
-            val udp = IpPacketParser.parseUdp(packet, ipv4)
-                ?: throw IllegalArgumentException("not UDP")
-            if (udp.destinationPort != DNS_PORT) {
-                throw IllegalArgumentException("not DNS")
+            if (packet.isEmpty()) throw IllegalArgumentException("empty packet")
+            val version = (packet[0].toInt() ushr 4) and 0x0f
+            return when (version) {
+                4 -> {
+                    val ipv4 = IpPacketParser.parseIpv4(packet) ?: throw IllegalArgumentException("not IPv4")
+                    val udp = IpPacketParser.parseUdp(packet, ipv4) ?: throw IllegalArgumentException("not UDP")
+                    if (udp.destinationPort != DNS_PORT) throw IllegalArgumentException("not DNS")
+                    val end = udp.payloadOffset + udp.payloadLength
+                    if (end > packet.size) throw IllegalArgumentException("truncated UDP payload")
+                    ParsedDnsQueryPacket(
+                        isIpv6 = false,
+                        sourceIp = ipv4.sourceIp,
+                        destinationIp = ipv4.destinationIp,
+                        sourcePort = udp.sourcePort,
+                        payload = packet.copyOfRange(udp.payloadOffset, end),
+                    )
+                }
+                6 -> {
+                    val ipv6 = IpPacketParser.parseIpv6(packet) ?: throw IllegalArgumentException("not IPv6")
+                    val udp = IpPacketParser.parseUdp(packet, ipv6) ?: throw IllegalArgumentException("not UDP")
+                    if (udp.destinationPort != DNS_PORT) throw IllegalArgumentException("not DNS")
+                    val end = udp.payloadOffset + udp.payloadLength
+                    if (end > packet.size) throw IllegalArgumentException("truncated UDP payload")
+                    ParsedDnsQueryPacket(
+                        isIpv6 = true,
+                        sourceIp = ipv6.sourceIp,
+                        destinationIp = ipv6.destinationIp,
+                        sourcePort = udp.sourcePort,
+                        payload = packet.copyOfRange(udp.payloadOffset, end),
+                    )
+                }
+                else -> throw IllegalArgumentException("unsupported IP version")
             }
-            val end = udp.payloadOffset + udp.payloadLength
-            if (end > packet.size) {
-                throw IllegalArgumentException("truncated UDP payload")
-            }
-            return ParsedDnsQueryPacket(
-                sourceIp = ipv4.sourceIp,
-                sourcePort = udp.sourcePort,
-                payload = packet.copyOfRange(udp.payloadOffset, end),
-            )
         }
 
         private fun buildUdpResponsePacket(
             query: ParsedDnsQueryPacket,
             virtualDnsIpv4: String,
+            virtualDnsIpv6: String?,
             responsePayload: ByteArray,
         ): ByteArray =
-            UdpPacketBuilder.buildIpv4UdpPacket(
-                sourceIp = virtualDnsIpv4,
-                destinationIp = query.sourceIp,
-                sourcePort = DNS_PORT,
-                destinationPort = query.sourcePort,
-                payload = responsePayload,
-            )
+            if (query.isIpv6) {
+                val src6 = virtualDnsIpv6?.takeIf { it.isNotBlank() } ?: query.destinationIp
+                UdpPacketBuilder.buildIpv6UdpPacket(
+                    sourceIp = src6,
+                    destinationIp = query.sourceIp,
+                    sourcePort = DNS_PORT,
+                    destinationPort = query.sourcePort,
+                    payload = responsePayload,
+                )
+            } else {
+                val src4 = virtualDnsIpv4.takeIf { it.isNotBlank() } ?: query.destinationIp
+                UdpPacketBuilder.buildIpv4UdpPacket(
+                    sourceIp = src4,
+                    destinationIp = query.sourceIp,
+                    sourcePort = DNS_PORT,
+                    destinationPort = query.sourcePort,
+                    payload = responsePayload,
+                )
+            }
 
         private fun buildServfailPayload(queryPayload: ByteArray): ByteArray {
             if (queryPayload.size < DNS_HEADER_LEN) return byteArrayOf()
@@ -251,7 +284,9 @@ private class NamedThreadFactory(
 }
 
 private data class ParsedDnsQueryPacket(
+    val isIpv6: Boolean,
     val sourceIp: String,
+    val destinationIp: String,
     val sourcePort: Int,
     val payload: ByteArray,
 )

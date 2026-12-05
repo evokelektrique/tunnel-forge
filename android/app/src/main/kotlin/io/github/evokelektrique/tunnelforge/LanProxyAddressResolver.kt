@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.Collections
 
@@ -16,6 +17,7 @@ data class ProxyExposureInfo(
     val lanRequested: Boolean,
     val lanActive: Boolean,
     val warning: String? = null,
+    val lanIpv6Address: String? = null,
 ) {
     fun displayAddresses(): List<String> {
         val addresses = linkedSetOf<String>()
@@ -23,6 +25,9 @@ data class ProxyExposureInfo(
             addresses += LOOPBACK
         }
         addresses += displayAddress
+        if (lanActive && !lanIpv6Address.isNullOrBlank()) {
+            addresses += lanIpv6Address
+        }
         return addresses.toList()
     }
 
@@ -30,26 +35,34 @@ data class ProxyExposureInfo(
         val hosts = displayAddresses()
         val endpoints = mutableListOf<String>()
         if (httpEnabled) {
-            endpoints.add("HTTP ${hosts.joinToString(", ") { "$it:$httpPort" }}")
+            endpoints.add("HTTP ${hosts.joinToString(", ") { formatHostPort(it, httpPort) }}")
         }
         if (socksEnabled) {
-            endpoints.add("SOCKS5 ${hosts.joinToString(", ") { "$it:$socksPort" }}")
+            endpoints.add("SOCKS5 ${hosts.joinToString(", ") { formatHostPort(it, socksPort) }}")
         }
         val separator = if (hosts.size > 1) "; " else ", "
         return endpoints.joinToString(separator)
     }
 
+    private fun formatHostPort(host: String, port: Int): String =
+        if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
+
     fun listenerBindAddresses(): List<String> {
         val addresses = linkedSetOf<String>()
-        if (lanActive && bindAddress != LOOPBACK) {
-            addresses += LOOPBACK
+        addresses += LOOPBACK
+        addresses += LOOPBACK_IPV6
+        if (lanActive && bindAddress != LOOPBACK && bindAddress != LOOPBACK_IPV6) {
+            addresses += bindAddress
         }
-        addresses += bindAddress
+        if (lanActive && !lanIpv6Address.isNullOrBlank()) {
+            addresses += lanIpv6Address
+        }
         return addresses.toList()
     }
 
     companion object {
         internal const val LOOPBACK = "127.0.0.1"
+        internal const val LOOPBACK_IPV6 = "::1"
 
         fun inactive(
             httpPort: Int = 0,
@@ -119,7 +132,7 @@ internal object ProxyExposurePlanner {
                 lanRequested = false,
             )
         }
-        val chosen =
+        val shareable =
             candidates
                 .asSequence()
                 .filter(::isShareable)
@@ -131,21 +144,27 @@ internal object ProxyExposurePlanner {
                         { it.interfaceName },
                         { it.address },
                     ),
-                ).firstOrNull()
-                ?: return ProxyExposureInfo.loopback(
-                    httpPort = httpPort,
-                    socksPort = socksPort,
-                    lanRequested = true,
-                    warning = LAN_UNAVAILABLE_WARNING,
-                )
+                ).toList()
+        val chosenV4 = shareable.firstOrNull { !it.address.contains(':') }
+        val chosenV6 = shareable.firstOrNull { it.address.contains(':') }
+        val primary = chosenV4 ?: chosenV6
+            ?: return ProxyExposureInfo.loopback(
+                httpPort = httpPort,
+                socksPort = socksPort,
+                lanRequested = true,
+                warning = LAN_UNAVAILABLE_WARNING,
+            )
+        val normalizedPrimary = primary.address.toIpLiteralOrNull() ?: primary.address
+        val normalizedLanV6 = chosenV6?.address?.let { it.toIpv6LiteralOrNull() ?: it }
         return ProxyExposureInfo(
             active = true,
-            bindAddress = chosen.address,
-            displayAddress = chosen.address,
+            bindAddress = normalizedPrimary,
+            displayAddress = normalizedPrimary,
             httpPort = httpPort,
             socksPort = socksPort,
             lanRequested = true,
             lanActive = true,
+            lanIpv6Address = normalizedLanV6,
         )
     }
 
@@ -206,9 +225,17 @@ class LanProxyAddressResolver(
                         }
                     metadata.isActive = metadata.isActive || interfaceName == activeInterface
                     for (linkAddress in linkProperties.linkAddresses) {
-                        val address = linkAddress.address as? Inet4Address ?: continue
-                        if (!address.isUsableProxyLanAddress()) continue
-                        metadata.addresses.add(address.hostAddress ?: continue)
+                        when (val address = linkAddress.address) {
+                            is Inet4Address -> {
+                                if (!address.isUsableProxyLanAddress()) continue
+                                metadata.addresses.add(address.hostAddress ?: continue)
+                            }
+                            is Inet6Address -> {
+                                if (!address.isUsableProxyLanIpv6Address()) continue
+                                val clean = address.address.toRfc5952Ipv6Literal()
+                                metadata.addresses.add(clean)
+                            }
+                        }
                     }
                 }
             }
@@ -231,7 +258,7 @@ class LanProxyAddressResolver(
                     address = address,
                     transport = metadata.transport,
                     isActive = metadata.isActive,
-                    isPrivateAddress = isPrivateIpv4(address),
+                    isPrivateAddress = isPrivateLanIp(address),
                 )
             }
         }
@@ -254,17 +281,33 @@ class LanProxyAddressResolver(
                 metadataByInterface[interfaceName]?.transport
                     ?: resolveTransport(interfaceName, capabilities = null)
             for (inetAddress in Collections.list(networkInterface.inetAddresses)) {
-                val ipv4 = inetAddress as? Inet4Address ?: continue
-                if (!ipv4.isUsableProxyLanAddress()) continue
-                addCandidate(
-                    out = out,
-                    seen = seen,
-                    interfaceName = interfaceName,
-                    address = ipv4.hostAddress ?: continue,
-                    transport = transport,
-                    isActive = interfaceName == activeInterface,
-                    isPrivateAddress = ipv4.isSiteLocalAddress,
-                )
+                when (inetAddress) {
+                    is Inet4Address -> {
+                        if (!inetAddress.isUsableProxyLanAddress()) continue
+                        addCandidate(
+                            out = out,
+                            seen = seen,
+                            interfaceName = interfaceName,
+                            address = inetAddress.hostAddress ?: continue,
+                            transport = transport,
+                            isActive = interfaceName == activeInterface,
+                            isPrivateAddress = inetAddress.isSiteLocalAddress,
+                        )
+                    }
+                    is Inet6Address -> {
+                        if (!inetAddress.isUsableProxyLanIpv6Address()) continue
+                        val clean = inetAddress.address.toRfc5952Ipv6Literal()
+                        addCandidate(
+                            out = out,
+                            seen = seen,
+                            interfaceName = interfaceName,
+                            address = clean,
+                            transport = transport,
+                            isActive = interfaceName == activeInterface,
+                            isPrivateAddress = inetAddress.isUlaIpv6(),
+                        )
+                    }
+                }
             }
         }
         return out
@@ -322,6 +365,22 @@ private fun resolveTransport(
 
 private fun Inet4Address.isUsableProxyLanAddress(): Boolean =
     !isAnyLocalAddress && !isLoopbackAddress && !isLinkLocalAddress
+
+private fun Inet6Address.isUsableProxyLanIpv6Address(): Boolean =
+    !isAnyLocalAddress && !isLoopbackAddress && !isLinkLocalAddress && !isMulticastAddress
+
+private fun Inet6Address.isUlaIpv6(): Boolean {
+    val bytes = address
+    return bytes.size == 16 && (bytes[0].toInt() and 0xfe) == 0xfc
+}
+
+private fun isPrivateLanIp(address: String): Boolean {
+    if (address.contains(':')) {
+        val bytes = address.toIpv6BytesOrNull() ?: return false
+        return (bytes[0].toInt() and 0xfe) == 0xfc
+    }
+    return isPrivateIpv4(address)
+}
 
 private fun isPrivateIpv4(address: String): Boolean =
     address.startsWith("10.") ||

@@ -103,7 +103,7 @@ class GvisorProxyTransportTest {
         val cancelCalled = CountDownLatch(1)
         val backend =
             object : FakeGvisorTcpBackend(openResult = -7) {
-                override fun open(openId: Int, remoteIpv4: IntArray, port: Int, timeoutMs: Int): Int {
+                override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int {
                     openEntered.countDown()
                     assertTrue(cancelCalled.await(2, TimeUnit.SECONDS))
                     return -7
@@ -242,6 +242,44 @@ class GvisorProxyTransportTest {
         assertArrayEquals(intArrayOf(203, 0, 113, 77), backend.lastOpenIpv4)
     }
 
+    @Test
+    fun dialsIpv4FirstThenFallsBackToIpv6AndRespectsFamilyHint() {
+        val attempts = mutableListOf<Pair<Int, String>>()
+        val backend =
+            object : FakeGvisorTcpBackend(openResult = 11) {
+                override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int {
+                    val ip = java.net.InetAddress.getByAddress(remoteIp).hostAddress.orEmpty()
+                    attempts.add(af to (ip.toIpv6LiteralOrNull() ?: ip))
+                    return if (af == 4) -6 else 11
+                }
+            }
+        val transport =
+            GvisorProxyTransport(
+                tunneledCandidatesResolver = { _, family ->
+                    when (family) {
+                        ProxyIpFamily.IPV4 -> listOf(java.net.InetAddress.getByName("203.0.113.10"))
+                        ProxyIpFamily.IPV6 -> listOf(java.net.InetAddress.getByName("2001:db8::10"))
+                        ProxyIpFamily.AUTO ->
+                            listOf(
+                                java.net.InetAddress.getByName("203.0.113.10"),
+                                java.net.InetAddress.getByName("2001:db8::10"),
+                            )
+                    }
+                },
+                backend = backend,
+            )
+        val autoSession =
+            transport.openTcpSession(ProxyConnectRequest("dual.example", 443, "http-connect", ProxyIpFamily.AUTO))
+        autoSession.awaitConnected(1_000)
+        assertEquals(listOf(4 to "203.0.113.10", 6 to "2001:db8::10"), attempts)
+
+        attempts.clear()
+        val v6Session =
+            transport.openTcpSession(ProxyConnectRequest("dual.example", 443, "http-connect", ProxyIpFamily.IPV6))
+        v6Session.awaitConnected(1_000)
+        assertEquals(listOf(6 to "2001:db8::10"), attempts)
+    }
+
     private open class FakeGvisorTcpBackend(
         private val openResult: Int,
         private val readResult: ByteArray? = null,
@@ -251,8 +289,13 @@ class GvisorProxyTransportTest {
         val cancelCount = AtomicInteger(0)
         var lastOpenIpv4: IntArray = intArrayOf()
 
-        override fun open(openId: Int, remoteIpv4: IntArray, port: Int, timeoutMs: Int): Int {
-            lastOpenIpv4 = remoteIpv4
+        override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int {
+            lastOpenIpv4 =
+                if (af == 4 && remoteIp.size == 4) {
+                    IntArray(4) { i -> remoteIp[i].toInt() and 0xff }
+                } else {
+                    intArrayOf()
+                }
             return openResult
         }
 

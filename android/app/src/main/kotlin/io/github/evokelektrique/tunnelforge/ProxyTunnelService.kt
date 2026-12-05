@@ -152,6 +152,7 @@ class ProxyTunnelService : Service() {
                     } else {
                         VpnContract.L2TPV3_MODE_UDP1701
                     }
+                val disableIpv6 = intent.getBooleanExtra(EXTRA_DISABLE_IPV6, false)
                 val dnsAutomatic = intent.getBooleanExtra(EXTRA_DNS_AUTOMATIC, true)
                 val dnsServers = TunnelVpnService.manualDnsServersFromIntent(intent)
                 val profileName = intent.getStringExtra(EXTRA_PROFILE_NAME)?.trim().orEmpty()
@@ -225,6 +226,7 @@ class ProxyTunnelService : Service() {
                             multilink = multilink,
                             forceUserspaceVpn = forceUserspaceVpn,
                             l2tpv3Mode = l2tpv3Mode,
+                            disableIpv6 = disableIpv6,
                             dnsAutomatic = dnsAutomatic,
                             dnsServers = dnsServers,
                             profileName = profileName,
@@ -359,6 +361,7 @@ class ProxyTunnelService : Service() {
         multilink: String,
         forceUserspaceVpn: Boolean,
         l2tpv3Mode: String,
+        disableIpv6: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         profileName: String,
@@ -480,6 +483,7 @@ class ProxyTunnelService : Service() {
                         multilink = multilink,
                         forceUserspaceVpn = forceUserspaceVpn,
                         l2tpv3Mode = l2tpv3Mode,
+                        disableIpv6 = disableIpv6,
                         dnsAutomatic = dnsAutomatic,
                         dnsServers = dnsServers,
                         proxyConfig = proxyConfig,
@@ -613,6 +617,7 @@ class ProxyTunnelService : Service() {
         multilink: String,
         forceUserspaceVpn: Boolean,
         l2tpv3Mode: String,
+        disableIpv6: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         proxyConfig: ProxyRuntimeConfig,
@@ -642,7 +647,8 @@ class ProxyTunnelService : Service() {
             )
             L2tpRootPolicy.configureForAttempt(
                 nativeLibraryDir = applicationInfo.nativeLibraryDir,
-                bindInterface = monitor.activeInterfaceName().orEmpty(),
+                bindInterface = monitor.activeInterfaceName(forIpv6 = false).orEmpty(),
+                bindInterfaceV6 = monitor.activeInterfaceName(forIpv6 = true).orEmpty(),
                 protocol = protocol,
                 forceUserspaceVpn = forceUserspaceVpn,
                 l2tpv3Mode = l2tpv3Mode,
@@ -653,6 +659,11 @@ class ProxyTunnelService : Service() {
             val negotiatedPrimaryDns = IntArray(4)
             val negotiatedSecondaryDns = IntArray(4)
             val negotiatedMtu = IntArray(1)
+            val negotiatedIpFlags = IntArray(3)
+            val negotiatedClientIpv6 = ByteArray(16)
+            val negotiatedPrimaryDnsIpv6 = ByteArray(16)
+            val negotiatedSecondaryDnsIpv6 = ByteArray(16)
+            val negotiatedPeerIp = ByteArray(17)
             val negResult =
                 VpnBridge.nativeNegotiate(
                     server,
@@ -666,10 +677,16 @@ class ProxyTunnelService : Service() {
                     VpnContract.lcpExtensionsPolicyCode(lcpExtensions),
                     VpnContract.pppPolicyCode(swCompression),
                     VpnContract.pppPolicyCode(multilink),
+                    disableIpv6,
                     negotiatedClientIp,
                     negotiatedPrimaryDns,
                     negotiatedSecondaryDns,
                     negotiatedMtu,
+                    negotiatedIpFlags,
+                    negotiatedClientIpv6,
+                    negotiatedPrimaryDnsIpv6,
+                    negotiatedSecondaryDnsIpv6,
+                    negotiatedPeerIp,
                 )
             VpnTunnelEvents.emitEngineLog(Log.DEBUG, TAG, "${prefixAttempt(attemptId)}nativeNegotiate finished with exit code=$negResult")
             if (stopRequested) {
@@ -696,11 +713,46 @@ class ProxyTunnelService : Service() {
                 return ProxyAttemptOutcome(ProxyAttemptOutcomeKind.RECOVERABLE_DISCONNECT, detail, failure, exitCode = code)
             }
 
+            val effectiveMtu =
+                TunnelVpnService.sanitizeMtu(negotiatedMtu[0].takeIf { it > 0 } ?: (requestedMtu ?: DEFAULT_LINK_MTU))
+            val haveIpv4 = negotiatedIpFlags[0] != 0
+            val clientIpv6Str = TunnelVpnService.formatIpv6OrNull(negotiatedClientIpv6)
+            val prefixLen6 = negotiatedIpFlags[2].takeIf { it in 1..128 } ?: 64
+            val rawHaveIpv6 = negotiatedIpFlags[1] != 0 && clientIpv6Str != null
+            val haveIpv6 = rawHaveIpv6 && effectiveMtu >= 1280
+            if (rawHaveIpv6 && effectiveMtu < 1280) {
+                VpnTunnelEvents.emitEngineLog(
+                    Log.WARN,
+                    TAG,
+                    "${prefixAttempt(attemptId)}Skipping gVisor IPv6 because effectiveMtu=$effectiveMtu < 1280",
+                )
+            }
+            if (!haveIpv4 && !haveIpv6) {
+                return if (rawHaveIpv6 && effectiveMtu < 1280) {
+                    ProxyAttemptOutcome(
+                        ProxyAttemptOutcomeKind.FATAL_FAILURE,
+                        tunnelExitDetail(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL),
+                        exitCode = VpnBridge.EXIT_IPV6_MTU_TOO_SMALL,
+                    )
+                } else {
+                    ProxyAttemptOutcome(
+                        ProxyAttemptOutcomeKind.FATAL_FAILURE,
+                        "PPP negotiation did not provide IPv4 or IPv6.",
+                    )
+                }
+            }
+            currentTunnelIpStack = TunnelVpnService.computeTunnelIpStack(haveIpv4, haveIpv6)
+
             val effectiveDnsServers =
                 if (dnsAutomatic) {
-                    DnsConfigSupport.negotiatedServers(negotiatedPrimaryDns, negotiatedSecondaryDns)
+                    DnsConfigSupport.negotiatedServers(
+                        negotiatedPrimaryDns,
+                        negotiatedSecondaryDns,
+                        negotiatedPrimaryDnsIpv6,
+                        negotiatedSecondaryDnsIpv6,
+                    )
                 } else {
-                    DnsConfigSupport.resolveUpstreamServers(dnsServers)
+                    DnsConfigSupport.resolveUpstreamServers(dnsServers, disableIpv6 = disableIpv6)
                 }
             if (effectiveDnsServers.isEmpty()) {
                 val msg =
@@ -712,12 +764,11 @@ class ProxyTunnelService : Service() {
                 return ProxyAttemptOutcome(ProxyAttemptOutcomeKind.FATAL_FAILURE, msg)
             }
 
-            val effectiveMtu =
-                TunnelVpnService.sanitizeMtu(negotiatedMtu[0].takeIf { it > 0 } ?: (requestedMtu ?: DEFAULT_LINK_MTU))
+            val clientIpv4Str = if (haveIpv4) negotiatedClientIp.joinToString(".") else null
             VpnTunnelEvents.emitEngineLog(
                 Log.DEBUG,
                 TAG,
-                "${prefixAttempt(attemptId)}Negotiated tunnel clientIpv4=${negotiatedClientIp.joinToString(".")} negotiatedMtu=$effectiveMtu; awaiting native packet bridge",
+                "${prefixAttempt(attemptId)}Negotiated tunnel stack=$currentTunnelIpStack haveV4=$haveIpv4 clientIpv4=${clientIpv4Str ?: "none"} haveV6=$haveIpv6 prefix6=$prefixLen6 negotiatedMtu=$effectiveMtu; awaiting native packet bridge",
             )
             if (!hasEverConnected) {
                 currentTunnelState = VpnContract.TUNNEL_CONNECTING
@@ -770,7 +821,15 @@ class ProxyTunnelService : Service() {
                 }
             }
 
-            val gvisorStartResult = VpnBridge.nativeGvisorStart(negotiatedClientIp, effectiveMtu)
+            val gvisorStartResult =
+                VpnBridge.nativeGvisorStart(
+                    if (haveIpv4) negotiatedClientIp else null,
+                    haveIpv4,
+                    if (haveIpv6) negotiatedClientIpv6 else null,
+                    prefixLen6,
+                    haveIpv6,
+                    effectiveMtu,
+                )
             if (gvisorStartResult != 0) {
                 return ProxyAttemptOutcome(
                     ProxyAttemptOutcomeKind.FATAL_FAILURE,
@@ -787,12 +846,19 @@ class ProxyTunnelService : Service() {
                 )
             }
             localPacketBridge = packetBridge
-            val udpDnsServers = effectiveDnsServers.filter { it.protocol == DnsProtocol.dnsOverUdp }
+            val udpDnsServers =
+                effectiveDnsServers.filter { server ->
+                    server.protocol == DnsProtocol.dnsOverUdp &&
+                        server.ipCandidates.any { ip ->
+                            val isV6 = ip.toIpv6LiteralOrNull() != null
+                            (isV6 && haveIpv6) || (!isV6 && haveIpv4)
+                        }
+                }
             val dnsResolver =
                 if (udpDnsServers.isNotEmpty()) {
                     TunneledDnsResolver(
                         bridge = packetBridge,
-                        clientIpv4 = negotiatedClientIp.joinToString("."),
+                        clientIpv4 = clientIpv4Str,
                         dnsServers = udpDnsServers,
                         openTunneledSocket = {
                             throw java.io.IOException("Only DNS-over-UDP is supported in proxy-only gVisor resolver.")
@@ -800,12 +866,15 @@ class ProxyTunnelService : Service() {
                         logger = { level, message ->
                             VpnTunnelEvents.emitEngineLog(level, TAG, "${prefixAttempt(attemptId)}$message")
                         },
+                        clientIpv6 = clientIpv6Str,
+                        hasIpv4 = haveIpv4,
+                        hasIpv6 = haveIpv6,
                     )
                 } else {
                     VpnTunnelEvents.emitEngineLog(
                         Log.WARN,
                         TAG,
-                        "${prefixAttempt(attemptId)}No UDP DNS server available for tunneled proxy hostname resolution; hostname targets will fail closed instead of using Android DNS",
+                        "${prefixAttempt(attemptId)}No family-compatible UDP DNS server available for stack=$currentTunnelIpStack; hostname targets will fail closed instead of using Android DNS",
                     )
                     null
                 }
@@ -813,11 +882,13 @@ class ProxyTunnelService : Service() {
             localGvisorInboundThread = startGvisorInboundPump(attemptId, loopThread, dnsResolver)
             val transport =
                 GvisorProxyTransport(
-                    tunneledResolver = dnsResolver?.let { resolver -> { host -> resolver.resolve(host) } },
+                    tunneledCandidatesResolver = dnsResolver?.let { resolver -> { host, family -> resolver.resolveCandidates(host, family) } },
                     requireTunneledDns = true,
                     logger = { level, message ->
                         VpnTunnelEvents.emitEngineLog(level, TAG, "${prefixAttempt(attemptId)}$message")
                     },
+                    allowIpv4 = haveIpv4,
+                    allowIpv6 = haveIpv6,
                 )
             val exposure =
                 LanProxyAddressResolver(this).resolve(
@@ -898,7 +969,7 @@ class ProxyTunnelService : Service() {
                 if (portSelection.differsFrom(proxyConfig.httpPort, proxyConfig.socksPort)) {
                     "Proxy ports changed: ${runtime.endpointSummary()}"
                 } else {
-                    "gVisor TCP stack active. ${runtime.endpointSummary()}. Hostnames resolve before tunneled connect; IPv6 destinations are still unsupported."
+                    "gVisor TCP stack active. ${runtime.endpointSummary()}. Hostnames resolve via tunneled DNS before connect."
                 }
             currentTunnelDetail = connectedDetail
             updateForegroundNotification(runtime.endpointSummary())
@@ -1171,16 +1242,49 @@ class ProxyTunnelService : Service() {
         }
 
     private fun handleDnsInboundPacket(dnsResolver: TunneledDnsResolver, packet: ByteArray): Boolean {
-        val ipv4 = IpPacketParser.parseIpv4(packet) ?: return false
-        if (ipv4.protocol != IpPacketParser.IP_PROTOCOL_UDP) return false
-        val udp = IpPacketParser.parseUdp(packet, ipv4) ?: return false
-        return dnsResolver.handleInboundPacket(ipv4, udp, packet)
+        if (packet.isEmpty()) return false
+        return when ((packet[0].toInt() ushr 4) and 0x0f) {
+            4 -> {
+                val ipv4 = IpPacketParser.parseIpv4(packet) ?: return false
+                if (ipv4.protocol != IpPacketParser.IP_PROTOCOL_UDP) return false
+                val udp = IpPacketParser.parseUdp(packet, ipv4) ?: return false
+                dnsResolver.handleInboundPacket(ipv4, udp, packet)
+            }
+            6 -> {
+                val ipv6 = IpPacketParser.parseIpv6(packet) ?: return false
+                if (ipv6.protocol != IpPacketParser.IP_PROTOCOL_UDP) return false
+                val udp = IpPacketParser.parseUdp(packet, ipv6) ?: return false
+                dnsResolver.handleInboundPacket(ipv6, udp, packet)
+            }
+            else -> false
+        }
     }
 
     private fun logGvisorPacketEvent(attemptId: String, direction: String, packet: ByteArray) {
+        if (packet.isEmpty()) return
+        val version = (packet[0].toInt() ushr 4) and 0x0f
+        if (version == 6) {
+            val ipv6 = IpPacketParser.parseIpv6(packet)
+            if (ipv6 == null) {
+                VpnTunnelEvents.emitEngineLog(
+                    Log.WARN,
+                    TAG,
+                    "${prefixAttempt(attemptId)}gVisor packet $direction malformed-ipv6 len=${packet.size}",
+                )
+                return
+            }
+            if (ipv6.protocol == IpPacketParser.IP_PROTOCOL_TCP && IpPacketParser.parseTcp(packet, ipv6) == null) {
+                VpnTunnelEvents.emitEngineLog(
+                    Log.WARN,
+                    TAG,
+                    "${prefixAttempt(attemptId)}gVisor packet $direction malformed-tcp6 ipTotal=${ipv6.totalLength} packetLen=${packet.size}",
+                )
+            }
+            return
+        }
         val ipv4 = IpPacketParser.parseIpv4(packet)
         if (ipv4 == null) {
-            if (packet.isNotEmpty() && ((packet[0].toInt() ushr 4) and 0x0f) == 4) {
+            if (version == 4) {
                 VpnTunnelEvents.emitEngineLog(
                     Log.WARN,
                     TAG,
@@ -1222,9 +1326,12 @@ class ProxyTunnelService : Service() {
         return matches
     }
 
+    @Volatile
+    private var currentTunnelIpStack: String = VpnContract.IP_STACK_UNKNOWN
+
     private fun emitAttemptState(attemptId: String, state: String, detail: String): Boolean {
         if (!shouldHandleAttempt(attemptId, "state:$state")) return false
-        VpnTunnelEvents.emit(state, detail, attemptId)
+        VpnTunnelEvents.emit(state, detail, attemptId, tunnelIpStack = currentTunnelIpStack)
         return true
     }
 
@@ -1236,7 +1343,8 @@ class ProxyTunnelService : Service() {
 
     private fun emitTerminalState(state: String, detail: String, attemptId: String, failure: Map<String, Any>? = null) {
         if (!terminalEventEmitted.compareAndSet(false, true)) return
-        VpnTunnelEvents.emit(state, detail, attemptId, failure)
+        currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+        VpnTunnelEvents.emit(state, detail, attemptId, failure, tunnelIpStack = VpnContract.IP_STACK_UNKNOWN)
     }
 
     private fun buildNotification(text: String): Notification {
@@ -1340,6 +1448,9 @@ class ProxyTunnelService : Service() {
             17 -> "The VPN server did not accept the selected PPP authentication method."
             18 -> "Software compression negotiation failed."
             19 -> "Multi-link PPP negotiation failed."
+            20 -> "IPv6 VPN server requires IPsec NAT-T (UDP/4500)."
+            21 -> "PPTP does not support IPv6-only servers."
+            22 -> "IPv6 requires an effective tunnel MTU of at least 1280."
             else -> "Tunnel engine exited with code $code"
         }
 
@@ -1360,6 +1471,7 @@ class ProxyTunnelService : Service() {
         const val EXTRA_MULTILINK = "multilink"
         const val EXTRA_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
         const val EXTRA_L2TPV3_MODE = "l2tpv3Mode"
+        const val EXTRA_DISABLE_IPV6 = "disableIpv6"
         const val EXTRA_DNS_AUTOMATIC = "dnsAutomatic"
         const val EXTRA_DNS_SERVER_1_HOST = TunnelVpnService.EXTRA_DNS_SERVER_1_HOST
         const val EXTRA_DNS_SERVER_1_PROTOCOL = TunnelVpnService.EXTRA_DNS_SERVER_1_PROTOCOL
@@ -1474,6 +1586,7 @@ class ProxyTunnelService : Service() {
                 detail = detail,
                 attemptId = attemptId,
                 connectionMode = VpnContract.MODE_PROXY_ONLY,
+                tunnelIpStack = svc.currentTunnelIpStack,
                 proxyExposure = exposure,
             )
         }

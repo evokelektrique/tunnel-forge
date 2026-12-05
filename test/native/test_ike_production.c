@@ -4,35 +4,39 @@ void l2tp_root_init(l2tp_root_t *r) {
   if (r != NULL)
     memset(r, 0, sizeof(*r));
 }
-int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface) {
+int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface,
+                    const char *bind_iface_v6) {
   (void)r;
   (void)helper_path;
   (void)protect_vpn;
   (void)bind_iface;
+  (void)bind_iface_v6;
   return TUNNEL_EXIT_ROOT_UNAVAILABLE;
 }
 void l2tp_root_stop(l2tp_root_t *r) { (void)r; }
 void esp_keys_cleanup(esp_keys_t *k) { (void)k; }
-int l2tp_root_open_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint16_t bind_local_port,
-                       int allow_ephemeral_fallback, uint8_t local_ipv4_out[4], uint16_t *local_port_be_out,
-                       int *out_errno) {
+int l2tp_root_open_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                       uint16_t bind_local_port, int allow_ephemeral_fallback, uint8_t local_ip_out[16],
+                       uint16_t *local_port_be_out, int *out_errno) {
   (void)r;
-  (void)peer_ipv4;
+  (void)family;
+  (void)peer_ip;
   (void)remote_port;
   (void)bind_local_port;
   (void)allow_ephemeral_fallback;
-  (void)local_ipv4_out;
+  (void)local_ip_out;
   (void)local_port_be_out;
   if (out_errno != NULL)
     *out_errno = ENOSYS;
   return -1;
 }
-int l2tp_root_connect_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint8_t local_ipv4_out[4],
-                          uint16_t *local_port_be_out, int *out_errno) {
+int l2tp_root_connect_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                          uint8_t local_ip_out[16], uint16_t *local_port_be_out, int *out_errno) {
   (void)r;
-  (void)peer_ipv4;
+  (void)family;
+  (void)peer_ip;
   (void)remote_port;
-  (void)local_ipv4_out;
+  (void)local_ip_out;
   (void)local_port_be_out;
   if (out_errno != NULL)
     *out_errno = ENOSYS;
@@ -71,19 +75,21 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
   return -1;
 }
 void l2tp_root_xfrm_delete(l2tp_root_t *r) { (void)r; }
-int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
-                             int *out_errno) {
+int l2tp_root_open_raw_proto(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint8_t ip_proto,
+                             uint8_t local_ip_out[16], int *out_errno) {
   (void)r;
-  (void)peer_ipv4;
+  (void)family;
+  (void)peer_ip;
   (void)ip_proto;
-  (void)local_ipv4_out;
+  (void)local_ip_out;
   if (out_errno != NULL)
     *out_errno = ENOSYS;
   return -1;
 }
-int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno) {
+int l2tp_root_open_raw_esp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], int *out_errno) {
   (void)r;
-  (void)peer_ipv4;
+  (void)family;
+  (void)peer_ip;
   if (out_errno != NULL)
     *out_errno = ENOSYS;
   return -1;
@@ -225,7 +231,7 @@ int main(void) {
   int fd1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   assert(fd1 >= 0);
   ike_disable_ipv4_pmtud(fd1);
-  ike_try_bind_local_port(fd1, 0);
+  ike_try_bind_local_port(fd1, AF_INET, 0);
 
   struct sockaddr_storage lss;
   socklen_t lsl = sizeof(lss);
@@ -236,21 +242,47 @@ int main(void) {
 
   int fd2 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   assert(fd2 >= 0);
-  ike_try_bind_local_port(fd2, bound_port);
+  ike_try_bind_local_port(fd2, AF_INET, bound_port);
   close(fd2);
   close(fd1);
 
   struct sockaddr_storage resolved;
   socklen_t resolved_len = sizeof(resolved);
-  assert(resolve_udp("127.0.0.1", IKE_PORT, &resolved, &resolved_len) == 0);
+  assert(resolve_udp("127.0.0.1", IKE_PORT, 0, &resolved, &resolved_len) == 0);
   assert(resolved.ss_family == AF_INET);
   assert(ntohs(((struct sockaddr_in *)&resolved)->sin_port) == IKE_PORT);
 
-  struct sockaddr_storage resolved_list[4];
-  socklen_t resolved_lens[4] = {0};
+  struct sockaddr_storage resolved_list[8];
+  socklen_t resolved_lens[8] = {0};
   size_t resolved_count = 0u;
-  assert(resolve_udp_candidates("127.0.0.1", IKE_PORT, resolved_list, resolved_lens, 4u, &resolved_count) == 0);
+  assert(resolve_udp_candidates("127.0.0.1", IKE_PORT, 0, resolved_list, resolved_lens, 8u, &resolved_count) == 0);
   assert(resolved_count == 1u);
+
+  /* Bracketed IPv6 literal resolves when IPv6 is enabled and fails when disable_ipv6=1. */
+  assert(resolve_udp_candidates("[::1]", IKE_PORT, 0, resolved_list, resolved_lens, 8u, &resolved_count) == 0);
+  assert(resolved_count == 1u && resolved_list[0].ss_family == AF_INET6);
+  assert(resolve_udp_candidates("[::1]", IKE_PORT, 1, resolved_list, resolved_lens, 8u, &resolved_count) != 0);
+
+  /* build_p2_esp_sa proposes ENCAPSULATION_MODE=2 when !use4500 and 4 when use4500. */
+  uint8_t p2_raw[128], p2_natt[128];
+  size_t p2_raw_len = build_p2_esp_sa(p2_raw, sizeof(p2_raw), 0x11223344u, 0);
+  size_t p2_natt_len = build_p2_esp_sa(p2_natt, sizeof(p2_natt), 0x11223344u, 1);
+  assert(p2_raw_len > 40u && p2_raw_len == p2_natt_len);
+  /* Transform 1 ENCAPSULATION_MODE attribute sits at offset 28..31, Transform 2 at 48..51. */
+  assert(p2_raw[28] == 0x80u && p2_raw[29] == 0x04u && p2_raw[31] == 0x02u);
+  assert(p2_natt[28] == 0x80u && p2_natt[29] == 0x04u && p2_natt[31] == 0x04u);
+  assert(p2_raw[48] == 0x80u && p2_raw[49] == 0x04u && p2_raw[51] == 0x02u);
+  assert(p2_natt[48] == 0x80u && p2_natt[49] == 0x04u && p2_natt[51] == 0x04u);
+
+  /* 34-byte IPv6 natd_hash_ip differs from 22-byte IPv4 natd_hash_ip and is deterministic. */
+  uint8_t natd_v4[20], natd_v6_a[20], natd_v6_b[20];
+  uint8_t rcookie[8] = {9, 10, 11, 12, 13, 14, 15, 16};
+  uint8_t v6_addr[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+  natd_hash_ip(icookie, rcookie, v6_addr, 4u, htons(500u), natd_v4);
+  natd_hash_ip(icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_a);
+  natd_hash_ip(icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_b);
+  assert(memcmp(natd_v6_a, natd_v6_b, 20u) == 0);
+  assert(memcmp(natd_v4, natd_v6_a, 20u) != 0);
 
   int open_err = 0;
   int fd_open = ike_open_udp_socket(&resolved, resolved_len, 0u, 1, "test-loopback", &open_err);
@@ -274,14 +306,21 @@ int main(void) {
   assert(isakmp_3des_decrypt(key, iv, oversized_ct, 264u, dec_buf, 256u, &dec_out_len, dec_iv_out) != 0);
   assert(dec_buf[256] == 0xA5);
 
-  /* ESP keymat derivation must succeed with debug keymat logging disabled by default. */
+  /* ESP keymat derivation must succeed for both IPv4 and IPv6 with debug keymat logging disabled. */
   esp_keys_t esp_out;
   memset(&esp_out, 0, sizeof(esp_out));
   uint8_t skd[20] = {1, 2, 3, 4};
   uint8_t ni[16] = {5}, nr[16] = {6};
-  uint8_t ip_us[4] = {192, 0, 2, 1}, ip_peer[4] = {192, 0, 2, 2};
+  uint8_t ip_us[16] = {192, 0, 2, 1}, ip_peer[16] = {192, 0, 2, 2};
   assert(ike_install_esp_keymat(&esp_out, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr, sizeof(nr),
-                                ESP_CIPHER_AES_CBC, 16u, ip_us, ip_peer) == 0);
+                                ESP_CIPHER_AES_CBC, 16u, AF_INET, ip_us, ip_peer) == 0);
+  assert(esp_out.ip_af == AF_INET);
+  uint8_t ip6_us[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2};
+  uint8_t ip6_peer[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+  assert(ike_install_esp_keymat(&esp_out, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr, sizeof(nr),
+                                ESP_CIPHER_AES_CBC, 16u, AF_INET6, ip6_us, ip6_peer) == 0);
+  assert(esp_out.ip_af == AF_INET6 && memcmp(esp_out.ip_src, ip6_us, 16u) == 0 &&
+         memcmp(esp_out.ip_dst, ip6_peer, 16u) == 0);
 #if defined(TUNNEL_FORGE_DEBUG_ESP_KEYMAT) && TUNNEL_FORGE_DEBUG_ESP_KEYMAT
 #error "TUNNEL_FORGE_DEBUG_ESP_KEYMAT must stay disabled in default builds"
 #endif

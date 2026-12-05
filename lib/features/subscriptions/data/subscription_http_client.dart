@@ -4,6 +4,7 @@ import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
@@ -66,6 +67,19 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
     final client = _clientFactory();
     client.connectionTimeout = connectTimeout;
     client.findProxy = (_) => _proxyDirectiveFor(route);
+    var isCurrentHopRedirect = false;
+    if (route.kind == SubscriptionRouteKind.direct) {
+      client.connectionFactory =
+          (Uri targetUri, String? proxyHost, int? proxyPort) {
+            return _openPinnedDirectConnection(
+              targetUri,
+              timeout: connectTimeout,
+              isRedirect: isCurrentHopRedirect,
+              initialIsPrivate: initialIsPrivate,
+              allowLoopback: !isCurrentHopRedirect && allowLoopback,
+            );
+          };
+    }
     if (route.kind == SubscriptionRouteKind.localHttpProxy) {
       configureLocalHttpProxyAuth(
         client,
@@ -80,6 +94,7 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
       var currentUri = uri;
       late HttpClientResponse response;
       for (var redirects = 0; ; redirects++) {
+        isCurrentHopRedirect = redirects > 0;
         final stepTimeout = remainingBudget();
         final connectStep = stepTimeout < connectTimeout
             ? stepTimeout
@@ -227,11 +242,14 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
       );
     }
 
-    final normalizedHost = host
-        .replaceFirst(RegExp(r'^\[(.*)\]$'), r'$1')
-        .split('%')
-        .first
-        .toLowerCase();
+    final rawCleanHost = host.replaceFirst(RegExp(r'^\[(.*)\]$'), r'$1');
+    if (rawCleanHost.contains('%')) {
+      throw const SubscriptionException(
+        'Blocked restricted subscription target address',
+        code: SubscriptionErrorCode.network,
+      );
+    }
+    final normalizedHost = rawCleanHost.toLowerCase();
     if (!allowInitialLoopback &&
         (normalizedHost == 'localhost' ||
             normalizedHost.endsWith('.localhost'))) {
@@ -241,7 +259,8 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
       );
     }
 
-    final parsedIp = InternetAddress.tryParse(normalizedHost);
+    final parsedIp =
+        parseIpv4Literal(normalizedHost) ?? parseIpv6Literal(normalizedHost);
     if (parsedIp != null) {
       _validateIpAddress(
         parsedIp,
@@ -269,90 +288,148 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
     }
   }
 
+  static Future<ConnectionTask<Socket>> _openPinnedDirectConnection(
+    Uri targetUri, {
+    required Duration timeout,
+    required bool isRedirect,
+    required bool initialIsPrivate,
+    required bool allowLoopback,
+  }) async {
+    final cleanHost = unwrapBracketedHost(targetUri.host);
+    if (cleanHost.contains('%') || cleanHost.isEmpty) {
+      throw const SubscriptionException(
+        'Blocked restricted subscription target address',
+        code: SubscriptionErrorCode.network,
+      );
+    }
+    final port = targetUri.hasPort
+        ? targetUri.port
+        : (targetUri.scheme.toLowerCase() == 'https' ? 443 : 80);
+    final literalIp =
+        parseIpv4Literal(cleanHost) ?? parseIpv6Literal(cleanHost);
+    final List<InternetAddress> candidates;
+    if (literalIp != null) {
+      _validateIpAddress(
+        literalIp,
+        isRedirect: isRedirect,
+        initialIsPrivate: initialIsPrivate,
+        allowLoopback: allowLoopback,
+      );
+      candidates = <InternetAddress>[literalIp];
+    } else {
+      final resolved = await InternetAddress.lookup(cleanHost);
+      if (resolved.isEmpty) {
+        throw SocketException('Failed host lookup: $cleanHost');
+      }
+      for (final addr in resolved) {
+        _validateIpAddress(
+          addr,
+          isRedirect: isRedirect,
+          initialIsPrivate: initialIsPrivate,
+          allowLoopback: allowLoopback,
+        );
+      }
+      candidates = <InternetAddress>[
+        ...resolved.where((a) => a.type == InternetAddressType.IPv4),
+        ...resolved.where((a) => a.type == InternetAddressType.IPv6),
+      ];
+    }
+
+    var cancelled = false;
+    Socket? activeSocket;
+    Future<Socket> dial() async {
+      Object? lastError;
+      final deadline = DateTime.now().add(timeout);
+      for (final addr in candidates) {
+        if (cancelled) {
+          throw const SocketException('Connection cancelled');
+        }
+        final remaining = deadline.difference(DateTime.now());
+        if (remaining <= Duration.zero) {
+          throw TimeoutException('Subscription connection timed out');
+        }
+        try {
+          final rawSocket = await Socket.connect(
+            addr,
+            port,
+            timeout: remaining,
+          );
+          if (cancelled) {
+            rawSocket.destroy();
+            throw const SocketException('Connection cancelled');
+          }
+          activeSocket = rawSocket;
+          if (targetUri.scheme.toLowerCase() == 'https') {
+            final tlsRemaining = deadline.difference(DateTime.now());
+            if (tlsRemaining <= Duration.zero) {
+              rawSocket.destroy();
+              throw TimeoutException('Subscription TLS handshake timed out');
+            }
+            final secure = await SecureSocket.secure(
+              rawSocket,
+              host: cleanHost,
+            ).timeout(tlsRemaining);
+            activeSocket = secure;
+            return secure;
+          }
+          return rawSocket;
+        } catch (error) {
+          lastError = error;
+          if (error is SubscriptionException) rethrow;
+        }
+      }
+      if (lastError != null) {
+        Error.throwWithStackTrace(lastError, StackTrace.current);
+      }
+      throw SocketException('Could not connect to $cleanHost:$port');
+    }
+
+    return ConnectionTask.fromSocket(dial(), () {
+      cancelled = true;
+      activeSocket?.destroy();
+    });
+  }
+
   static void _validateIpAddress(
     InternetAddress addr, {
     required bool isRedirect,
     required bool initialIsPrivate,
     required bool allowLoopback,
   }) {
-    final raw = addr.rawAddress;
-    final ipv4 = _extractIpv4Bytes(raw);
-    if (ipv4 != null) {
-      final b0 = ipv4[0];
-      final b1 = ipv4[1];
-      final isUnspecified =
-          b0 == 0 && ipv4[1] == 0 && ipv4[2] == 0 && ipv4[3] == 0;
-      final isLoopback = b0 == 127;
-      final isLinkLocal = b0 == 169 && b1 == 254;
-      final isPrivate =
-          b0 == 10 ||
-          (b0 == 172 && b1 >= 16 && b1 <= 31) ||
-          (b0 == 192 && b1 == 168);
-      if (isUnspecified || isLinkLocal || (isLoopback && !allowLoopback)) {
+    final classification = classifySsrfAddress(addr);
+    switch (classification) {
+      case SsrfAddressClass.publicUnicast:
+        return;
+      case SsrfAddressClass.loopback:
+        if (!allowLoopback) {
+          throw const SubscriptionException(
+            'Blocked restricted subscription target address',
+            code: SubscriptionErrorCode.network,
+          );
+        }
+        return;
+      case SsrfAddressClass.privateNetwork:
+        if (isRedirect && !initialIsPrivate) {
+          throw const SubscriptionException(
+            'Blocked redirect to private network address',
+            code: SubscriptionErrorCode.network,
+          );
+        }
+        return;
+      case SsrfAddressClass.alwaysBlocked:
         throw const SubscriptionException(
           'Blocked restricted subscription target address',
           code: SubscriptionErrorCode.network,
         );
-      }
-      if (isRedirect && isPrivate && !initialIsPrivate) {
-        throw const SubscriptionException(
-          'Blocked redirect to private network address',
-          code: SubscriptionErrorCode.network,
-        );
-      }
-      return;
-    }
-
-    final isZero = raw.every((b) => b == 0);
-    final isUla = raw.length == 16 && (raw[0] & 0xfe) == 0xfc;
-    if (isZero || addr.isLinkLocal || (addr.isLoopback && !allowLoopback)) {
-      throw const SubscriptionException(
-        'Blocked restricted subscription target address',
-        code: SubscriptionErrorCode.network,
-      );
-    }
-    if (isRedirect && isUla && !initialIsPrivate) {
-      throw const SubscriptionException(
-        'Blocked redirect to private network address',
-        code: SubscriptionErrorCode.network,
-      );
     }
   }
 
   static bool _isPrivateNetworkHost(String host) {
-    final clean = host
-        .trim()
-        .replaceFirst(RegExp(r'^\[(.*)\]$'), r'$1')
-        .split('%')
-        .first;
-    final addr = InternetAddress.tryParse(clean);
+    final clean = host.trim().replaceFirst(RegExp(r'^\[(.*)\]$'), r'$1');
+    if (clean.contains('%')) return false;
+    final addr = parseIpv4Literal(clean) ?? parseIpv6Literal(clean);
     if (addr == null) return false;
-    final ipv4 = _extractIpv4Bytes(addr.rawAddress);
-    if (ipv4 != null) {
-      final b0 = ipv4[0];
-      final b1 = ipv4[1];
-      return b0 == 10 ||
-          (b0 == 172 && b1 >= 16 && b1 <= 31) ||
-          (b0 == 192 && b1 == 168);
-    }
-    return addr.rawAddress.length == 16 && (addr.rawAddress[0] & 0xfe) == 0xfc;
-  }
-
-  static Uint8List? _extractIpv4Bytes(Uint8List raw) {
-    if (raw.length == 4) return raw;
-    if (raw.length == 16) {
-      var isMapped = true;
-      for (var i = 0; i < 10; i++) {
-        if (raw[i] != 0) {
-          isMapped = false;
-          break;
-        }
-      }
-      if (isMapped && raw[10] == 0xff && raw[11] == 0xff) {
-        return raw.sublist(12, 16);
-      }
-    }
-    return null;
+    return classifySsrfAddress(addr) == SsrfAddressClass.privateNetwork;
   }
 
   static String _proxyDirectiveFor(SubscriptionFetchRoute route) {
@@ -367,7 +444,7 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
             !ProxySettings.isAllowedPort(port)) {
           throw const SocketException('Invalid local HTTP proxy configuration');
         }
-        return 'PROXY $host:$port';
+        return 'PROXY ${formatHostPort(host, port)}';
       }(),
       SubscriptionRouteKind.defer => 'DIRECT',
     };

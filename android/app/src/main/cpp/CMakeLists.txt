@@ -24,6 +24,7 @@ add_library(
   packet_endpoint.c
   gvisor_bridge.c
   ipv4_dataplane.c
+  ipv6_dataplane.c
   nat_t_keepalive.c
   tunnel_liveness.c
   util.c
@@ -46,6 +47,7 @@ add_library(
   ppp_vj.c
   ppp_mp.c
   ppp_wire.c
+  ppp_ipv6_autoconfig.c
   ppp.c
 )
 

@@ -286,4 +286,79 @@ class TunnelVpnServiceTest {
         assertFalse(rootForcedUserspace.useRoot)
         assertEquals(Log.INFO, rootForcedUserspace.logLevel)
     }
+
+    @Test
+    fun computeTunnelIpStackAndBuilderDnsRespectAddressFamilies() {
+        assertEquals(
+            VpnContract.IP_STACK_IPV4_ONLY,
+            TunnelVpnService.computeTunnelIpStack(hasIpv4 = true, hasIpv6 = false),
+        )
+        assertEquals(
+            VpnContract.IP_STACK_DUAL_STACK,
+            TunnelVpnService.computeTunnelIpStack(hasIpv4 = true, hasIpv6 = true),
+        )
+        assertEquals(
+            VpnContract.IP_STACK_IPV6_ONLY,
+            TunnelVpnService.computeTunnelIpStack(hasIpv4 = false, hasIpv6 = true),
+        )
+        assertEquals(
+            VpnContract.IP_STACK_UNKNOWN,
+            TunnelVpnService.computeTunnelIpStack(hasIpv4 = false, hasIpv6 = false),
+        )
+
+        assertEquals(
+            listOf(TunnelVpnService.MANUAL_DNS_VIRTUAL_IPV4, TunnelVpnService.MANUAL_DNS_VIRTUAL_IPV6),
+            TunnelVpnService.tunDnsServersForBuilder(
+                dnsAutomatic = false,
+                automaticDnsServers = emptyList(),
+                hasIpv4 = true,
+                hasIpv6 = true,
+            ),
+        )
+        assertEquals(
+            listOf(TunnelVpnService.MANUAL_DNS_VIRTUAL_IPV6),
+            TunnelVpnService.tunDnsServersForBuilder(
+                dnsAutomatic = false,
+                automaticDnsServers = emptyList(),
+                hasIpv4 = false,
+                hasIpv6 = true,
+            ),
+        )
+        assertEquals(
+            emptyList<String>(),
+            TunnelVpnService.tunDnsServersForBuilder(
+                dnsAutomatic = true,
+                automaticDnsServers =
+                    listOf(
+                        ResolvedDnsServerConfig(
+                            host = "1.1.1.1",
+                            protocol = DnsProtocol.dnsOverUdp,
+                            resolvedIpv4 = "1.1.1.1",
+                        ),
+                    ),
+                hasIpv4 = false,
+                hasIpv6 = true,
+            ),
+        )
+    }
+
+    @Test
+    fun decodePackedPeerIpDecodesIpv4AndIpv6() {
+        val v4Packed = ByteArray(17)
+        v4Packed[0] = 4
+        v4Packed[1] = 203.toByte()
+        v4Packed[2] = 0
+        v4Packed[3] = 113
+        v4Packed[4] = 9
+        assertEquals("203.0.113.9", TunnelVpnService.decodePackedPeerIp(v4Packed)?.hostAddress)
+
+        val v6Packed = ByteArray(17)
+        v6Packed[0] = 6
+        v6Packed[1] = 0x20
+        v6Packed[2] = 0x01
+        v6Packed[3] = 0x0d
+        v6Packed[4] = 0xb8.toByte()
+        v6Packed[16] = 0x01
+        assertEquals("2001:db8::1", TunnelVpnService.decodePackedPeerIp(v6Packed)?.hostAddress?.toIpv6LiteralOrNull())
+    }
 }

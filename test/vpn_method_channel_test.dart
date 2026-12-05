@@ -400,7 +400,7 @@ void main() {
       String? seenAttemptId;
       String? seenFailureSummary;
       final client = VpnClient(
-        onTunnelState: (state, detail, attemptId, failure) {
+        onTunnelState: (state, detail, attemptId, failure, tunnelIpStack) {
           seenState = state;
           seenDetail = detail;
           seenAttemptId = attemptId;

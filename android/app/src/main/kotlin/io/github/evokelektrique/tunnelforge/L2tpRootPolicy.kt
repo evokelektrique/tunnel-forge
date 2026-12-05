@@ -49,6 +49,7 @@ internal object L2tpRootPolicy {
         l2tpv3Mode: String = VpnContract.L2TPV3_MODE_UDP1701,
         attemptPrefix: String,
         tag: String,
+        bindInterfaceV6: String = bindInterface,
     ) {
         if (VpnContract.normalizeProtocol(protocol) == VpnContract.PROTOCOL_PPTP) {
             val helperPath = File(nativeLibraryDir, TunnelVpnService.PPTP_GRE_HELPER_LIB_NAME).absolutePath
@@ -70,6 +71,6 @@ internal object L2tpRootPolicy {
             )
         }
         val helperPath = if (decision.useRoot) File(nativeLibraryDir, LIB_NAME).absolutePath else ""
-        VpnBridge.nativeSetL2tpRuntimeConfig(helperPath, bindInterface, decision.useRoot, v3IpEncap)
+        VpnBridge.nativeSetL2tpRuntimeConfig(helperPath, bindInterface, bindInterfaceV6, decision.useRoot, v3IpEncap)
     }
 }

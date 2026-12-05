@@ -424,22 +424,24 @@ class ProxyServerRuntime(
                     publicMessage = "Invalid CONNECT target.",
                     logDetail = "raw=${request.rawTarget}",
                 )
+        val isLoopbackPeer = client.inetAddress?.isLoopbackAddress == true
+        val familyHint =
+            if (isLoopbackPeer) {
+                when (request.headers.firstOrNull { it.name.equals("X-TF-IP-Family", ignoreCase = true) }?.value?.trim()?.lowercase()) {
+                    "ipv4" -> ProxyIpFamily.IPV4
+                    "ipv6" -> ProxyIpFamily.IPV6
+                    else -> ProxyIpFamily.AUTO
+                }
+            } else {
+                ProxyIpFamily.AUTO
+            }
         val connectRequest =
             ProxyConnectRequest(
                 host = target.first,
                 port = target.second,
                 protocol = "http-connect",
+                familyHint = familyHint,
             )
-        if (connectRequest.host.isUnsupportedIpv6Target()) {
-            throw HttpProxyRequestException(
-                protocol = "http-connect",
-                reason = "ipv6-unsupported",
-                statusCode = 501,
-                statusText = "Not Implemented",
-                publicMessage = IPV6_UNSUPPORTED_MESSAGE,
-                logDetail = "target=${connectRequest.host}:${connectRequest.port}",
-            )
-        }
         debug(
             "proxy request proto=http-connect method=${request.method} version=${request.version} target=${connectRequest.host}:${connectRequest.port} headers=${request.headers.namesForLog()} ${runtimeDiagnostics()}",
         )
@@ -510,16 +512,6 @@ class ProxyServerRuntime(
                 port = target.port,
                 protocol = if (target.secureUpstream) "https-proxy" else "http-proxy",
             )
-        if (connectRequest.host.isUnsupportedIpv6Target()) {
-            throw HttpProxyRequestException(
-                protocol = connectRequest.protocol,
-                reason = "ipv6-unsupported",
-                statusCode = 501,
-                statusText = "Not Implemented",
-                publicMessage = IPV6_UNSUPPORTED_MESSAGE,
-                logDetail = "target=${connectRequest.host}:${connectRequest.port}",
-            )
-        }
         val forwardedBytes = buildHttpForwardPrefix(request, target)
         var sessionId: Int? = null
         var upstream = existingUpstream?.takeIf { it.matches(target) && !it.closed.get() }
@@ -740,11 +732,6 @@ class ProxyServerRuntime(
             return
         }
         val request = ProxyConnectRequest(host = host, port = port, protocol = "socks5-connect")
-        if (request.host.isUnsupportedIpv6Target()) {
-            warn("proxy reject proto=socks5-connect reason=ipv6-unsupported target=${request.host}:${request.port}")
-            writeSocksReply(output, SOCKS_REPLY_HOST_UNREACHABLE)
-            return
-        }
         var sessionId: Int? = null
         var handshakeSucceeded = false
         try {
@@ -782,11 +769,6 @@ class ProxyServerRuntime(
         requestedPort: Int,
     ) {
         debug("SOCKS5 UDP ASSOCIATE request received: $requestedHost:$requestedPort")
-        if (requestedHost.isUnsupportedIpv6Target()) {
-            warn("proxy reject proto=socks5-udp reason=ipv6-unsupported target=$requestedHost:$requestedPort")
-            writeSocksReply(output, SOCKS_REPLY_HOST_UNREACHABLE)
-            return
-        }
         var sessionId: Int? = null
         var associationEstablished = false
         try {
@@ -905,7 +887,7 @@ class ProxyServerRuntime(
         requestedPort: Int,
     ): java.net.InetSocketAddress? {
         if (requestedPort == 0) return null
-        if (requestedHost == "0.0.0.0") {
+        if (requestedHost == "0.0.0.0" || requestedHost == "::" || requestedHost == "0:0:0:0:0:0:0:0") {
             return java.net.InetSocketAddress(client.inetAddress, requestedPort)
         }
         if (requestedHost.isMalformedIpv4LiteralCandidate()) {
@@ -1111,21 +1093,18 @@ class ProxyServerRuntime(
         bindAddress: InetAddress = InetAddress.getByName("0.0.0.0"),
         bindPort: Int = 0,
     ) {
-        val address = bindAddress.address.takeIf { it.size == 4 } ?: byteArrayOf(0, 0, 0, 0)
-        output.write(
-            byteArrayOf(
-                0x05,
-                status.toByte(),
-                0x00,
-                0x01,
-                address[0],
-                address[1],
-                address[2],
-                address[3],
-                ((bindPort ushr 8) and 0xff).toByte(),
-                (bindPort and 0xff).toByte(),
-            ),
-        )
+        val raw = bindAddress.address
+        val atyp = if (raw.size == 16) 0x04 else 0x01
+        val addrBytes = if (raw.size == 16 || raw.size == 4) raw else byteArrayOf(0, 0, 0, 0)
+        val packet = ByteArray(6 + addrBytes.size)
+        packet[0] = 0x05
+        packet[1] = status.toByte()
+        packet[2] = 0x00
+        packet[3] = atyp.toByte()
+        addrBytes.copyInto(packet, destinationOffset = 4)
+        packet[4 + addrBytes.size] = ((bindPort ushr 8) and 0xff).toByte()
+        packet[5 + addrBytes.size] = (bindPort and 0xff).toByte()
+        output.write(packet)
         output.flush()
     }
 
@@ -1161,7 +1140,12 @@ class ProxyServerRuntime(
                     cursor += hostLen
                     value
                 }
-                0x04 -> return null
+                0x04 -> {
+                    if (cursor + 16 > end) return null
+                    val value = packet.copyOfRange(cursor, cursor + 16).toIpv6Literal()
+                    cursor += 16
+                    value
+                }
                 else -> return null
             }
         if (cursor + 2 > end) return null
@@ -1176,14 +1160,15 @@ class ProxyServerRuntime(
     }
 
     private fun buildSocksUdpPacket(datagram: ProxyUdpDatagram): ByteArray? {
-        val address = datagram.host.toIpv4LiteralOrNull()?.split('.')?.map { it.toInt().toByte() } ?: return null
-        val header = ByteArray(10)
-        header[3] = 0x01
-        for (i in 0 until 4) {
-            header[4 + i] = address[i]
-        }
-        header[8] = ((datagram.port ushr 8) and 0xff).toByte()
-        header[9] = (datagram.port and 0xff).toByte()
+        val v4 = datagram.host.toIpv4LiteralOrNull()?.split('.')?.map { it.toInt().toByte() }?.toByteArray()
+        val v6 = if (v4 == null) datagram.host.toIpv6BytesOrNull() else null
+        val addrBytes = v4 ?: v6 ?: return null
+        val atyp: Byte = if (v4 != null) 0x01 else 0x04
+        val header = ByteArray(6 + addrBytes.size)
+        header[3] = atyp
+        addrBytes.copyInto(header, destinationOffset = 4)
+        header[4 + addrBytes.size] = ((datagram.port ushr 8) and 0xff).toByte()
+        header[5 + addrBytes.size] = (datagram.port and 0xff).toByte()
         return header + datagram.payload
     }
 
@@ -1351,13 +1336,14 @@ class ProxyServerRuntime(
                                 append(query)
                             }
                         }
+                    val cleanHost = normalizeUriHost(uri.host)
                     return HttpForwardTarget(
-                        host = uri.host,
+                        host = cleanHost,
                         port = resolvedPort,
                         originForm = originForm,
                         hostHeaderValue =
                             formatHostHeader(
-                                host = uri.host,
+                                host = cleanHost,
                                 port = resolvedPort,
                                 defaultPort = 443,
                             ),
@@ -1383,13 +1369,14 @@ class ProxyServerRuntime(
                         append(query)
                     }
                 }
+            val cleanHost = normalizeUriHost(uri.host)
             HttpForwardTarget(
-                host = uri.host,
+                host = cleanHost,
                 port = if (uri.port in 1..65535) uri.port else if (scheme == "https") 443 else 80,
                 originForm = originForm,
                 hostHeaderValue =
                     formatHostHeader(
-                        host = uri.host,
+                        host = cleanHost,
                         port = if (uri.port in 1..65535) uri.port else if (scheme == "https") 443 else 80,
                         defaultPort = if (scheme == "https") 443 else 80,
                     ),
@@ -1717,7 +1704,8 @@ class ProxyServerRuntime(
         if (authority.startsWith("[")) {
             val closing = authority.indexOf(']')
             if (closing <= 1) return null
-            val host = authority.substring(1, closing)
+            val rawHost = authority.substring(1, closing)
+            val host = rawHost.toIpv6LiteralOrNull() ?: return null
             val remainder = authority.substring(closing + 1)
             if (remainder.isEmpty()) return host to null
             if (!remainder.startsWith(":")) return null
@@ -1737,8 +1725,19 @@ class ProxyServerRuntime(
         return host to port
     }
 
+    private fun normalizeUriHost(rawHost: String): String {
+        val unwrapped =
+            if (rawHost.startsWith("[") && rawHost.endsWith("]") && rawHost.length > 2) {
+                rawHost.substring(1, rawHost.length - 1)
+            } else {
+                rawHost
+            }
+        return unwrapped.toIpv6LiteralOrNull() ?: unwrapped
+    }
+
     private fun formatHostHeader(host: String, port: Int, defaultPort: Int): String {
-        return if (port == defaultPort) host else "$host:$port"
+        val formattedHost = if (host.contains(':') && !host.startsWith("[")) "[$host]" else host
+        return if (port == defaultPort) formattedHost else "$formattedHost:$port"
     }
 
     private fun openConnectedTransportSocket(request: ProxyConnectRequest): ConnectedProxySocket {
@@ -1983,7 +1982,6 @@ class ProxyServerRuntime(
         private const val DEFAULT_CONNECT_TIMEOUT_MS = 10_000L
         private const val HTTP_PROTOCOL_MISMATCH_MESSAGE = "HTTP proxy port expects a cleartext HTTP proxy request."
         private const val HTTP_PROTOCOL_PEEK_BYTES = 8
-        private const val IPV6_UNSUPPORTED_MESSAGE = "IPv6 targets are not supported in proxy mode."
         private const val RELAY_BUFFER_BYTES = 8192
         private const val SOCKS_CMD_CONNECT = 0x01
         private const val SOCKS_CMD_UDP_ASSOCIATE = 0x03
@@ -2000,14 +1998,7 @@ class ProxyServerRuntime(
         private val CRLF = "\r\n".toByteArray(StandardCharsets.US_ASCII)
         private val HEADER_SEPARATOR = ": ".toByteArray(StandardCharsets.US_ASCII)
 
-        private fun ByteArray.toIpv6Literal(): String {
-            val groups = ArrayList<String>(8)
-            for (i in indices step 2) {
-                val value = ((this[i].toInt() and 0xff) shl 8) or (this[i + 1].toInt() and 0xff)
-                groups.add(value.toString(16))
-            }
-            return groups.joinToString(":")
-        }
+        private fun ByteArray.toIpv6Literal(): String = toRfc5952Ipv6Literal()
     }
 }
 
@@ -2167,8 +2158,6 @@ object SystemProxySecureSocketFactory : ProxySecureSocketFactory {
         return secureSocket
     }
 }
-
-private fun String.isUnsupportedIpv6Target(): Boolean = contains(':') && toIpv4LiteralOrNull() == null
 
 private fun String.isMalformedIpv4LiteralCandidate(): Boolean =
     count { it == '.' } == 3 &&

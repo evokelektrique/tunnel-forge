@@ -101,7 +101,7 @@ class DnsSupportTest {
     @Test
     fun validationMessageDoesNotEchoInputValue() {
         assertEquals(
-            "DNS 1 must be a hostname or HTTPS URL for DNS-over-HTTPS",
+            "DNS 1 must be a hostname, IPv4/IPv6 address, or HTTPS URL for DNS-over-HTTPS",
             DnsConfigSupport.validationMessage(
                 "DNS 1",
                 DnsServerConfig(
@@ -110,6 +110,53 @@ class DnsSupportTest {
                 ),
             ),
         )
+    }
+
+    @Test
+    fun acceptsIpv4AndIpv6LiteralsAcrossAllDnsProtocols() {
+        val validConfigs =
+            listOf(
+                DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("[2606:4700:4700::1111]", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverTls),
+                DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverTls),
+                DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://[2606:4700:4700::1111]/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://1.1.1.1/dns-query", DnsProtocol.dnsOverHttps),
+            )
+        for (config in validConfigs) {
+            assertTrue("Expected valid: $config", DnsConfigSupport.isValid(config))
+        }
+        assertFalse(
+            DnsConfigSupport.isValid(
+                DnsServerConfig("fe80::1%wlan0", DnsProtocol.dnsOverUdp),
+            ),
+        )
+    }
+
+    @Test
+    fun resolveUpstreamServersOrdersIpv4FirstAndHonorsDisableIpv6() {
+        val resolver: (String) -> List<String> = {
+            listOf("2606:4700:4700::1111", "1.1.1.1")
+        }
+        val dualStack =
+            DnsConfigSupport.resolveUpstreamServers(
+                servers = listOf(DnsServerConfig("one.one.one.one", DnsProtocol.dnsOverTls)),
+                disableIpv6 = false,
+                hostnameResolver = resolver,
+            )
+        assertEquals("1.1.1.1", dualStack.single().resolvedIp)
+        assertEquals(listOf("1.1.1.1", "2606:4700:4700::1111"), dualStack.single().resolvedIpCandidates)
+
+        val v4Only =
+            DnsConfigSupport.resolveUpstreamServers(
+                servers = listOf(DnsServerConfig("one.one.one.one", DnsProtocol.dnsOverTls)),
+                disableIpv6 = true,
+                hostnameResolver = resolver,
+            )
+        assertEquals("1.1.1.1", v4Only.single().resolvedIp)
+        assertEquals(listOf("1.1.1.1"), v4Only.single().resolvedIpCandidates)
     }
 
     @Test

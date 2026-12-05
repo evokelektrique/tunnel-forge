@@ -484,4 +484,33 @@ class QuickSettingsConfigStoreTest {
             )
         assertEquals(VpnContract.L2TPV3_MODE_UDP1701, l2tpFallback!!.l2tpv3Mode)
     }
+
+    @Test
+    fun roundTripsDisableIpv6AndMigratesV1Schema() {
+        val backing = InMemoryKeyValueStore()
+        val store = QuickSettingsConfigStore(backing, XorTestCipher())
+
+        val parsed =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "vpn.example.com",
+                    VpnContract.ARG_PROTOCOL to VpnContract.PROTOCOL_PPTP,
+                    VpnContract.ARG_DISABLE_IPV6 to true,
+                ),
+            )
+        assertNotNull(parsed)
+        assertTrue(parsed!!.disableIpv6)
+
+        store.save(parsed)
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertTrue(loaded!!.disableIpv6)
+
+        // Simulate legacy schema v1 (no disable_ipv6 key stored)
+        backing.values["schema_version"] = 1
+        backing.values.remove("disable_ipv6")
+        val migrated = store.load()
+        assertNotNull(migrated)
+        assertFalse(migrated!!.disableIpv6)
+    }
 }

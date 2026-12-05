@@ -1,5 +1,6 @@
 import 'package:equatable/equatable.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
@@ -45,15 +46,17 @@ class TunnelHostUpdate extends Equatable {
     required this.detail,
     this.attemptId = '',
     this.failure,
+    this.tunnelIpStack = TunnelIpStack.unknown,
   });
 
   final String state;
   final String detail;
   final String attemptId;
   final TunnelFailure? failure;
+  final TunnelIpStack tunnelIpStack;
 
   @override
-  List<Object?> get props => [state, detail, attemptId, failure];
+  List<Object?> get props => [state, detail, attemptId, failure, tunnelIpStack];
 }
 
 class EngineLogMessage extends Equatable {
@@ -102,6 +105,7 @@ class TunnelConnectRequest extends Equatable {
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
+    this.disableIpv6 = false,
     required this.dnsAutomatic,
     required this.dnsServers,
     this.mtu,
@@ -125,6 +129,7 @@ class TunnelConnectRequest extends Equatable {
   final PppSettingMode multilink;
   final bool forceUserspaceVpn;
   final L2tpv3Mode l2tpv3Mode;
+  final bool disableIpv6;
   final bool dnsAutomatic;
   final List<DnsServerConfig> dnsServers;
   final int? mtu;
@@ -149,6 +154,7 @@ class TunnelConnectRequest extends Equatable {
     multilink,
     forceUserspaceVpn,
     l2tpv3Mode,
+    disableIpv6,
     dnsAutomatic,
     dnsServers,
     mtu,
@@ -174,6 +180,7 @@ class QuickSettingsProfileConfig extends Equatable {
     this.multilink = PppSettingMode.auto,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
+    this.disableIpv6 = false,
     required this.secretsMissing,
     required this.dnsAutomatic,
     required this.dnsServers,
@@ -197,6 +204,7 @@ class QuickSettingsProfileConfig extends Equatable {
   final PppSettingMode multilink;
   final bool forceUserspaceVpn;
   final L2tpv3Mode l2tpv3Mode;
+  final bool disableIpv6;
   final bool secretsMissing;
   final bool dnsAutomatic;
   final List<DnsServerConfig> dnsServers;
@@ -221,6 +229,7 @@ class QuickSettingsProfileConfig extends Equatable {
     multilink,
     forceUserspaceVpn,
     l2tpv3Mode,
+    disableIpv6,
     secretsMissing,
     dnsAutomatic,
     dnsServers,

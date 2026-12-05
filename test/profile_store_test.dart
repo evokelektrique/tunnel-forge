@@ -176,7 +176,22 @@ void main() {
     test('reports invalid dns entries per field', () {
       expect(
         Profile.invalidDnsServer('1.1.1.1', DnsProtocol.dnsOverTls),
-        '1.1.1.1',
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer(
+          '2606:4700:4700::1111',
+          DnsProtocol.dnsOverTls,
+        ),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('not a host', DnsProtocol.dnsOverTls),
+        'not a host',
+      );
+      expect(
+        Profile.invalidDnsServer('fe80::1%wlan0', DnsProtocol.dnsOverUdp),
+        'fe80::1%wlan0',
       );
       expect(
         Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverUdp),
@@ -199,6 +214,13 @@ void main() {
       expect(
         Profile.invalidDnsServer(
           'https://wikimedia-dns.org/dns-query',
+          DnsProtocol.dnsOverHttps,
+        ),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer(
+          'https://[2606:4700:4700::1111]/dns-query',
           DnsProtocol.dnsOverHttps,
         ),
         isNull,
@@ -228,14 +250,59 @@ void main() {
         'https://wikimedia-dns.org/custom-path?dns=1',
       );
       expect(
+        Profile.normalizeDnsServerForProtocol(
+          '2606:4700:4700:0000::1111',
+          DnsProtocol.dnsOverHttps,
+        ),
+        '2606:4700:4700::1111',
+      );
+      expect(
+        Profile.normalizeDnsServerForProtocol(
+          'https://[2606:4700:4700:0000::1111]/dns-query',
+          DnsProtocol.dnsOverHttps,
+        ),
+        'https://[2606:4700:4700::1111]/dns-query',
+      );
+      expect(
         Profile.validationMessageForDnsServer(
           'DNS 1',
           'ftp://bad.example/dns-query',
           DnsProtocol.dnsOverHttps,
         ),
-        'DNS 1: use hostname or HTTPS URL',
+        'DNS 1: use hostname, IPv4/IPv6 address, or HTTPS URL',
       );
     });
+
+    test(
+      'canonicalizes IPv6 server in tryFromJson and subscriptionMatchKey',
+      () {
+        final profile = Profile.tryFromJson({
+          'id': 'v6-1',
+          'displayName': 'V6',
+          'server': '[2001:0DB8:0000:0000::0001]',
+          'user': 'alice',
+          'dnsAutomatic': true,
+          'dns1Host': '',
+          'dns1Protocol': 'dnsOverUdp',
+          'dns2Host': '',
+          'dns2Protocol': 'dnsOverUdp',
+        });
+        expect(profile, isNotNull);
+        expect(profile!.server, '2001:db8::1');
+        expect(
+          ProfileStore.subscriptionMatchKey(
+            protocol: TunnelProtocol.l2tp,
+            server: '[2001:0DB8::0001]',
+            user: 'alice',
+          ),
+          ProfileStore.subscriptionMatchKey(
+            protocol: TunnelProtocol.l2tp,
+            server: '2001:db8::1',
+            user: 'alice',
+          ),
+        );
+      },
+    );
   });
 
   group('ProfileStore', () {

@@ -122,9 +122,9 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
   if (ip_pkt == NULL || out == NULL || proto_out == NULL || out_len == NULL || ip_len == 0u || ip_len > cap)
     return -1;
 
-  if (s == NULL || !s->tx_enabled || s->tx_slots == NULL || ip_len < 40u) {
+  if (s == NULL || !s->tx_enabled || s->tx_slots == NULL || ip_len < 40u || (ip_pkt[0] >> 4) != 4u) {
     memcpy(out, ip_pkt, ip_len);
-    *proto_out = PPP_WIRE_PROTO_IP;
+    *proto_out = (ip_len > 0u && (ip_pkt[0] >> 4) == 6u) ? PPP_WIRE_PROTO_IPV6 : PPP_WIRE_PROTO_IP;
     *out_len = ip_len;
     return 0;
   }
@@ -209,8 +209,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
   if (hdr_len != (size_t)slot->hdr_len || ip_pkt[0] != old_ip[0] || ip_pkt[1] != old_ip[1] ||
       util_read_be16(ip_pkt + 6u) != util_read_be16(old_ip + 6u) || ip_pkt[8] != old_ip[8] ||
       (info.ihl > 20u && memcmp(ip_pkt + 20u, old_ip + 20u, info.ihl - 20u) != 0) ||
-      (tcp_hlen > 20u && memcmp(tcp + 20u, old_tcp + 20u, tcp_hlen - 20u) != 0) ||
-      tcp[12] != old_tcp[12]) {
+      (tcp_hlen > 20u && memcmp(tcp + 20u, old_tcp + 20u, tcp_hlen - 20u) != 0) || tcp[12] != old_tcp[12]) {
     goto send_uncomp;
   }
 

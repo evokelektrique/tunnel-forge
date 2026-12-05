@@ -82,7 +82,7 @@ class ProxyServerRuntimeTest {
                 lanActive = true,
             )
 
-        assertEquals(listOf("127.0.0.1", "192.168.1.24"), exposure.listenerBindAddresses())
+        assertEquals(listOf("127.0.0.1", "::1", "192.168.1.24"), exposure.listenerBindAddresses())
     }
 
     @Test
@@ -1329,10 +1329,10 @@ class ProxyServerRuntimeTest {
             Socket("127.0.0.1", port).use { socket ->
                 val output = BufferedOutputStream(socket.getOutputStream())
                 val input = BufferedInputStream(socket.getInputStream())
-                output.write("CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                output.write("CONNECT [fe80::1%eth0]:443 HTTP/1.1\r\nHost: [fe80::1%eth0]:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
                 output.flush()
                 val response = readResponse(input)
-                assertTrue(response.startsWith("HTTP/1.1 501 Not Implemented"))
+                assertTrue(response.startsWith("HTTP/1.1 400 Bad Request"))
             }
         } finally {
             runtime.stop()
@@ -1606,13 +1606,18 @@ class ProxyServerRuntimeTest {
     }
 
     @Test
-    fun httpConnectRejectsIpv6TargetsBeforeTransport() {
+    fun httpConnectForwardsIpv6TargetsToTransport() {
         val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    throw AssertionError("Transport should not be called for IPv6 targets")
+                    return object : ProxyTransportSession {
+                        override val descriptor = ProxySessionDescriptor(1, request, 0)
+                        override fun awaitConnected(timeoutMs: Long) = Unit
+                        override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+                        override fun close() = Unit
+                    }
                 }
             }
         val port = findFreePort()
@@ -1631,9 +1636,11 @@ class ProxyServerRuntimeTest {
                 output.write("CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
                 output.flush()
                 val response = readResponse(input)
-                assertTrue(response.startsWith("HTTP/1.1 501 Not Implemented"))
+                assertTrue(response.startsWith("HTTP/1.1 200"))
             }
-            assertTrue(requests.isEmpty())
+            assertEquals(1, requests.size)
+            assertEquals("2001:db8::1", requests.single().host)
+            assertEquals(443, requests.single().port)
         } finally {
             runtime.stop()
         }
@@ -1936,13 +1943,18 @@ class ProxyServerRuntimeTest {
     }
 
     @Test
-    fun socksConnectRejectsIpv6TargetsBeforeTransport() {
+    fun socksConnectForwardsIpv6TargetsToTransport() {
         val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    throw AssertionError("Transport should not be called for IPv6 targets")
+                    return object : ProxyTransportSession {
+                        override val descriptor = ProxySessionDescriptor(1, request, 0)
+                        override fun awaitConnected(timeoutMs: Long) = Unit
+                        override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+                        override fun close() = Unit
+                    }
                 }
             }
         val port = findFreePort()
@@ -1962,19 +1974,22 @@ class ProxyServerRuntimeTest {
                 output.flush()
                 assertEquals(0x05, input.read())
                 assertEquals(0x00, input.read())
+                val addr = byteArrayOf(0x20, 0x01, 0x0d, 0xb8.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1)
                 output.write(
                     byteArrayOf(
                         0x05,
                         0x01,
                         0x00,
                         0x04,
-                    ) + ByteArray(16) { 0 } + byteArrayOf(0x01, 0xbb.toByte()),
+                    ) + addr + byteArrayOf(0x01, 0xbb.toByte()),
                 )
                 output.flush()
                 assertEquals(0x05, input.read())
-                assertEquals(0x04, input.read())
+                assertEquals(0x00, input.read())
             }
-            assertTrue(requests.isEmpty())
+            assertEquals(1, requests.size)
+            assertEquals("2001:db8::1", requests.single().host)
+            assertEquals(443, requests.single().port)
         } finally {
             runtime.stop()
         }

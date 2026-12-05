@@ -1,3 +1,5 @@
+import 'package:tunnel_forge/core/network/ip_address_utils.dart';
+
 final RegExp _logHeaderPattern = RegExp(
   r'\b(authorization|cookie|set-cookie)\b(\s*:\s*)([^\n]+)',
   caseSensitive: false,
@@ -45,14 +47,29 @@ final RegExp _logLocationFieldPattern = _logKeyValuePattern(<String>[
   'source',
   'hostname',
   'ip',
+  'ipv6',
+  'local',
+  'remote',
+  'peer',
+  'addr',
+  'cidr',
+  'prefix',
+  'primary_dns',
+  'secondary_dns',
+  'dns1',
+  'dns2',
   'clientIpv4',
+  'clientIpv6',
+  'peerIpv6',
+  'localIpv6',
+  'remoteIpv6',
 ]);
 final RegExp _logContextFieldPattern = RegExp(
   "\\b(server|host|hostname|dns|uri|url|target)\\b(\\s+)(\\([^)]+\\)|\"[^\"]*\"|'[^']*'|[^\\s,;]+)",
   caseSensitive: false,
 );
 final RegExp _logIpv6Pattern = RegExp(
-  r'(?<![0-9A-Za-z:])(?:\[(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:%[A-Za-z0-9._-]+)?|:(?::[0-9A-Fa-f]{1,4}){1,7}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}(?:%[A-Za-z0-9._-]+)?|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:\d{1,3}\.){3}\d{1,3})(?![0-9A-Za-z:])',
+  r'(?<![0-9A-Fa-f])(?<!::)(?<![0-9A-Fa-f]:)(?:\[(?:(?:[0-9A-Fa-f]{1,4}:){1,6}:?(?:\d{1,3}\.){3}\d{1,3}|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,4}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:%[A-Za-z0-9._-]+)?|:(?::[0-9A-Fa-f]{1,4}){1,7}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}(?:%[A-Za-z0-9._-]+)?)(?![0-9A-Fa-f])(?!:[0-9A-Fa-f:])',
 );
 final RegExp _logIpv4Pattern = RegExp(
   r'\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b',
@@ -103,6 +120,7 @@ String redactLogMessage(String input) {
   });
   output = output.replaceAllMapped(_logIpv6Pattern, (match) {
     final value = match.group(0)!;
+    if (_isLocalIpv6Endpoint(value)) return value;
     return _preserveLogWrapping(
       value,
       _logPlaceholderWithPort(value, '[REDACTED_HOST]'),
@@ -158,7 +176,7 @@ String? _logLocationPlaceholder(String key, String value) {
   final lowerKey = key.toLowerCase();
   final token = _trimLogWrappedToken(value);
   if (token.isEmpty) return null;
-  if (_isLocalIpv4Endpoint(token)) return null;
+  if (_isLocalIpv4Endpoint(token) || _isLocalIpv6Endpoint(token)) return null;
   if (token.startsWith('[REDACTED')) return token;
   final placeholder = switch (lowerKey) {
     'target' => '[REDACTED_TARGET]',
@@ -247,4 +265,25 @@ bool _isLocalIpv4Endpoint(String value) {
       (a == 169 && b == 254) ||
       (a == 172 && b >= 16 && b <= 31) ||
       (a == 192 && b == 168);
+}
+
+bool _isLocalIpv6Endpoint(String value) {
+  var token = _trimLogWrappedToken(value);
+  if (token.startsWith('[')) {
+    final close = token.indexOf(']');
+    if (close <= 1) return false;
+    token = token.substring(1, close);
+  }
+  final slash = token.indexOf('/');
+  if (slash >= 0) token = token.substring(0, slash);
+  final pct = token.indexOf('%');
+  if (pct >= 0) token = token.substring(0, pct);
+  final addr = parseIpv6Literal(token);
+  if (addr == null) return false;
+  final bytes = addr.rawAddress;
+  if (bytes.length != 16) return false;
+  for (var i = 0; i < 15; i++) {
+    if (bytes[i] != 0) return false;
+  }
+  return bytes[15] == 1; // ::1 loopback only
 }

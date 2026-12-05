@@ -76,7 +76,22 @@ private val locationFieldPattern =
             "expected",
             "hostname",
             "ip",
+            "ipv6",
+            "local",
+            "remote",
+            "peer",
+            "addr",
+            "cidr",
+            "prefix",
+            "primary_dns",
+            "secondary_dns",
+            "dns1",
+            "dns2",
             "clientIpv4",
+            "clientIpv6",
+            "peerIpv6",
+            "localIpv6",
+            "remoteIpv6",
         ),
     )
 private val contextFieldPattern =
@@ -86,7 +101,7 @@ private val contextFieldPattern =
     )
 private val ipv6Pattern =
     Regex(
-        """(?<![0-9A-Za-z:])(?:\[(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4}(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:%[A-Za-z0-9._-]+)?|:(?::[0-9A-Fa-f]{1,4}){1,7}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}(?:%[A-Za-z0-9._-]+)?|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:\d{1,3}\.){3}\d{1,3})(?![0-9A-Za-z:])""",
+        """(?<![0-9A-Fa-f])(?<!::)(?<![0-9A-Fa-f]:)(?:\[(?:(?:[0-9A-Fa-f]{1,4}:){1,6}:?(?:\d{1,3}\.){3}\d{1,3}|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{0,4}:){2,7}[0-9A-Fa-f]{0,4})(?:%[A-Za-z0-9._-]+)?\](?::\d{1,5})?|::(?:[fF]{4}:)?(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){6}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,5}:(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){1,4}:(?:[0-9A-Fa-f]{1,4}:){0,3}(?:\d{1,3}\.){3}\d{1,3}|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,7}:(?:%[A-Za-z0-9._-]+)?|:(?::[0-9A-Fa-f]{1,4}){1,7}(?:%[A-Za-z0-9._-]+)?|(?:[0-9A-Fa-f]{1,4}:){1,6}(?::[0-9A-Fa-f]{1,4}){1,6}(?:%[A-Za-z0-9._-]+)?)(?![0-9A-Fa-f])(?!:[0-9A-Fa-f:])""",
     )
 private val ipv4Pattern =
     Regex("""\b(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?\b""")
@@ -118,7 +133,11 @@ internal fun sanitizeLogMessage(input: String): String {
         }
     output =
         ipv6Pattern.replace(output) { match ->
-            preserveWrapping(match.value, placeholderWithPort(match.value, "[REDACTED_HOST]"))
+            if (isLocalIpv6Endpoint(match.value)) {
+                match.value
+            } else {
+                preserveWrapping(match.value, placeholderWithPort(match.value, "[REDACTED_HOST]"))
+            }
         }
     output =
         ipv4Pattern.replace(output) { match ->
@@ -149,7 +168,7 @@ private fun locationPlaceholder(
     key: String,
     value: String,
 ): String? {
-    if (isLocalIpv4Endpoint(value)) return null
+    if (isLocalIpv4Endpoint(value) || isLocalIpv6Endpoint(value)) return null
     if (key.equals("expected", ignoreCase = true) && !looksLikeSensitiveEndpoint(value)) {
         return null
     }
@@ -166,7 +185,7 @@ private fun looksLikeSensitiveEndpoint(rawValue: String): Boolean {
     val value = unwrapLogValue(rawValue)
     if (uriPattern.containsMatchIn(value)) return true
     if (ipv4EndpointPattern.matches(value)) return !isLocalIpv4Endpoint(value)
-    if (ipv6Pattern.matches(value)) return true
+    if (ipv6Pattern.matches(value)) return !isLocalIpv6Endpoint(value)
     return hostnameEndpointPattern.matches(value)
 }
 
@@ -228,6 +247,18 @@ private fun isLocalIpv4Endpoint(rawValue: String): Boolean {
         (a == 169 && b == 254) ||
         (a == 172 && b in 16..31) ||
         (a == 192 && b == 168)
+}
+
+private fun isLocalIpv6Endpoint(rawValue: String): Boolean {
+    var value = unwrapLogValue(rawValue)
+    if (value.startsWith("[")) {
+        val close = value.indexOf(']')
+        if (close <= 1) return false
+        value = value.substring(1, close)
+    }
+    value = value.substringBefore('/').substringBefore('%')
+    val bytes = value.toIpv6BytesOrNull() ?: return false
+    return bytes.dropLast(1).all { it == 0.toByte() } && bytes[15] == 1.toByte() // ::1 loopback only
 }
 
 private fun keyValuePattern(

@@ -42,6 +42,9 @@ object VpnBridge {
     const val EXIT_PPP_AUTH_MISMATCH = 17
     const val EXIT_COMPRESSION_FAILED = 18
     const val EXIT_MULTILINK_FAILED = 19
+    const val EXIT_IPV6_NATT_REQUIRED = 20
+    const val EXIT_PPTP_IPV6_UNSUPPORTED = 21
+    const val EXIT_IPV6_MTU_TOO_SMALL = 22
 
     init {
         System.loadLibrary("tunnel_engine")
@@ -64,10 +67,16 @@ object VpnBridge {
         lcpExtensionsMode: Int,
         swCompressionMode: Int,
         multilinkMode: Int,
-        outClientIpv4: IntArray?,
-        outPrimaryDnsIpv4: IntArray?,
-        outSecondaryDnsIpv4: IntArray?,
-        outNegotiatedMtu: IntArray?,
+        disableIpv6: Boolean,
+        outClientIpv4: IntArray,
+        outPrimaryDnsIpv4: IntArray,
+        outSecondaryDnsIpv4: IntArray,
+        outMtu: IntArray,
+        outIpFlags: IntArray,
+        outClientIpv6: ByteArray,
+        outPrimaryDnsIpv6: ByteArray,
+        outSecondaryDnsIpv6: ByteArray,
+        outPeerIp: ByteArray,
     ): Int
 
     @JvmStatic
@@ -80,6 +89,7 @@ object VpnBridge {
     external fun nativeSetL2tpRuntimeConfig(
         helperPath: String,
         bindInterface: String,
+        bindInterfaceV6: String,
         useRoot: Boolean,
         v3IpEncap: Boolean,
     )
@@ -119,7 +129,14 @@ object VpnBridge {
      * gVisor: inbound packets are injected from PPP, outbound packets are read for PPP send.
      */
     @JvmStatic
-    external fun nativeGvisorStart(clientIpv4: IntArray, mtu: Int): Int
+    external fun nativeGvisorStart(
+        clientIpv4: IntArray?,
+        hasIpv4: Boolean,
+        clientIpv6: ByteArray?,
+        prefixLen: Int,
+        hasIpv6: Boolean,
+        mtu: Int,
+    ): Int
 
     @JvmStatic
     external fun nativeGvisorStop()
@@ -128,10 +145,16 @@ object VpnBridge {
     external fun nativeGvisorInjectInbound(packet: ByteArray): Int
 
     @JvmStatic
-    external fun nativeGvisorReadOutbound(maxLen: Int, timeoutMs: Int): ByteArray?
+    external fun nativeGvisorReadOutbound(maxBytes: Int, timeoutMs: Int): ByteArray?
 
     @JvmStatic
-    external fun nativeGvisorTcpOpenCancelable(openId: Int, remoteIpv4: IntArray, port: Int, timeoutMs: Int): Int
+    external fun nativeGvisorTcpOpenCancelable(
+        openId: Int,
+        af: Int,
+        remoteIp: ByteArray,
+        port: Int,
+        timeoutMs: Int,
+    ): Int
 
     @JvmStatic
     external fun nativeGvisorTcpCancelOpen(openId: Int): Int
@@ -162,6 +185,9 @@ object VpnBridge {
 
     @JvmStatic
     external fun nativeSetVpnDnsInterceptIpv4(ipv4: String?): Int
+
+    @JvmStatic
+    external fun nativeSetVpnDnsInterceptIpv6(ipv6: String?): Int
 
     @JvmStatic
     external fun nativeReadVpnDnsQuery(maxLen: Int): ByteArray?

@@ -198,9 +198,17 @@ static int pptp_handle_runtime_msg(pptp_session_t *s, const uint8_t *msg, size_t
 }
 
 static int pptp_connect_tcp(const char *server, uint8_t peer_ipv4_out[4]) {
+  char clean_host[256];
+  size_t slen = strlen(server);
+  if (slen >= 2u && slen < sizeof(clean_host) && server[0] == '[' && server[slen - 1u] == ']') {
+    memcpy(clean_host, server + 1u, slen - 2u);
+    clean_host[slen - 2u] = '\0';
+    server = clean_host;
+  }
+
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;
+  hints.ai_family = AF_UNSPEC;
   hints.ai_socktype = SOCK_STREAM;
   hints.ai_protocol = IPPROTO_TCP;
 
@@ -214,82 +222,114 @@ static int pptp_connect_tcp(const char *server, uint8_t peer_ipv4_out[4]) {
     return -1;
   }
 
-  struct sockaddr_in peer_sin;
-  memset(&peer_sin, 0, sizeof(peer_sin));
-  if (res->ai_addrlen < sizeof(peer_sin) || res->ai_family != AF_INET) {
-    freeaddrinfo(res);
-    return -1;
-  }
-  memcpy(&peer_sin, res->ai_addr, sizeof(peer_sin));
-  freeaddrinfo(res);
-
-  memcpy(peer_ipv4_out, &peer_sin.sin_addr, 4u);
-
-  int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-  if (fd < 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: socket() failed errno=%d", errno);
-    return -1;
-  }
-
-  int one = 1;
-  (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
-
-  if (util_protect_fd(fd) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: util_protect_fd failed for TCP control socket");
-    close(fd);
-    return -1;
-  }
-
-  int flags = fcntl(fd, F_GETFL, 0);
-  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
-    close(fd);
-    return -1;
-  }
-
-  int cr = connect(fd, (const struct sockaddr *)&peer_sin, (socklen_t)sizeof(peer_sin));
-  if (cr != 0 && errno != EINPROGRESS) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: TCP 1723 connect failed errno=%d", errno);
-    close(fd);
-    return -1;
-  }
-
-  if (cr != 0) {
-    int64_t deadline = pptp_now_ms() + 10000LL;
-    for (;;) {
-      if (tunnel_should_stop()) {
-        close(fd);
-        return -1;
+  struct sockaddr_in cands[8];
+  size_t n_cands = 0u;
+  int found_v6 = 0;
+  for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
+    if (it->ai_family == AF_INET && it->ai_addr != NULL && it->ai_addrlen >= sizeof(cands[0])) {
+      const struct sockaddr_in *cand = (const struct sockaddr_in *)it->ai_addr;
+      int dup = 0;
+      for (size_t j = 0u; j < n_cands; j++) {
+        if (cands[j].sin_addr.s_addr == cand->sin_addr.s_addr) {
+          dup = 1;
+          break;
+        }
       }
-      int64_t rem = deadline - pptp_now_ms();
-      if (rem <= 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: TCP 1723 connect timed out");
-        close(fd);
-        return -1;
+      if (!dup && n_cands < sizeof(cands) / sizeof(cands[0])) {
+        memcpy(&cands[n_cands++], cand, sizeof(cands[0]));
       }
-      int slice = rem > 200 ? 200 : (int)rem;
-      struct pollfd pfd = {.fd = fd, .events = POLLOUT};
-      int pr = poll(&pfd, 1, slice);
-      if (pr < 0) {
-        if (errno == EINTR)
-          continue;
-        close(fd);
-        return -1;
-      }
-      if (pr == 0)
-        continue;
-      int so_err = 0;
-      socklen_t so_len = (socklen_t)sizeof(so_err);
-      if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: TCP 1723 connect error so_err=%d", so_err);
-        close(fd);
-        return -1;
-      }
-      break;
+    } else if (it->ai_family == AF_INET6) {
+      found_v6 = 1;
     }
   }
+  freeaddrinfo(res);
+  if (n_cands == 0u) {
+    if (found_v6) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: outer server resolved to IPv6 only (unsupported)");
+      return PPTP_CONNECT_ERR_IPV6_UNSUPPORTED;
+    }
+    return -1;
+  }
 
-  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "pptp: TCP 1723 connected");
-  return fd;
+  for (size_t cidx = 0u; cidx < n_cands; cidx++) {
+    if (tunnel_should_stop())
+      return -1;
+    const struct sockaddr_in *peer_sin = &cands[cidx];
+    int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (fd < 0) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: socket() failed errno=%d", errno);
+      return -1;
+    }
+
+    int one = 1;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
+
+    if (util_protect_fd(fd) != 0) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: util_protect_fd failed for TCP control socket");
+      close(fd);
+      return -1;
+    }
+
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0) {
+      close(fd);
+      return -1;
+    }
+
+    int cr = connect(fd, (const struct sockaddr *)peer_sin, (socklen_t)sizeof(*peer_sin));
+    if (cr != 0 && errno != EINPROGRESS) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "pptp: TCP 1723 connect cand %zu/%zu failed errno=%d", cidx + 1u,
+                        n_cands, errno);
+      close(fd);
+      continue;
+    }
+
+    int connected = (cr == 0);
+    if (!connected) {
+      int64_t timeout_ms = (n_cands > 1u) ? 5000LL : 10000LL;
+      int64_t deadline = pptp_now_ms() + timeout_ms;
+      for (;;) {
+        if (tunnel_should_stop()) {
+          close(fd);
+          return -1;
+        }
+        int64_t rem = deadline - pptp_now_ms();
+        if (rem <= 0) {
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "pptp: TCP 1723 connect cand %zu/%zu timed out", cidx + 1u,
+                            n_cands);
+          break;
+        }
+        int slice = rem > 200 ? 200 : (int)rem;
+        struct pollfd pfd = {.fd = fd, .events = POLLOUT};
+        int pr = poll(&pfd, 1, slice);
+        if (pr < 0) {
+          if (errno == EINTR)
+            continue;
+          break;
+        }
+        if (pr == 0)
+          continue;
+        int so_err = 0;
+        socklen_t so_len = (socklen_t)sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0 || so_err != 0) {
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "pptp: TCP 1723 connect cand %zu/%zu error so_err=%d", cidx + 1u,
+                            n_cands, so_err);
+          break;
+        }
+        connected = 1;
+        break;
+      }
+    }
+    if (connected) {
+      memcpy(peer_ipv4_out, &peer_sin->sin_addr, 4u);
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "pptp: TCP 1723 connected (cand %zu/%zu)", cidx + 1u, n_cands);
+      return fd;
+    }
+    close(fd);
+  }
+
+  tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: TCP 1723 connect failed for all %zu IPv4 candidate(s)", n_cands);
+  return -1;
 }
 
 int pptp_connect(const char *server, pptp_session_t *s) {
@@ -299,7 +339,7 @@ int pptp_connect(const char *server, pptp_session_t *s) {
 
   int fd = pptp_connect_tcp(server, s->peer_ipv4);
   if (fd < 0)
-    return -1;
+    return fd == PPTP_CONNECT_ERR_IPV6_UNSUPPORTED ? PPTP_CONNECT_ERR_IPV6_UNSUPPORTED : -1;
   s->ctrl_fd = fd;
 
   /* 1. Start-Control-Connection-Request / Reply */

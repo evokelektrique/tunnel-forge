@@ -193,7 +193,8 @@ static int l2tp_root_rpc(l2tp_root_t *r, uint8_t cmd, uint8_t flag, const uint8_
   return l2tp_root_rpc_ex(r, cmd, flag, req, req_len, reply_buf, reply_cap, reply_len_out, timeout_ms, 1, out_errno);
 }
 
-int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface) {
+int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface,
+                    const char *bind_iface_v6) {
   if (r == NULL || !tf_is_safe_helper_path(helper_path))
     return TUNNEL_EXIT_BAD_ARGS;
   l2tp_root_init(r);
@@ -286,6 +287,8 @@ int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, co
   util_write_be32(init + 8u, protect_vpn ? TF_L2TP_ANDROID_FWMARK_PROTECT : 0u);
   if (bind_iface != NULL && bind_iface[0] != '\0')
     snprintf((char *)(init + 12u), 24u, "%s", bind_iface);
+  if (bind_iface_v6 != NULL && bind_iface_v6[0] != '\0')
+    snprintf((char *)(init + 36u), 24u, "%s", bind_iface_v6);
 
   if (l2tp_root_write_frame(r->to_helper_fd, TF_L2TP_CMD_INIT, 0u, init, sizeof(init)) != 0) {
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp root: failed writing init frame errno=%d", errno);
@@ -359,50 +362,56 @@ void l2tp_root_stop(l2tp_root_t *r) {
   r->rx_len = 0u;
 }
 
-int l2tp_root_open_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint16_t bind_local_port,
-                       int allow_ephemeral_fallback, uint8_t local_ipv4_out[4], uint16_t *local_port_be_out,
-                       int *out_errno) {
-  if (peer_ipv4 == NULL)
+int l2tp_root_open_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                       uint16_t bind_local_port, int allow_ephemeral_fallback, uint8_t local_ip_out[16],
+                       uint16_t *local_port_be_out, int *out_errno) {
+  if (peer_ip == NULL || (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6))
     return -1;
-  uint8_t req[12];
+  uint8_t req[22];
   memset(req, 0, sizeof(req));
-  memcpy(req, peer_ipv4, 4u);
-  util_write_be16(req + 4u, remote_port);
-  util_write_be16(req + 6u, bind_local_port);
-  req[8] = allow_ephemeral_fallback ? 1u : 0u;
+  req[0] = family;
+  memcpy(req + 1u, peer_ip, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
+  util_write_be16(req + 17u, remote_port);
+  util_write_be16(req + 19u, bind_local_port);
+  req[21] = allow_ephemeral_fallback ? 1u : 0u;
 
-  uint8_t rep[16];
+  uint8_t rep[24];
   size_t rlen = 0u;
   if (l2tp_root_rpc(r, TF_L2TP_CMD_OPEN_UDP, 0u, req, sizeof(req), rep, sizeof(rep), &rlen, 5000, out_errno) != 0)
     return -1;
-  if (rlen < 12u)
+  if (rlen < 24u)
     return -1;
-  if (local_ipv4_out != NULL)
-    memcpy(local_ipv4_out, rep + 4u, 4u);
+  if (local_ip_out != NULL) {
+    memset(local_ip_out, 0, 16u);
+    memcpy(local_ip_out, rep + 4u, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
+  }
   if (local_port_be_out != NULL)
-    memcpy(local_port_be_out, rep + 8u, 2u);
+    memcpy(local_port_be_out, rep + 20u, 2u);
   return 0;
 }
 
-int l2tp_root_connect_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint8_t local_ipv4_out[4],
-                          uint16_t *local_port_be_out, int *out_errno) {
-  if (peer_ipv4 == NULL)
+int l2tp_root_connect_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                          uint8_t local_ip_out[16], uint16_t *local_port_be_out, int *out_errno) {
+  if (peer_ip == NULL || (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6))
     return -1;
-  uint8_t req[8];
+  uint8_t req[19];
   memset(req, 0, sizeof(req));
-  memcpy(req, peer_ipv4, 4u);
-  util_write_be16(req + 4u, remote_port);
+  req[0] = family;
+  memcpy(req + 1u, peer_ip, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
+  util_write_be16(req + 17u, remote_port);
 
-  uint8_t rep[16];
+  uint8_t rep[24];
   size_t rlen = 0u;
   if (l2tp_root_rpc(r, TF_L2TP_CMD_CONNECT_UDP, 0u, req, sizeof(req), rep, sizeof(rep), &rlen, 5000, out_errno) != 0)
     return -1;
-  if (rlen < 12u)
+  if (rlen < 24u)
     return -1;
-  if (local_ipv4_out != NULL)
-    memcpy(local_ipv4_out, rep + 4u, 4u);
+  if (local_ip_out != NULL) {
+    memset(local_ip_out, 0, 16u);
+    memcpy(local_ip_out, rep + 4u, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
+  }
   if (local_port_be_out != NULL)
-    memcpy(local_port_be_out, rep + 8u, 2u);
+    memcpy(local_port_be_out, rep + 20u, 2u);
   return 0;
 }
 
@@ -488,28 +497,32 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
   return rc;
 }
 
-int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
-                             int *out_errno) {
-  if (peer_ipv4 == NULL) {
+int l2tp_root_open_raw_proto(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint8_t ip_proto,
+                             uint8_t local_ip_out[16], int *out_errno) {
+  if (peer_ip == NULL || (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6)) {
     if (out_errno != NULL)
       *out_errno = EINVAL;
     return -1;
   }
-  uint8_t rep[16];
+  uint8_t req[17];
+  memset(req, 0, sizeof(req));
+  req[0] = family;
+  memcpy(req + 1u, peer_ip, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
+  uint8_t rep[24];
   size_t rlen = 0u;
-  int rc = l2tp_root_rpc(r, TF_L2TP_CMD_OPEN_RAW_ESP, ip_proto, peer_ipv4, 4u, rep, sizeof(rep), &rlen, 5000, out_errno);
-  if (rc == 0 && local_ipv4_out != NULL) {
-    if (rlen >= 8u) {
-      memcpy(local_ipv4_out, rep + 4u, 4u);
-    } else {
-      memset(local_ipv4_out, 0, 4u);
+  int rc =
+      l2tp_root_rpc(r, TF_L2TP_CMD_OPEN_RAW_ESP, ip_proto, req, sizeof(req), rep, sizeof(rep), &rlen, 5000, out_errno);
+  if (rc == 0 && local_ip_out != NULL) {
+    memset(local_ip_out, 0, 16u);
+    if (rlen >= 24u) {
+      memcpy(local_ip_out, rep + 4u, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
     }
   }
   return rc;
 }
 
-int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno) {
-  return l2tp_root_open_raw_proto(r, peer_ipv4, 50u, NULL, out_errno);
+int l2tp_root_open_raw_esp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], int *out_errno) {
+  return l2tp_root_open_raw_proto(r, family, peer_ip, 50u, NULL, out_errno);
 }
 
 int l2tp_root_start_stream(l2tp_root_t *r, int mode, int *out_errno) {

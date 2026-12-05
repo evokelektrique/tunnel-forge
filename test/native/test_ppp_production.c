@@ -179,6 +179,18 @@ static int mru_mock_send(void *ctx, const uint8_t *ppp, size_t len) {
   return 0;
 }
 
+static int mru_mock_send_bytes(void *ctx, const uint8_t *ppp, size_t len) {
+  mru_mock_send(ctx, ppp, len);
+  return (int)len;
+}
+
+static int mru_mock_send_err(void *ctx, const uint8_t *ppp, size_t len) {
+  (void)ctx;
+  (void)ppp;
+  (void)len;
+  return -1;
+}
+
 static int mru_mock_recv(void *ctx, uint8_t *out, size_t cap, int timeout_ms) {
   (void)timeout_ms;
   mru_mock_t *m = (mru_mock_t *)ctx;
@@ -432,7 +444,8 @@ static void test_ppp_policies_and_dataplane(void) {
                                sizeof(ccp_request), sizeof(ipcp_request), sizeof(ipcp_nak), sizeof(ipcp_ack)},
                       .count = 8};
     ppp_transport_t transport = {.ctx = &mock, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv,
-                                 .multilink_mode = TUNNEL_PPP_POLICY_ON, .sw_compression_mode = TUNNEL_PPP_POLICY_OFF};
+                                 .multilink_mode = TUNNEL_PPP_POLICY_ON, .sw_compression_mode = TUNNEL_PPP_POLICY_OFF,
+                                 .disable_ipv6 = 1};
     ppp_session_t session;
     assert(ppp_negotiate_over_transport(&transport, "test", "test", 1400, &session) == 0);
     assert(session.mp.rx_next_seq == 4u && session.mp.tx_seq == 4u);
@@ -1023,6 +1036,219 @@ int main(void) {
     assert(ppp_dispatch_ppp_frame_over_transport(NULL, &sess, cleartext_ip_frame, sizeof(cleartext_ip_frame), &ep) ==
            0);
     assert(ep_ctx.write_count == 1u);
+
+    /* Cleartext PROTO_IPV6 (0x0057) must also be dropped while mppe.enabled == 1 and delivered when disabled. */
+    uint8_t cleartext_ip6_frame[4u + 48u] = {0};
+    cleartext_ip6_frame[0] = 0xffu;
+    cleartext_ip6_frame[1] = 0x03u;
+    cleartext_ip6_frame[2] = 0x00u;
+    cleartext_ip6_frame[3] = 0x57u;
+    cleartext_ip6_frame[4] = 0x60u;
+    cleartext_ip6_frame[9] = 8u; /* payload_len = 8 */
+    cleartext_ip6_frame[10] = 17u; /* UDP */
+    cleartext_ip6_frame[11] = 64u;
+    cleartext_ip6_frame[12] = 0x20u;
+    cleartext_ip6_frame[13] = 0x01u;
+    cleartext_ip6_frame[28] = 0x20u;
+    cleartext_ip6_frame[29] = 0x01u;
+
+    ep_ctx.write_count = 0u;
+    memset(&sess, 0, sizeof(sess));
+    sess.have_ipv6 = 1;
+    assert(ppp_mppe_init_client(&sess.mppe, hh_mppe, ntr_mppe, 0) == 0);
+    (void)ppp_dispatch_ppp_frame_over_transport(NULL, &sess, cleartext_ip6_frame, sizeof(cleartext_ip6_frame), &ep);
+    assert(ep_ctx.write_count == 0u);
+    ppp_mppe_zero(&sess.mppe);
+
+    memset(&sess, 0, sizeof(sess));
+    sess.have_ipv6 = 1;
+    assert(ppp_dispatch_ppp_frame_over_transport(NULL, &sess, cleartext_ip6_frame, sizeof(cleartext_ip6_frame), &ep) ==
+           0);
+    assert(ep_ctx.write_count == 1u);
+
+    /* Link-local ICMPv6 RA refresh on 0x0057 must be absorbed cleanly without forwarding to TUN/gVisor. */
+    uint8_t ra_refresh[4u + 56u] = {0};
+    ra_refresh[0] = 0xffu;
+    ra_refresh[1] = 0x03u;
+    ra_refresh[2] = 0x00u;
+    ra_refresh[3] = 0x57u;
+    ra_refresh[4] = 0x60u;
+    ra_refresh[9] = 16u;
+    ra_refresh[10] = TF_IPPROTO_ICMPV6;
+    ra_refresh[11] = 255u;
+    ra_refresh[12] = 0xfeu;
+    ra_refresh[13] = 0x80u;
+    ra_refresh[28] = 0xffu;
+    ra_refresh[29] = 0x02u;
+    ra_refresh[43] = 1u;
+    ra_refresh[44] = 134u; /* Router Advertisement */
+    ep_ctx.write_count = 0u;
+    assert(ppp_dispatch_ppp_frame_over_transport(NULL, &sess, ra_refresh, sizeof(ra_refresh), &ep) == 0);
+    assert(ep_ctx.write_count == 0u);
+
+    /* Outbound IPv6 must bypass VJ compression and emit PROTO_IPV6 (0x0057). */
+    mru_mock_t mock6 = {0};
+    ppp_transport_t t6 = {.ctx = &mock6, .send_frame = mru_mock_send, .recv_frame = mru_mock_recv};
+    memset(&sess, 0, sizeof(sess));
+    sess.have_ipv4 = 1;
+    sess.have_ipv6 = 1;
+    sess.link_mtu = 1400u;
+    assert(ppp_vj_init(&sess.vj, 1, 15u, 1, 1, 15u, 1) == 0);
+    assert(ppp_encapsulate_and_send_over_transport(&t6, &sess, cleartext_ip6_frame + 4u, 48u) == 0);
+    assert(mock6.tx_count == 1u && mock6.tx_lens[0] >= 52u);
+    assert(util_read_be16(mock6.tx[0] + 2u) == PROTO_IPV6);
+
+    /* IPV6CP peer CR: Option 2 rejected (Conf-Rej), IID collision rejected with Conf-Nak. */
+    mock6.tx_count = 0u;
+    uint8_t local_iid[8] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    uint8_t cr_opt2[20] = {0xff, 0x03, 0x80, 0x57, 1, 9, 0, 16, 1, 10, 0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01, 2, 2};
+    int seen = 0, inc_ac = 1;
+    assert(ppp_ipv6cp_reply_peer_cr(&t6, &sess, cr_opt2, sizeof(cr_opt2), cr_opt2 + 2u, sizeof(cr_opt2) - 2u, &seen,
+                                    &inc_ac, local_iid) == 1);
+    assert(mock6.tx_count == 1u && mock6.tx[0][4] == 4u); /* Configure-Reject */
+
+    mock6.tx_count = 0u;
+    uint8_t cr_collide[18] = {0xff, 0x03, 0x80, 0x57, 1, 10, 0, 14, 1, 10, 0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    assert(ppp_ipv6cp_reply_peer_cr(&t6, &sess, cr_collide, sizeof(cr_collide), cr_collide + 2u,
+                                    sizeof(cr_collide) - 2u, &seen, &inc_ac, local_iid) == 1);
+    assert(mock6.tx_count == 1u && mock6.tx[0][4] == 3u); /* Configure-Nak */
+
+    /* MTU < 1280 gate: if IPCP is rejected with link_mtu < 1280 and IPv6 enabled, return PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL. */
+    mru_mock_t mock_mtu = {0};
+    static const uint8_t lcp_rej_ipcp[] = {0xff, 0x03, 0xc0, 0x21, 8, 1, 0, 8, 0x80, 0x21, 0x01, 0x01};
+    mock_mtu.frames[0] = lcp_rej_ipcp;
+    mock_mtu.lens[0] = sizeof(lcp_rej_ipcp);
+    mock_mtu.count = 1u;
+    ppp_transport_t t_mtu = {
+        .ctx = &mock_mtu, .send_frame = mru_mock_send, .recv_frame = mru_mock_recv, .disable_ipv6 = 0};
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1200u;
+    sess.disable_ipv6 = 0;
+    assert(ppp_ipcp_negotiate_transport(&t_mtu, &sess) == PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL);
+
+    /* LCP Protocol-Reject for IPV6CP (0x8057) cleanly falls back to IPv4-only. */
+    mru_mock_t mock_v4only = {0};
+    static const uint8_t lcp_rej_v6[] = {0xff, 0x03, 0xc0, 0x21, 8, 2, 0, 8, 0x80, 0x57, 0x01, 0x01};
+    static const uint8_t peer_ipcp_cr[] = {0xff, 0x03, 0x80, 0x21, 1, 1, 0, 10, 3, 6, 10, 0, 0, 1};
+    static const uint8_t peer_ipcp_ack[] = {0xff, 0x03, 0x80, 0x21, 2, 1, 0, 10, 3, 6, 10, 0, 0, 2};
+    mock_v4only.frames[0] = lcp_rej_v6;
+    mock_v4only.lens[0] = sizeof(lcp_rej_v6);
+    mock_v4only.frames[1] = peer_ipcp_cr;
+    mock_v4only.lens[1] = sizeof(peer_ipcp_cr);
+    mock_v4only.frames[2] = peer_ipcp_ack;
+    mock_v4only.lens[2] = sizeof(peer_ipcp_ack);
+    mock_v4only.count = 3u;
+    ppp_transport_t t_v4only = {
+        .ctx = &mock_v4only, .send_frame = mru_mock_send, .recv_frame = mru_mock_recv, .disable_ipv6 = 0};
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1400u;
+    assert(ppp_ipcp_negotiate_transport(&t_v4only, &sess) == 0);
+    assert(sess.have_ipv4 == 1 && sess.have_ipv6 == 0);
+
+    /* Multilink bundle MRRU < 1280 also triggers PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL when IPCP rejected. */
+    mock_mtu.idx = 0u;
+    mock_mtu.tx_count = 0u;
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1400u;
+    sess.mp.tx_enabled = 1;
+    sess.mp.tx_mrru = 1200u;
+    assert(ppp_ipcp_negotiate_transport(&t_mtu, &sess) == PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL);
+
+    /* Autoconfig IO send_ipv6 must normalize positive send_frame byte count to 0 and preserve -1 errors. */
+    mru_mock_t mock_ac = {0};
+    ppp_transport_t t_ac_ok = {.ctx = &mock_ac, .send_frame = mru_mock_send_bytes, .recv_frame = mru_mock_recv};
+    ppp_transport_t t_ac_err = {.ctx = &mock_ac, .send_frame = mru_mock_send_err, .recv_frame = mru_mock_recv};
+    memset(&sess, 0, sizeof(sess));
+    sess.have_ipv6 = 1;
+    sess.link_mtu = 1400u;
+    ppp_v6_autoconfig_ctx_t ac_ok = {.transport = &t_ac_ok, .ppp = &sess};
+    ppp_v6_autoconfig_ctx_t ac_err = {.transport = &t_ac_err, .ppp = &sess};
+    assert(ppp_v6_ac_send_ipv6(&ac_ok, cleartext_ip6_frame + 4u, 48u) == 0);
+    assert(mock_ac.tx_count == 1u);
+    assert(ppp_v6_ac_send_ipv6(&ac_err, cleartext_ip6_frame + 4u, 48u) == -1);
+
+    /* Autoconfig RX must handle CCP Reset-Request/Reset-Ack and decompress resynced Deflate frames. */
+    uint8_t plain_ra[90];
+    memset(plain_ra, 0, sizeof(plain_ra));
+    util_write_be16(plain_ra, PROTO_IPV6);
+    uint8_t *ip6 = plain_ra + 2u;
+    ip6[0] = 0x60u;
+    util_write_be16(ip6 + 4u, 48u);
+    ip6[6] = TF_IPPROTO_ICMPV6;
+    ip6[7] = 255u;
+    ip6[8] = 0xfeu;
+    ip6[9] = 0x80u;
+    ip6[23] = 1u;
+    ip6[24] = 0xffu;
+    ip6[25] = 0x02u;
+    ip6[39] = 1u;
+    ip6[40] = 134u;
+    ip6[44] = 64u;
+    util_write_be16(ip6 + 46u, 1800u);
+    ip6[56] = 3u;
+    ip6[57] = 4u;
+    ip6[58] = 64u;
+    ip6[59] = 0xc0u;
+    util_write_be32(ip6 + 60u, 86400u);
+    util_write_be32(ip6 + 64u, 14400u);
+    ip6[72] = 0x20u;
+    ip6[73] = 0x01u;
+    ip6[74] = 0x0du;
+    ip6[75] = 0xb8u;
+    util_write_be16(ip6 + 42u, tf_ipv6_l4_checksum(ip6 + 8u, ip6 + 24u, TF_IPPROTO_ICMPV6, ip6 + 40u, 48u));
+
+    ppp_comp_state_t peer_tx;
+    memset(&peer_tx, 0, sizeof(peer_tx));
+    assert(ppp_comp_init(&peer_tx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    uint8_t f_seq1[160], f_seq0[160], scratch_drop[160];
+    int compressed = 0;
+    assert(ppp_comp_compress(&peer_tx, plain_ra, sizeof(plain_ra), scratch_drop + 4u, sizeof(scratch_drop) - 4u,
+                             &compressed) > 0 &&
+           compressed == 1);
+    f_seq1[0] = 0xffu;
+    f_seq1[1] = 0x03u;
+    util_write_be16(f_seq1 + 2u, PROTO_MPPE_DATA);
+    int clen1 = ppp_comp_compress(&peer_tx, plain_ra, sizeof(plain_ra), f_seq1 + 4u, sizeof(f_seq1) - 4u, &compressed);
+    assert(clen1 > 0 && compressed == 1);
+
+    ppp_comp_note_tx_reset(&peer_tx);
+    f_seq0[0] = 0xffu;
+    f_seq0[1] = 0x03u;
+    util_write_be16(f_seq0 + 2u, PROTO_MPPE_DATA);
+    int clen0 = ppp_comp_compress(&peer_tx, plain_ra, sizeof(plain_ra), f_seq0 + 4u, sizeof(f_seq0) - 4u, &compressed);
+    assert(clen0 > 0 && compressed == 1);
+    ppp_comp_free(&peer_tx);
+
+    static const uint8_t ccp_reset_ack[] = {0xffu, 0x03u, 0x80u, 0xfdu, CCP_CODE_RESET_ACK, 2u, 0u, 4u};
+    dp_mock_t mock_reset = {
+        .frames = {f_seq1, ccp_reset_ack, f_seq0},
+        .lens = {4u + (size_t)clen1, sizeof(ccp_reset_ack), 4u + (size_t)clen0},
+        .count = 3u,
+    };
+    ppp_transport_t t_reset = {.ctx = &mock_reset, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    memset(&sess, 0, sizeof(sess));
+    assert(ppp_comp_init(&sess.comp, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    sess.ccp_algo = PPP_COMP_ALGO_DEFLATE;
+    sess.ccp_rx_algo = PPP_COMP_ALGO_DEFLATE;
+    sess.have_ipv6 = 1;
+    sess.link_mtu = 1360u;
+    ppp_v6_autoconfig_ctx_t ac_reset = {.transport = &t_reset, .ppp = &sess};
+    tf_ipv6_autoconfig_io_t ac_io_reset = {
+        .ctx = &ac_reset, .send_ipv6 = ppp_v6_ac_send_ipv6, .recv_ppp_body = ppp_v6_ac_recv_body};
+    tf_ipv6_autoconfig_result_t ac_res_reset;
+    uint8_t local_iid_reset[8] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77};
+    assert(ppp_ipv6_autoconfig_run(&ac_io_reset, local_iid_reset, 1000, &ac_res_reset) == 0);
+    assert(ac_res_reset.has_addr == 1 && ac_res_reset.prefix_len == 64u);
+    assert(ac_res_reset.addr[0] == 0x20u && ac_res_reset.addr[1] == 0x01u);
+    int saw_reset_req = 0;
+    for (size_t ti = 0u; ti < mock_reset.tx_count; ti++) {
+      if (mock_reset.tx_lens[ti] >= 8u && util_read_be16(mock_reset.tx[ti] + 2u) == PROTO_CCP &&
+          mock_reset.tx[ti][4] == CCP_CODE_RESET_REQUEST) {
+        saw_reset_req = 1;
+      }
+    }
+    assert(saw_reset_req == 1);
+    ppp_session_clear_secrets(&sess);
   }
   test_ppp_policies_and_dataplane();
   return 0;

@@ -121,6 +121,76 @@ internal class PhysicalNetworkTracker {
     }
 }
 
+internal data class NetworkLinkSnapshot(
+    val baseInterfaceName: String?,
+    val stackedIpv4InterfaceName: String?,
+    val hasDefaultV4: Boolean,
+    val hasDefaultV6: Boolean,
+    val hasIpv4Address: Boolean,
+    val hasGlobalIpv6Address: Boolean,
+) {
+    fun hasUsableIpv4(): Boolean = hasDefaultV4 || hasIpv4Address || stackedIpv4InterfaceName != null
+
+    fun hasUsableIpv6(): Boolean = hasDefaultV6 || hasGlobalIpv6Address
+
+    fun interfaceNameForFamily(forIpv6: Boolean): String? =
+        if (forIpv6) {
+            baseInterfaceName
+        } else if (!hasDefaultV4 && !hasIpv4Address && !stackedIpv4InterfaceName.isNullOrBlank()) {
+            stackedIpv4InterfaceName
+        } else {
+            baseInterfaceName
+        }
+}
+
+internal object LinkPropertiesSnapshotBuilder {
+    fun fromLinkProperties(lp: LinkProperties?): NetworkLinkSnapshot? {
+        if (lp == null) return null
+        val baseIface = lp.interfaceName?.takeIf { it.isNotBlank() }
+        val hasV4Addr = lp.linkAddresses.any { it.address is Inet4Address }
+        val hasGlobalV6 =
+            lp.linkAddresses.any { la ->
+                val addr = la.address
+                addr is Inet6Address &&
+                    !addr.isLinkLocalAddress &&
+                    !addr.isLoopbackAddress &&
+                    !addr.isAnyLocalAddress &&
+                    !addr.isMulticastAddress
+            }
+        val hasDefaultV4 = lp.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address }
+        val hasDefaultV6 = lp.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address }
+        val stackedV4 = extractStackedIpv4Interface(lp)
+        return NetworkLinkSnapshot(
+            baseInterfaceName = baseIface,
+            stackedIpv4InterfaceName = stackedV4,
+            hasDefaultV4 = hasDefaultV4,
+            hasDefaultV6 = hasDefaultV6,
+            hasIpv4Address = hasV4Addr,
+            hasGlobalIpv6Address = hasGlobalV6,
+        )
+    }
+
+    private fun extractStackedIpv4Interface(lp: LinkProperties): String? {
+        val stacked =
+            try {
+                @Suppress("UNCHECKED_CAST")
+                lp.javaClass.getMethod("getStackedLinks").invoke(lp) as? List<LinkProperties>
+            } catch (_: Exception) {
+                null
+            }
+                ?: return null
+        for (link in stacked) {
+            val iface = link.interfaceName?.takeIf { it.isNotBlank() } ?: continue
+            val hasV4 =
+                link.linkAddresses.any { it.address is Inet4Address } ||
+                    link.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address } ||
+                    iface.startsWith("v4-")
+            if (hasV4) return iface
+        }
+        return null
+    }
+}
+
 internal interface NetworkAvailabilityObserver {
     fun hasUsableNetwork(): Boolean
     fun markTunnelConnected()
@@ -136,6 +206,7 @@ internal class ActiveNetworkMonitor(
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val tracker = PhysicalNetworkTracker()
     private val knownNetworks = ConcurrentHashMap<Long, Network>()
+    private val linkSnapshots = ConcurrentHashMap<Long, NetworkLinkSnapshot>()
     private val initialSeedLatch = CountDownLatch(1)
     @Volatile
     private var seeding = false
@@ -146,11 +217,21 @@ internal class ActiveNetworkMonitor(
         object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 knownNetworks[network.networkHandle] = network
+                updateLinkSnapshot(network, connectivityManager.getLinkProperties(network))
                 val tier = tierFor(connectivityManager.getNetworkCapabilities(network))
                 val event = tracker.onNetworkAvailable(network.networkHandle, tier)
                 initialSeedLatch.countDown()
                 if (!seeding) {
                     dispatch(event)
+                }
+            }
+
+            override fun onLinkPropertiesChanged(
+                network: Network,
+                linkProperties: LinkProperties,
+            ) {
+                if (knownNetworks.containsKey(network.networkHandle)) {
+                    updateLinkSnapshot(network, linkProperties)
                 }
             }
 
@@ -162,6 +243,7 @@ internal class ActiveNetworkMonitor(
                     return
                 }
                 knownNetworks[network.networkHandle] = network
+                updateLinkSnapshot(network, connectivityManager.getLinkProperties(network))
                 val tier = tierFor(networkCapabilities)
                 val event = tracker.onCapabilitiesChanged(network.networkHandle, tier)
                 initialSeedLatch.countDown()
@@ -172,6 +254,7 @@ internal class ActiveNetworkMonitor(
 
             override fun onLost(network: Network) {
                 knownNetworks.remove(network.networkHandle)
+                linkSnapshots.remove(network.networkHandle)
                 dispatch(tracker.onNetworkLost(network.networkHandle))
             }
 
@@ -207,9 +290,32 @@ internal class ActiveNetworkMonitor(
         val caps = connectivityManager.getNetworkCapabilities(network) ?: return
         if (isUsablePhysicalCapabilities(caps)) {
             knownNetworks[network.networkHandle] = network
+            updateLinkSnapshot(network, connectivityManager.getLinkProperties(network))
             tracker.onNetworkAvailable(network.networkHandle, tierFor(caps))
         }
     }
+
+    private fun updateLinkSnapshot(network: Network, linkProperties: LinkProperties?) {
+        val snapshot = LinkPropertiesSnapshotBuilder.fromLinkProperties(linkProperties)
+        if (snapshot != null) {
+            linkSnapshots[network.networkHandle] = snapshot
+        }
+    }
+
+    private fun activeLinkSnapshot(): NetworkLinkSnapshot? {
+        val net = activePhysicalNetwork() ?: return null
+        return linkSnapshots[net.networkHandle]
+            ?: LinkPropertiesSnapshotBuilder.fromLinkProperties(connectivityManager.getLinkProperties(net))?.also {
+                linkSnapshots[net.networkHandle] = it
+            }
+    }
+
+    fun hasUsableIpv4(): Boolean = activeLinkSnapshot()?.hasUsableIpv4() ?: true
+
+    fun hasUsableIpv6(): Boolean = activeLinkSnapshot()?.hasUsableIpv6() ?: false
+
+    fun activeInterfaceName(forIpv6: Boolean): String? =
+        activeLinkSnapshot()?.interfaceNameForFamily(forIpv6) ?: interfaceNameFor(activePhysicalNetwork())
 
     private fun isUsablePhysicalCapabilities(caps: NetworkCapabilities): Boolean =
         caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -226,7 +332,7 @@ internal class ActiveNetworkMonitor(
     fun interfaceNameFor(network: Network?): String? =
         network?.let { connectivityManager.getLinkProperties(it)?.interfaceName }?.takeIf { it.isNotBlank() }
 
-    fun activeInterfaceName(): String? = interfaceNameFor(activePhysicalNetwork())
+    fun activeInterfaceName(): String? = activeInterfaceName(forIpv6 = false)
 
     internal fun bindSocketFd(fd: Int, tag: String, logPrefix: String, noNetworkLogLevel: Int = Log.DEBUG): Boolean {
         val network = activePhysicalNetwork()
@@ -265,6 +371,12 @@ internal class ActiveNetworkMonitor(
                 ?.ifEmpty { "none" }
                 ?: "none"
         val v6Count = lp?.linkAddresses?.count { it.address is Inet6Address } ?: 0
+        val v6HasGlobal =
+            lp?.linkAddresses?.any { la ->
+                val addr = la.address
+                addr is Inet6Address && !addr.isLinkLocalAddress && !addr.isLoopbackAddress && !addr.isAnyLocalAddress &&
+                    !addr.isMulticastAddress
+            } == true
         val defaultV4 = lp?.routes?.any { it.isDefaultRoute && it.destination.address is Inet4Address } == true
         val defaultV6 = lp?.routes?.any { it.isDefaultRoute && it.destination.address is Inet6Address } == true
         val gwV4 =
@@ -273,6 +385,8 @@ internal class ActiveNetworkMonitor(
                 ?.gateway
                 ?.hostAddress
                 ?: "none"
+        val gwV6Present =
+            lp?.routes?.any { it.isDefaultRoute && it.destination.address is Inet6Address && it.gateway != null } == true
         val dnsList = lp?.dnsServers.orEmpty()
         val dnsSummary =
             if (dnsList.isEmpty()) {
@@ -304,7 +418,7 @@ internal class ActiveNetworkMonitor(
             "internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
             "metered=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false} " +
             "linkMtu=${lp?.mtu ?: 0} " +
-            "v4=$v4Addrs v6Count=$v6Count defaultV4=$defaultV4 defaultV6=$defaultV6 gwV4=$gwV4 " +
+            "v4=$v4Addrs v6Count=$v6Count v6HasGlobal=$v6HasGlobal defaultV4=$defaultV4 defaultV6=$defaultV6 gwV4=$gwV4 gwV6=$gwV6Present " +
             "$dnsSummary privateDns=$privateDnsMode " +
             "defaultNetMatches=$defaultMatches dataSaver=${connectivityManager.restrictBackgroundStatus} " +
             "trackedNets=[$trackedSummary]"
@@ -332,6 +446,7 @@ internal class ActiveNetworkMonitor(
         if (!registered) return
         registered = false
         knownNetworks.clear()
+        linkSnapshots.clear()
         try {
             connectivityManager.unregisterNetworkCallback(callback)
         } catch (_: IllegalArgumentException) {

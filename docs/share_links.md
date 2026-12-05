@@ -9,7 +9,7 @@ A `tf://` link carries one TunnelForge profile and can be opened by Android or p
 The grammar is `tf://<server>[?query]`.
 
 - The scheme is case-insensitive.
-- `<server>` is the host only. Userinfo, a port, and a path are rejected. `/` is accepted as the empty path.
+- `<server>` is the host only (bracket IPv6 literals per RFC 3986, e.g. `tf://[2001:db8::1]?...`). Userinfo, a port, and a path are rejected. `/` is accepted as the empty path.
 - Fragments are rejected.
 - Query values use UTF-8 percent encoding. Encode spaces as `%20` and non-ASCII text as UTF-8 bytes.
 - Unknown query keys are ignored.
@@ -23,9 +23,11 @@ The grammar is `tf://<server>[?query]`.
 | `user` | VPN username. |
 | `password` | VPN password. |
 | `psk` | L2TP/L2TPv3 IPsec pre-shared key. PPTP ignores this value. |
-| `dns` | Repeatable manual DNS server. At most two unique values are kept. A bare host uses UDP. `tcp://`, `tls://`, and `https://` select DNS transports. No `dns` means automatic DNS. |
+| `dns` | Repeatable manual DNS server. At most two unique values are kept. A bare host or IPv4/IPv6 literal uses UDP. `tcp://`, `tls://`, and `https://` select DNS transports (hostnames and IPv4/IPv6 literals are supported; bracket IPv6 literals inside URIs, e.g. `tls://[2606:4700:4700::1111]` or `https://[2606:4700:4700::1111]/dns-query`). No `dns` means automatic DNS. |
 | `mtu` | Optional integer MTU. When omitted, MTU is negotiated automatically via PPP LCP. Values are clamped to `576` through `1450`. |
 | `forceUserspaceVpn` | Optional L2TP/L2TPv3 flag (`1` or `true` to bypass the root kernel backend on rooted devices; `0` or `false` uses the default root-first behavior). Ignored for PPTP and omitted when disabled. |
+| `disableIpv6` | Optional flag (`1` or `true` to force IPv4-only outer server resolution, skip IPV6CP negotiation, and restrict custom DNS resolution to IPv4; `0` or `false` uses dual-stack). Applies to L2TP, L2TPv3, and PPTP; omitted when disabled. |
+| `l2tpv3Mode` | Optional L2TPv3 transport (`udp1701` by default; `ip115` selects L2TPv3 over IP protocol 115, which requires root and is coerced to `udp1701` on unrooted devices). |
 
 For HTTPS DNS, use `https://host/path` to preserve a DoH endpoint path. Query values are decoded once before validation.
 
@@ -69,7 +71,7 @@ tf://vpn.example.com
 
 ## Errors
 
-A link is invalid when it uses a legacy compressed `tf://p/...` form, has malformed percent escapes, lacks a server, includes userinfo, a port, a path other than `/`, or a fragment. Non-integer MTU values, unsupported protocols, invalid DNS values, and more than two unique DNS servers are rejected.
+A link is invalid when it uses a legacy compressed `tf://p/...` form, has malformed percent escapes, lacks a server, includes userinfo, a port, a path other than `/`, or a fragment. Non-integer MTU values, unsupported protocols, invalid DNS values, more than two unique DNS servers, PPTP with an IPv6 literal server, and `disableIpv6=1` combined with an IPv6 literal server or IPv6 literal custom DNS are rejected.
 
 ## Opening links on Android
 

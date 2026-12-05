@@ -117,9 +117,7 @@ static void msb_reader_init(msb_reader_t *r, const uint8_t *buf, size_t len) {
   r->bit_cnt = 0u;
 }
 
-static size_t msb_reader_rem_bits(const msb_reader_t *r) {
-  return (r->len - r->byte_pos) * 8u + (size_t)r->bit_cnt;
-}
+static size_t msb_reader_rem_bits(const msb_reader_t *r) { return (r->len - r->byte_pos) * 8u + (size_t)r->bit_cnt; }
 
 static int msb_reader_get(msb_reader_t *r, uint8_t nbits, uint32_t *out) {
   while (r->bit_cnt < nbits) {
@@ -270,8 +268,8 @@ int ppp_comp_mppc_compress_body(ppp_comp_state_t *s, const uint8_t *plain, size_
   return (int)w.byte_pos;
 }
 
-int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t ccount, const uint8_t *in,
-                                  size_t in_len, uint8_t *out, size_t cap, size_t *out_len) {
+int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t ccount, const uint8_t *in, size_t in_len,
+                                  uint8_t *out, size_t cap, size_t *out_len) {
   if (s == NULL || !s->enabled || s->algo != PPP_COMP_ALGO_MPPC || s->mppc == NULL || in == NULL || out == NULL ||
       out_len == NULL || in_len == 0u) {
     return PPP_COMP_ERR;
@@ -726,9 +724,10 @@ static void deflate_encode_length(uint16_t len, uint16_t *sym_out, uint8_t *ebit
 }
 
 static void deflate_encode_dist(uint16_t dist, uint16_t *sym_out, uint8_t *ebits_out, uint32_t *eval_out) {
-  static const uint16_t k_base[30] = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
-                                      193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-  static const uint8_t k_ext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+  static const uint16_t k_base[30] = {1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+                                      33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+                                      1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static const uint8_t k_ext[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
                                     6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
   for (size_t i = 0u; i < 30u; i++) {
     uint32_t next_base = (i == 29u) ? 32769u : (uint32_t)k_base[i + 1u];
@@ -861,7 +860,8 @@ static int deflate_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_
   }
 
   /* Finish Fixed Huffman block (256), then emit BFINAL=0 BTYPE=00 sync marker header and byte-align. */
-  if (!expanded && (deflate_write_fixed_lit(&w, 256u) != 0 || lsb_writer_put(&w, 0u, 3u) != 0 || lsb_writer_flush(&w) != 0))
+  if (!expanded &&
+      (deflate_write_fixed_lit(&w, 256u) != 0 || lsb_writer_put(&w, 0u, 3u) != 0 || lsb_writer_flush(&w) != 0))
     expanded = 1;
   if (!expanded && 2u + w.byte_pos >= plain_len)
     expanded = 1;
@@ -888,9 +888,10 @@ static int deflate_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t
                                           31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258};
   static const uint8_t k_len_ext[29] = {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2,
                                         2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0};
-  static const uint16_t k_dist_base[30] = {1,   2,   3,   4,   5,   7,    9,    13,   17,   25,   33,   49,   65,    97,    129,
-                                           193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
-  static const uint8_t k_dist_ext[30] = {0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6,
+  static const uint16_t k_dist_base[30] = {1,    2,    3,    4,    5,    7,    9,    13,    17,    25,
+                                           33,   49,   65,   97,   129,  193,  257,  385,   513,   769,
+                                           1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577};
+  static const uint8_t k_dist_ext[30] = {0, 0, 0, 0, 1, 1, 2, 2,  3,  3,  4,  4,  5,  5,  6,
                                          6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13};
 
   ppp_comp_deflate_ctx_t *d = s->deflate;
@@ -1064,7 +1065,8 @@ static int bsd_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_t pl
     } else {
       if (!expanded && msb_writer_put(&w, ent, b->n_bits) != 0)
         expanded = 1;
-      /* TX already inserted the next code before writing ent, so advance bit width one code later to stay aligned with RX. */
+      /* TX already inserted the next code before writing ent, so advance bit width one code later to stay aligned with
+       * RX. */
       if (b->free_ent - 1u > b->maxcode && b->n_bits < s->param) {
         b->n_bits++;
         b->maxcode = (1u << b->n_bits) - 1u;

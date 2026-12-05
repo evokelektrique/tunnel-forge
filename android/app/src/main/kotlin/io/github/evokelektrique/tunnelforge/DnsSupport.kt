@@ -10,6 +10,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.Inet4Address
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.URI
@@ -34,7 +35,7 @@ internal enum class DnsProtocol(
     ;
 
     val requiresHostname: Boolean
-        get() = this == dnsOverTls || this == dnsOverHttps
+        get() = false
 
     companion object {
         fun fromWireValue(raw: String?): DnsProtocol =
@@ -50,8 +51,12 @@ internal data class DnsServerConfig(
 internal data class ResolvedDnsServerConfig(
     val host: String,
     val protocol: DnsProtocol,
-    val resolvedIpv4: String,
-    val resolvedIpv4Candidates: List<String> = listOf(resolvedIpv4),
+    val resolvedIpv4: String = "",
+    val resolvedIpv4Candidates: List<String> =
+        if (resolvedIpv4.isNotEmpty()) listOf(resolvedIpv4) else emptyList(),
+    val resolvedIp: String = resolvedIpv4,
+    val resolvedIpCandidates: List<String> =
+        resolvedIpv4Candidates.ifEmpty { if (resolvedIp.isNotEmpty()) listOf(resolvedIp) else emptyList() },
     val tlsHostname: String = host,
     val requestAuthority: String = host,
     val requestPath: String = DOH_PATH,
@@ -64,7 +69,20 @@ internal data class ResolvedDnsServerConfig(
         get() = requestPath
 
     val ipv4Candidates: List<String>
-        get() = resolvedIpv4Candidates.distinct().ifEmpty { listOf(resolvedIpv4) }
+        get() = ipCandidates
+
+    val ipCandidates: List<String>
+        get() =
+            resolvedIpCandidates
+                .distinct()
+                .ifEmpty {
+                    resolvedIpv4Candidates.distinct().ifEmpty {
+                        listOfNotNull(
+                            resolvedIp.takeIf { it.isNotEmpty() }
+                                ?: resolvedIpv4.takeIf { it.isNotEmpty() },
+                        )
+                    }
+                }
 }
 
 private data class ParsedDoHEndpoint(
@@ -90,7 +108,12 @@ internal object DnsConfigSupport {
         return out
     }
 
-    fun negotiatedServers(primaryDns: IntArray, secondaryDns: IntArray): List<ResolvedDnsServerConfig> {
+    fun negotiatedServers(
+        primaryDns: IntArray,
+        secondaryDns: IntArray,
+        primaryDnsIpv6: ByteArray? = null,
+        secondaryDnsIpv6: ByteArray? = null,
+    ): List<ResolvedDnsServerConfig> {
         val out = mutableListOf<ResolvedDnsServerConfig>()
         val seen = linkedSetOf<String>()
         listOfNotNull(ipv4FromOctets(primaryDns), ipv4FromOctets(secondaryDns)).forEach { ip ->
@@ -100,6 +123,20 @@ internal object DnsConfigSupport {
                         host = ip,
                         protocol = DnsProtocol.dnsOverUdp,
                         resolvedIpv4 = ip,
+                        resolvedIp = ip,
+                    ),
+                )
+            }
+        }
+        listOfNotNull(ipv6FromBytes(primaryDnsIpv6), ipv6FromBytes(secondaryDnsIpv6)).forEach { ip6 ->
+            if (seen.add(ip6)) {
+                out.add(
+                    ResolvedDnsServerConfig(
+                        host = ip6,
+                        protocol = DnsProtocol.dnsOverUdp,
+                        resolvedIpv4 = "",
+                        resolvedIp = ip6,
+                        resolvedIpCandidates = listOf(ip6),
                     ),
                 )
             }
@@ -110,7 +147,8 @@ internal object DnsConfigSupport {
     @Throws(IOException::class)
     fun resolveUpstreamServers(
         servers: List<DnsServerConfig>,
-        hostnameResolver: (String) -> List<String> = ::resolveIpv4HostnameCandidates,
+        disableIpv6: Boolean = false,
+        hostnameResolver: (String) -> List<String> = { host -> resolveIpHostnameCandidates(host, disableIpv6) },
     ): List<ResolvedDnsServerConfig> {
         val sanitized = sanitize(servers)
         val out = mutableListOf<ResolvedDnsServerConfig>()
@@ -122,20 +160,33 @@ internal object DnsConfigSupport {
                     null
                 }
             val resolveHost = dohEndpoint?.hostname ?: server.host
-            val resolvedIpv4Candidates =
-                resolveHost.toIpv4LiteralOrNull()?.let { listOf(it) }
+            val rawCandidates =
+                resolveHost.toIpLiteralOrNull()?.let { listOf(it) }
                     ?: hostnameResolver(resolveHost).distinct()
-            val resolvedIpv4 =
-                resolvedIpv4Candidates.firstOrNull()
-                    ?: throw IOException("Could not resolve IPv4 address for ${resolveHost.trim()}")
+            val filtered =
+                if (disableIpv6) {
+                    rawCandidates.filter { it.toIpv4LiteralOrNull() != null }
+                } else {
+                    val v4 = rawCandidates.filter { it.toIpv4LiteralOrNull() != null }
+                    val v6 = rawCandidates.mapNotNull { it.toIpv6LiteralOrNull() }
+                    (v4 + v6).distinct()
+                }
+            val resolvedIp =
+                filtered.firstOrNull()
+                    ?: throw IOException("Could not resolve IP address for ${resolveHost.trim()}")
+            val v4Candidates = filtered.filter { it.toIpv4LiteralOrNull() != null }
+            val defaultAuthority =
+                if (resolveHost.toIpv6LiteralOrNull() != null) "[$resolveHost]" else resolveHost
             out.add(
                 ResolvedDnsServerConfig(
                     host = server.host,
                     protocol = server.protocol,
-                    resolvedIpv4 = resolvedIpv4,
-                    resolvedIpv4Candidates = resolvedIpv4Candidates,
-                    tlsHostname = dohEndpoint?.hostname ?: server.host,
-                    requestAuthority = dohEndpoint?.authority ?: server.host,
+                    resolvedIpv4 = v4Candidates.firstOrNull() ?: "",
+                    resolvedIpv4Candidates = v4Candidates,
+                    resolvedIp = resolvedIp,
+                    resolvedIpCandidates = filtered,
+                    tlsHostname = dohEndpoint?.hostname ?: resolveHost,
+                    requestAuthority = dohEndpoint?.authority ?: defaultAuthority,
                     requestPath = dohEndpoint?.requestTarget ?: DOH_PATH,
                     overridePort = dohEndpoint?.port,
                 ),
@@ -150,19 +201,15 @@ internal object DnsConfigSupport {
         if (server.protocol == DnsProtocol.dnsOverHttps) {
             return parseDoHEndpoint(host) != null
         }
-        return if (server.protocol.requiresHostname) {
-            host.toIpv4LiteralOrNull() == null && isValidHostname(host)
-        } else {
-            host.toIpv4LiteralOrNull() != null || isValidHostname(host)
-        }
+        return host.toIpLiteralOrNull() != null || isValidHostname(host)
     }
 
     fun validationMessage(label: String, server: DnsServerConfig): String {
         val requirement =
             when (server.protocol) {
-                DnsProtocol.dnsOverTcp, DnsProtocol.dnsOverUdp -> "a hostname or IPv4 address"
-                DnsProtocol.dnsOverTls -> "a hostname"
-                DnsProtocol.dnsOverHttps -> "a hostname or HTTPS URL"
+                DnsProtocol.dnsOverTcp, DnsProtocol.dnsOverUdp, DnsProtocol.dnsOverTls ->
+                    "a hostname or IPv4/IPv6 address"
+                DnsProtocol.dnsOverHttps -> "a hostname, IPv4/IPv6 address, or HTTPS URL"
             }
         return "$label must be $requirement for ${server.protocol.displayLabel}"
     }
@@ -173,7 +220,7 @@ internal object DnsConfigSupport {
         return if (server.protocol == DnsProtocol.dnsOverHttps) {
             parseDoHEndpoint(host)?.normalized ?: host
         } else {
-            host
+            host.toIpv6LiteralOrNull() ?: host.toIpv4LiteralOrNull() ?: host
         }
     }
 
@@ -181,30 +228,50 @@ internal object DnsConfigSupport {
         val token = value.trim()
         if (token.isEmpty()) return null
         val hasScheme = token.contains("://")
+        val bareIpv6 = if (!hasScheme && !token.startsWith('[') && !token.contains('/') && !token.contains('?')) {
+            token.toIpv6LiteralOrNull()
+        } else {
+            null
+        }
+        val parseTarget =
+            when {
+                hasScheme -> token
+                bareIpv6 != null -> "https://[$bareIpv6]"
+                else -> "https://$token"
+            }
         val uri =
             try {
-                URI(if (hasScheme) token else "https://$token")
+                URI(parseTarget)
             } catch (_: IllegalArgumentException) {
                 return null
             }
         if (uri.scheme?.lowercase() != "https" || !uri.userInfo.isNullOrEmpty() || !uri.fragment.isNullOrEmpty()) {
             return null
         }
-        val normalizedHost = uri.host ?: return null
-        if (
-            normalizedHost.isEmpty() ||
-                normalizedHost.toIpv4LiteralOrNull() != null ||
-                !isValidHostname(normalizedHost)
-        ) {
-            return null
-        }
+        val rawUriHost = uri.host ?: return null
+        val unwrappedHost =
+            if (rawUriHost.startsWith('[') && rawUriHost.endsWith(']') && rawUriHost.length > 2) {
+                rawUriHost.substring(1, rawUriHost.length - 1)
+            } else {
+                rawUriHost
+            }
+        val canonicalIpv6 = unwrappedHost.toIpv6LiteralOrNull()
+        val canonicalIpv4 = if (canonicalIpv6 == null) unwrappedHost.toIpv4LiteralOrNull() else null
+        val normalizedHost =
+            when {
+                canonicalIpv6 != null -> canonicalIpv6
+                canonicalIpv4 != null -> canonicalIpv4
+                unwrappedHost.isNotEmpty() && isValidHostname(unwrappedHost) -> unwrappedHost
+                else -> return null
+            }
         val explicitTarget =
             hasScheme ||
                 token.contains('/') ||
                 token.contains('?') ||
-                token.contains(':')
+                uri.port >= 0
+        val authorityHost = if (canonicalIpv6 != null) "[$normalizedHost]" else normalizedHost
         val authority = buildString {
-            append(normalizedHost)
+            append(authorityHost)
             if (uri.port >= 0) {
                 append(':')
                 append(uri.port)
@@ -234,16 +301,27 @@ internal object DnsConfigSupport {
         )
     }
 
-    private fun resolveIpv4HostnameCandidates(host: String): List<String> {
-        val resolved =
-            InetAddress.getAllByName(host.trim())
-                .filterIsInstance<Inet4Address>()
-                .mapNotNull { it.hostAddress }
-                .distinct()
+    private fun resolveIpHostnameCandidates(host: String, disableIpv6: Boolean = false): List<String> {
+        val addrs = InetAddress.getAllByName(host.trim())
+        val v4 = addrs.filterIsInstance<Inet4Address>().mapNotNull { it.hostAddress }
+        val v6 =
+            if (disableIpv6) {
+                emptyList()
+            } else {
+                addrs.filterIsInstance<Inet6Address>().map { it.address.toRfc5952Ipv6Literal() }
+            }
+        val resolved = (v4 + v6).distinct()
         if (resolved.isEmpty()) {
-            throw IOException("Could not resolve IPv4 address for ${host.trim()}")
+            throw IOException("Could not resolve IP address for ${host.trim()}")
         }
         return resolved
+    }
+
+    private fun ipv6FromBytes(bytes: ByteArray?): String? {
+        if (bytes == null || bytes.size < 16) return null
+        val slice = if (bytes.size == 16) bytes else bytes.copyOf(16)
+        if (slice.all { it == 0.toByte() }) return null
+        return slice.toRfc5952Ipv6Literal()
     }
 
     private fun ipv4FromOctets(octets: IntArray?): String? {
@@ -301,6 +379,10 @@ internal class DirectDnsExchangeClient(
     private val logger: (Int, String) -> Unit,
     private val socketProtector: DnsSocketProtector = DnsSocketProtector.None,
     private val nowMs: () -> Long = { System.currentTimeMillis() },
+    private val physicalHasIpv4: () -> Boolean = { true },
+    private val physicalHasIpv6: () -> Boolean = { true },
+    private val tunnelHasIpv4: Boolean = true,
+    private val tunnelHasIpv6: Boolean = true,
 ) : DnsExchangeClient {
     private val protectFallbackLogged = AtomicBoolean(false)
     private val protectedRouteFailures = ConcurrentHashMap<DnsUpstreamKey, Long>()
@@ -315,10 +397,10 @@ internal class DirectDnsExchangeClient(
             } catch (e: IOException) {
                 lastError = e
                 val hasNext = index < servers.lastIndex
-                logger(
-                    Log.WARN,
-                    "dns upstream failover protocol=${server.protocol.wireValue} host=${server.host} ip=${server.resolvedIpv4} error=${e.message}${if (hasNext) " next=${servers[index + 1].host}" else ""}",
-                )
+        logger(
+            Log.WARN,
+            "dns upstream failover protocol=${server.protocol.wireValue} host=${server.host} ip=${server.resolvedIp.ifEmpty { server.resolvedIpv4 }} error=${e.message}${if (hasNext) " next=${servers[index + 1].host}" else ""}",
+        )
             }
         }
         throw lastError ?: IOException("No DNS upstream servers are available.")
@@ -356,7 +438,7 @@ internal class DirectDnsExchangeClient(
                 }
             }
         }
-        throw lastError ?: IOException("DNS upstream ${server.host} has no IPv4 candidates.")
+        throw lastError ?: IOException("DNS upstream ${server.host} has no usable IP candidates.")
     }
 
     @Throws(IOException::class)
@@ -386,11 +468,19 @@ internal class DirectDnsExchangeClient(
                 protectDatagramSocket(socket, server, candidateIp)
             }
             socket.soTimeout = DNS_READ_TIMEOUT_MS
-            socket.connect(InetSocketAddress(candidateIp, server.port))
-            socket.send(DatagramPacket(query, query.size))
+            try {
+                socket.connect(InetSocketAddress(candidateIp, server.port))
+                socket.send(DatagramPacket(query, query.size))
+            } catch (e: IOException) {
+                throw DnsUpstreamIOException(DnsFailurePhase.Connect, "DNS-over-UDP connect/send failed: ${e.message}", e)
+            }
             val buffer = ByteArray(MAX_DNS_PACKET_LEN)
             val packet = DatagramPacket(buffer, buffer.size)
-            socket.receive(packet)
+            try {
+                socket.receive(packet)
+            } catch (e: IOException) {
+                throw DnsUpstreamIOException(DnsFailurePhase.Connect, "DNS-over-UDP receive failed: ${e.message}", e)
+            }
             return packet.data.copyOf(packet.length)
         }
     }
@@ -521,10 +611,16 @@ internal class DirectDnsExchangeClient(
     }
 
     private fun orderedRoutes(server: ResolvedDnsServerConfig, candidateIp: String): List<DnsUpstreamRoute> {
-        // A DNS server on a private address (e.g. a corporate resolver such as 10.0.0.53) is only reachable
-        // through the tunnel: never send it outside the VPN, whatever the protocol (UDP has no other fallback).
-        if (isPrivateIpv4(candidateIp)) return listOf(DnsUpstreamRoute.UnprotectedFallback)
-        if (!server.protocol.supportsRouteFallback) return listOf(DnsUpstreamRoute.Protected)
+        // Private IPv4 (RFC 1918 / CGNAT) and IPv6 ULA / link-local resolvers are tunnel-internal: route via TUN.
+        if (isPrivateIp(candidateIp)) return listOf(DnsUpstreamRoute.UnprotectedFallback)
+        val isIpv6 = candidateIp.toIpv6LiteralOrNull() != null
+        val physicalCanReach = if (isIpv6) physicalHasIpv6() else physicalHasIpv4()
+        val tunnelCanReach = if (isIpv6) tunnelHasIpv6 else tunnelHasIpv4
+        if (!physicalCanReach && tunnelCanReach) {
+            return listOf(DnsUpstreamRoute.UnprotectedFallback)
+        }
+        val canFallbackViaTunnel = tunnelCanReach && (server.protocol.supportsRouteFallback || !physicalCanReach)
+        if (!canFallbackViaTunnel) return listOf(DnsUpstreamRoute.Protected)
         val preferred = preferredUpstreams[server.key]
         if (preferred?.candidateIp == candidateIp && preferred.route == DnsUpstreamRoute.UnprotectedFallback) {
             return listOf(DnsUpstreamRoute.UnprotectedFallback, DnsUpstreamRoute.Protected)
@@ -541,8 +637,7 @@ internal class DirectDnsExchangeClient(
         error: IOException,
         routeOrder: List<DnsUpstreamRoute>,
     ): Boolean =
-        server.protocol.supportsRouteFallback &&
-            error.failurePhase == DnsFailurePhase.Connect &&
+        error.failurePhase == DnsFailurePhase.Connect &&
             routeOrder.contains(DnsUpstreamRoute.UnprotectedFallback)
 
     private fun markProtectedRouteFailed(server: ResolvedDnsServerConfig, candidateIp: String) {
@@ -579,8 +674,14 @@ internal class DirectDnsExchangeClient(
                 DnsUpstreamRoute.UnprotectedFallback -> "vpn"
             }
 
-    /** RFC 1918 private ranges and RFC 6598 shared address space (100.64.0.0/10). */
-    private fun isPrivateIpv4(ip: String): Boolean {
+    /** RFC 1918, CGNAT (100.64.0.0/10), IPv6 ULA (fc00::/7), and IPv6 link-local (fe80::/10). */
+    private fun isPrivateIp(ip: String): Boolean {
+        val v6 = ip.toIpv6BytesOrNull()
+        if (v6 != null) {
+            val b0 = v6[0].toInt() and 0xff
+            val b1 = v6[1].toInt() and 0xff
+            return (b0 and 0xfe) == 0xfc || (b0 == 0xfe && (b1 and 0xc0) == 0x80)
+        }
         val parts = ip.trim().split('.')
         if (parts.size != 4) return false
         val octets = parts.map { it.toIntOrNull() ?: return false }
@@ -594,7 +695,11 @@ internal class DirectDnsExchangeClient(
     }
 
     private val DnsProtocol.supportsRouteFallback: Boolean
-        get() = this == DnsProtocol.dnsOverTcp || this == DnsProtocol.dnsOverTls || this == DnsProtocol.dnsOverHttps
+        get() =
+            this == DnsProtocol.dnsOverUdp ||
+                this == DnsProtocol.dnsOverTcp ||
+                this == DnsProtocol.dnsOverTls ||
+                this == DnsProtocol.dnsOverHttps
 
     private val ResolvedDnsServerConfig.key: DnsServerKey
         get() = DnsServerKey(host = host, protocol = protocol, port = port)
@@ -731,12 +836,22 @@ internal fun exchangeDnsOverHttps(
 
 internal fun openTlsSocket(socket: Socket, server: ResolvedDnsServerConfig): SSLSocket {
     val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-    val sslSocket = factory.createSocket(socket, server.tlsHostname, server.port, true) as SSLSocket
+    val rawHost = server.tlsHostname.trim()
+    val peerHost =
+        if (rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2) {
+            rawHost.substring(1, rawHost.length - 1)
+        } else {
+            rawHost
+        }
+    val sslSocket = factory.createSocket(socket, peerHost, server.port, true) as SSLSocket
     val parameters = sslSocket.sslParameters
     parameters.endpointIdentificationAlgorithm = "HTTPS"
-    try {
-        parameters.serverNames = listOf(SNIHostName(server.tlsHostname))
-    } catch (_: IllegalArgumentException) {
+    // RFC 6066 section 3: omit SNI for IPv4/IPv6 literals while keeping strict HTTPS IP-SAN verification.
+    if (peerHost.toIpLiteralOrNull() == null) {
+        try {
+            parameters.serverNames = listOf(SNIHostName(peerHost))
+        } catch (_: IllegalArgumentException) {
+        }
     }
     sslSocket.sslParameters = parameters
     sslSocket.soTimeout = DNS_READ_TIMEOUT_MS

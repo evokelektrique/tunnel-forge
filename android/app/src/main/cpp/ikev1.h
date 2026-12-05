@@ -7,6 +7,8 @@
 #include <stdint.h>
 #include <sys/socket.h>
 
+#define IKE_CONNECT_ERR_IPV6_NATT_REQUIRED (-3)
+
 typedef struct {
   uint8_t icookie[8];
   uint8_t rcookie[8];
@@ -47,7 +49,7 @@ int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_k
  * When @p root_cfg is NULL or !root_cfg->use_root, behaves identically to ikev1_connect().
  */
 int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                     const l2tp_root_config_t *root_cfg);
+                     const l2tp_root_config_t *root_cfg, int disable_ipv6);
 
 /**
  * Best-effort encrypted ISAKMP Informational Delete for active ESP and Phase-1 SAs.

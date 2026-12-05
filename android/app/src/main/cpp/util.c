@@ -34,17 +34,43 @@ typedef struct {
 } tunnel_sensitive_key_t;
 
 static const tunnel_sensitive_key_t k_sensitive_keys[] = {
-    {"password", "[REDACTED]"},      {"psk", "[REDACTED]"},
-    {"secret", "[REDACTED]"},        {"token", "[REDACTED]"},
-    {"cookie", "[REDACTED]"},        {"authorization", "[REDACTED]"},
-    {"user", "[REDACTED]"},          {"username", "[REDACTED]"},
-    {"server", "[REDACTED_HOST]"},   {"host", "[REDACTED_HOST]"},
-    {"dns", "[REDACTED_HOST]"},      {"uri", "[REDACTED_URI]"},
-    {"url", "[REDACTED_URI]"},       {"target", "[REDACTED_TARGET]"},
-    {"from", "[REDACTED_TARGET]"},   {"next", "[REDACTED_HOST]"},
-    {"resolved", "[REDACTED_HOST]"}, {"source", "[REDACTED_HOST]"},
-    {"expected", "[REDACTED_HOST]"}, {"hostname", "[REDACTED_HOST]"},
-    {"ip", "[REDACTED_HOST]"},       {"clientIpv4", "[REDACTED_HOST]"},
+    {"password", "[REDACTED]"},
+    {"psk", "[REDACTED]"},
+    {"secret", "[REDACTED]"},
+    {"token", "[REDACTED]"},
+    {"cookie", "[REDACTED]"},
+    {"authorization", "[REDACTED]"},
+    {"user", "[REDACTED]"},
+    {"username", "[REDACTED]"},
+    {"server", "[REDACTED_HOST]"},
+    {"host", "[REDACTED_HOST]"},
+    {"dns", "[REDACTED_HOST]"},
+    {"primary_dns", "[REDACTED_HOST]"},
+    {"secondary_dns", "[REDACTED_HOST]"},
+    {"dns1", "[REDACTED_HOST]"},
+    {"dns2", "[REDACTED_HOST]"},
+    {"uri", "[REDACTED_URI]"},
+    {"url", "[REDACTED_URI]"},
+    {"target", "[REDACTED_TARGET]"},
+    {"from", "[REDACTED_TARGET]"},
+    {"next", "[REDACTED_HOST]"},
+    {"resolved", "[REDACTED_HOST]"},
+    {"source", "[REDACTED_HOST]"},
+    {"expected", "[REDACTED_HOST]"},
+    {"hostname", "[REDACTED_HOST]"},
+    {"ip", "[REDACTED_HOST]"},
+    {"ipv6", "[REDACTED_HOST]"},
+    {"local", "[REDACTED_HOST]"},
+    {"remote", "[REDACTED_HOST]"},
+    {"peer", "[REDACTED_HOST]"},
+    {"addr", "[REDACTED_HOST]"},
+    {"cidr", "[REDACTED_HOST]"},
+    {"prefix", "[REDACTED_HOST]"},
+    {"clientIpv4", "[REDACTED_HOST]"},
+    {"clientIpv6", "[REDACTED_HOST]"},
+    {"peerIpv6", "[REDACTED_HOST]"},
+    {"localIpv6", "[REDACTED_HOST]"},
+    {"remoteIpv6", "[REDACTED_HOST]"},
 };
 
 static int tunnel_ascii_tolower(int ch) {
@@ -104,21 +130,50 @@ static int tunnel_looks_like_uri(const char *value, size_t len) {
 static int tunnel_split_host_port(const char *value, size_t len, size_t *host_len, size_t *port_pos) {
   *host_len = len;
   *port_pos = len;
-  for (size_t i = len; i > 0; i--) {
-    if (value[i - 1] != ':')
-      continue;
-    size_t digits = len - i;
+  if (len == 0)
+    return 0;
+  if (value[0] == '[') {
+    const char *close = (const char *)memchr(value, ']', len);
+    if (close == NULL)
+      return 0;
+    size_t close_idx = (size_t)(close - value);
+    if (close_idx + 1 == len)
+      return 0;
+    if (value[close_idx + 1] != ':')
+      return 0;
+    size_t digits = len - (close_idx + 2);
     if (digits == 0 || digits > 5)
       return 0;
-    for (size_t j = i; j < len; j++) {
+    for (size_t j = close_idx + 2; j < len; j++) {
       if (!isdigit((unsigned char)value[j]))
         return 0;
     }
-    *host_len = i - 1;
-    *port_pos = i;
+    *host_len = close_idx + 1;
+    *port_pos = close_idx + 2;
     return 1;
   }
-  return 0;
+
+  size_t colon_count = 0;
+  size_t last_colon = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (value[i] == ':') {
+      colon_count++;
+      last_colon = i;
+    }
+  }
+  /* Multiple colons without brackets indicate a bare IPv6 literal, not host:port. */
+  if (colon_count != 1)
+    return 0;
+  size_t digits = len - (last_colon + 1);
+  if (digits == 0 || digits > 5)
+    return 0;
+  for (size_t j = last_colon + 1; j < len; j++) {
+    if (!isdigit((unsigned char)value[j]))
+      return 0;
+  }
+  *host_len = last_colon;
+  *port_pos = last_colon + 1;
+  return 1;
 }
 
 static int tunnel_looks_like_ipv4_host(const char *value, size_t len) {
@@ -215,24 +270,159 @@ static int tunnel_looks_like_hostname_host(const char *value, size_t len) {
   return saw_dot && saw_alpha && label_len > 0 && value[len - 1] != '-';
 }
 
+static int tunnel_parse_ipv6_bytes(const char *value, size_t len, uint8_t out[16]) {
+  if (value == NULL || len == 0)
+    return 0;
+  if (value[0] == '[' && len >= 2 && value[len - 1] == ']') {
+    value++;
+    len -= 2;
+  }
+  /* Strip optional /prefix (0..128) and %scope suffix. */
+  for (size_t i = 0; i < len; i++) {
+    if (value[i] == '%') {
+      if (i + 1 >= len)
+        return 0;
+      len = i;
+      break;
+    }
+    if (value[i] == '/') {
+      size_t plen_digits = len - (i + 1);
+      if (plen_digits == 0 || plen_digits > 3)
+        return 0;
+      int pval = 0;
+      for (size_t j = i + 1; j < len; j++) {
+        if (!isdigit((unsigned char)value[j]))
+          return 0;
+        pval = pval * 10 + (int)(value[j] - '0');
+      }
+      if (pval > 128)
+        return 0;
+      len = i;
+      break;
+    }
+  }
+  if (len < 2)
+    return 0;
+  int saw_colon = 0;
+  for (size_t i = 0; i < len; i++) {
+    if (value[i] == ':') {
+      saw_colon = 1;
+      break;
+    }
+  }
+  if (!saw_colon)
+    return 0;
+
+  uint16_t words[8] = {0};
+  int count = 0;
+  int compress_at = -1;
+  size_t i = 0;
+  if (value[0] == ':') {
+    if (len < 2 || value[1] != ':')
+      return 0;
+    compress_at = 0;
+    i = 2;
+  }
+  while (i < len) {
+    if (count >= 8)
+      return 0;
+    size_t start = i;
+    int saw_dot = 0;
+    while (i < len && value[i] != ':') {
+      if (value[i] == '.')
+        saw_dot = 1;
+      i++;
+    }
+    size_t seg_len = i - start;
+    if (seg_len == 0)
+      return 0;
+    if (saw_dot) {
+      if (i != len || count > 6)
+        return 0;
+      int octs[4];
+      if (!tunnel_parse_ipv4_octets(value + start, seg_len, octs))
+        return 0;
+      words[count++] = (uint16_t)(((unsigned)octs[0] << 8) | (unsigned)octs[1]);
+      words[count++] = (uint16_t)(((unsigned)octs[2] << 8) | (unsigned)octs[3]);
+      break;
+    }
+    if (seg_len > 4)
+      return 0;
+    uint16_t val = 0;
+    for (size_t k = start; k < start + seg_len; k++) {
+      unsigned char ch = (unsigned char)value[k];
+      if (!isxdigit(ch))
+        return 0;
+      val = (uint16_t)((val << 4) | (isdigit(ch) ? (unsigned)(ch - '0') : (unsigned)(tolower(ch) - 'a' + 10)));
+    }
+    words[count++] = val;
+    if (i < len) {
+      i++; /* skip ':' */
+      if (i == len)
+        return 0;
+      if (value[i] == ':') {
+        if (compress_at >= 0)
+          return 0;
+        compress_at = count;
+        i++;
+      }
+    }
+  }
+  if (compress_at >= 0) {
+    if (count >= 8)
+      return 0;
+    int zeros = 8 - count;
+    for (int k = count - 1; k >= compress_at; k--)
+      words[k + zeros] = words[k];
+    for (int k = compress_at; k < compress_at + zeros; k++)
+      words[k] = 0;
+  } else if (count != 8) {
+    return 0;
+  }
+  for (int k = 0; k < 8; k++) {
+    out[k * 2] = (uint8_t)(words[k] >> 8);
+    out[k * 2 + 1] = (uint8_t)(words[k] & 0xffu);
+  }
+  return 1;
+}
+
+static int tunnel_looks_like_ipv6_host(const char *value, size_t len) {
+  uint8_t bytes[16];
+  return tunnel_parse_ipv6_bytes(value, len, bytes);
+}
+
 static int tunnel_looks_like_target(const char *value, size_t len) {
   size_t host_len = len;
   size_t port_pos = len;
   tunnel_split_host_port(value, len, &host_len, &port_pos);
-  return tunnel_looks_like_ipv4_host(value, host_len) || tunnel_looks_like_hostname_host(value, host_len);
+  return tunnel_looks_like_ipv4_host(value, host_len) || tunnel_looks_like_ipv6_host(value, host_len) ||
+         tunnel_looks_like_hostname_host(value, host_len);
 }
 
-static int tunnel_is_local_ipv4_endpoint(const char *value, size_t len) {
+static int tunnel_is_local_ip_endpoint(const char *value, size_t len) {
   size_t host_len = len;
   size_t port_pos = len;
   tunnel_split_host_port(value, len, &host_len, &port_pos);
-  if (!tunnel_looks_like_ipv4_host(value, host_len))
-    return 0;
-  int octets[4];
-  if (!tunnel_parse_ipv4_octets(value, host_len, octets))
-    return 0;
-  return octets[0] == 10 || octets[0] == 127 || (octets[0] == 169 && octets[1] == 254) ||
-         (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] == 192 && octets[1] == 168);
+  if (tunnel_looks_like_ipv4_host(value, host_len)) {
+    int octets[4];
+    if (!tunnel_parse_ipv4_octets(value, host_len, octets))
+      return 0;
+    return octets[0] == 10 || octets[0] == 127 || (octets[0] == 169 && octets[1] == 254) ||
+           (octets[0] == 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] == 192 && octets[1] == 168);
+  }
+  uint8_t v6[16];
+  if (tunnel_parse_ipv6_bytes(value, host_len, v6)) {
+    int all_zero = 1;
+    for (int i = 0; i < 15; i++) {
+      if (v6[i] != 0) {
+        all_zero = 0;
+        break;
+      }
+    }
+    if (all_zero && v6[15] == 1) /* ::1 loopback only */
+      return 1;
+  }
+  return 0;
 }
 
 static int tunnel_looks_like_long_hex(const char *value, size_t len) {
@@ -285,6 +475,19 @@ static int tunnel_match_sensitive_key(const char *input, size_t i, size_t *prefi
       while (input[*value_end] != '\0' && !isspace((unsigned char)input[*value_end]) && input[*value_end] != ';') {
         (*value_end)++;
       }
+    } else if (input[pos] == '[') {
+      (*value_end)++;
+      while (input[*value_end] != '\0' && input[*value_end] != ']' && !isspace((unsigned char)input[*value_end])) {
+        (*value_end)++;
+      }
+      if (input[*value_end] == ']') {
+        (*value_end)++;
+        if (input[*value_end] == ':') {
+          (*value_end)++;
+          while (input[*value_end] != '\0' && isdigit((unsigned char)input[*value_end]))
+            (*value_end)++;
+        }
+      }
     } else {
       while (input[*value_end] != '\0' && !tunnel_is_value_separator((unsigned char)input[*value_end])) {
         (*value_end)++;
@@ -299,7 +502,7 @@ static int tunnel_match_sensitive_key(const char *input, size_t i, size_t *prefi
       }
     }
     if (strcmp(k_sensitive_keys[k].placeholder, "[REDACTED_URI]") != 0 &&
-        tunnel_is_local_ipv4_endpoint(input + pos, *value_end - pos)) {
+        tunnel_is_local_ip_endpoint(input + pos, *value_end - pos)) {
       continue;
     }
     *placeholder = k_sensitive_keys[k].placeholder;
@@ -320,16 +523,23 @@ static void tunnel_append_redacted_token(char *output, size_t output_len, size_t
   size_t core_len = len;
   while (core_len > 0) {
     char ch = token[core_len - 1];
-    if (ch == '.' || ch == ',' || ch == ';' || ch == ')' || ch == ']') {
+    if (ch == '.' || ch == ',' || ch == ';' || ch == ')' || (ch == ']' && token[0] != '[')) {
       core_len--;
       continue;
+    }
+    if (ch == ':' && core_len >= 2u && token[core_len - 2] != ':') {
+      uint8_t v6_tmp[16];
+      if (tunnel_parse_ipv6_bytes(token, core_len - 1u, v6_tmp)) {
+        core_len--;
+        continue;
+      }
     }
     break;
   }
 
   if (tunnel_looks_like_uri(token, core_len)) {
     tunnel_append_cstr(output, output_len, out_pos, "[REDACTED_URI]");
-  } else if (tunnel_looks_like_target(token, core_len) && !tunnel_is_local_ipv4_endpoint(token, core_len)) {
+  } else if (tunnel_looks_like_target(token, core_len) && !tunnel_is_local_ip_endpoint(token, core_len)) {
     tunnel_append_placeholder_with_port(output, output_len, out_pos, token, core_len, "[REDACTED_TARGET]");
   } else if (tunnel_looks_like_long_hex(token, core_len)) {
     tunnel_append_cstr(output, output_len, out_pos, "[REDACTED]");

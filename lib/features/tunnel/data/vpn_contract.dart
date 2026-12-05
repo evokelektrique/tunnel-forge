@@ -43,6 +43,7 @@ abstract final class VpnContract {
   static const String argMultilink = 'multilink';
   static const String argForceUserspaceVpn = 'forceUserspaceVpn';
   static const String argL2tpv3Mode = 'l2tpv3Mode';
+  static const String argDisableIpv6 = 'disableIpv6';
   static const String argDnsAutomatic = 'dnsAutomatic';
   static const String argDnsServers = 'dnsServers';
   static const String argDnsServerHost = 'host';
@@ -96,6 +97,7 @@ abstract final class VpnContract {
   static const String argTunnelState = 'tunnelState';
   static const String argTunnelDetail = 'tunnelDetail';
   static const String argTunnelFailure = 'failure';
+  static const String argTunnelIpStack = 'tunnelIpStack';
   static const String argLastTerminal = 'lastTerminal';
 
   /// Android -> Dart: batched engine log lines; each entry uses [argEngineLogLevel] (`android.util.Log` priority).
@@ -123,6 +125,7 @@ abstract final class VpnContract {
   static const String argProxyExposureLanRequested =
       'proxyExposureLanRequested';
   static const String argProxyExposureLanActive = 'proxyExposureLanActive';
+  static const String argProxyExposureLanIpv6 = 'proxyExposureLanIpv6';
   static const String argProxyExposureWarning = 'proxyExposureWarning';
 }
 

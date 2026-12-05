@@ -33,14 +33,15 @@ static uint16_t host_htons_bytes(uint16_t v) {
 static void test_xfrm_spec_and_netlink_messages(void) {
   tf_l2tp_xfrm_spec_t spec;
   memset(&spec, 0, sizeof(spec));
-  spec.local_ipv4[0] = 10u;
-  spec.local_ipv4[1] = 0u;
-  spec.local_ipv4[2] = 2u;
-  spec.local_ipv4[3] = 15u;
-  spec.peer_ipv4[0] = 198u;
-  spec.peer_ipv4[1] = 51u;
-  spec.peer_ipv4[2] = 100u;
-  spec.peer_ipv4[3] = 2u;
+  spec.family = TF_L2TP_XFRM_FAMILY_IPV4;
+  spec.local_ip[0] = 10u;
+  spec.local_ip[1] = 0u;
+  spec.local_ip[2] = 2u;
+  spec.local_ip[3] = 15u;
+  spec.peer_ip[0] = 198u;
+  spec.peer_ip[1] = 51u;
+  spec.peer_ip[2] = 100u;
+  spec.peer_ip[3] = 2u;
   spec.l2tp_local_port_be = host_htons_bytes(42123u);
   spec.ike_local_port_be = host_htons_bytes(500u);
   util_write_be32((uint8_t *)&spec.spi_out_be, 0x11223344u);
@@ -65,10 +66,13 @@ static void test_xfrm_spec_and_netlink_messages(void) {
   assert(tf_l2tp_xfrm_spec_unpack(wire, sizeof(wire), &unpacked) == 0);
   assert(memcmp(&spec, &unpacked, sizeof(spec)) == 0);
 
-  /* Invalid cipher/key lengths must be rejected. */
+  /* Invalid family / cipher / key lengths must be rejected. */
   uint8_t bad_wire[TF_L2TP_XFRM_WIRE_LEN];
   memcpy(bad_wire, wire, sizeof(wire));
-  bad_wire[25] = 15u; /* wrong enc_key_len for AES */
+  bad_wire[0] = 99u; /* invalid family */
+  assert(tf_l2tp_xfrm_spec_unpack(bad_wire, sizeof(bad_wire), &unpacked) == -1);
+  memcpy(bad_wire, wire, sizeof(wire));
+  bad_wire[50] = 15u; /* wrong enc_key_len for AES */
   assert(tf_l2tp_xfrm_spec_unpack(bad_wire, sizeof(bad_wire), &unpacked) == -1);
   assert(tf_l2tp_xfrm_spec_unpack(wire, sizeof(wire) - 1u, &unpacked) == -1);
 
@@ -109,7 +113,7 @@ static void test_xfrm_spec_and_netlink_messages(void) {
   assert(tf_xfrm_nl_build_newsa(msg_encap, 32u, 2u, &spec, 1) == 0u); /* small buffer guard */
 
   uint8_t del_sa[256];
-  size_t del_sa_len = tf_xfrm_nl_build_delsa(del_sa, sizeof(del_sa), 3u, spec.local_ipv4, spec.spi_in_be);
+  size_t del_sa_len = tf_xfrm_nl_build_delsa(del_sa, sizeof(del_sa), 3u, spec.family, spec.local_ip, spec.spi_in_be);
   assert(del_sa_len >= 40u);
   memcpy(&nl_type, del_sa + 4u, 2u);
   assert(nl_type == 0x11u);
@@ -119,6 +123,47 @@ static void test_xfrm_spec_and_netlink_messages(void) {
   size_t pi_len = tf_xfrm_nl_build_newpolicy(pol_in, sizeof(pol_in), 5u, &spec, TF_XFRM_DIR_IN);
   size_t dp_len = tf_xfrm_nl_build_delpolicy(del_pol, sizeof(del_pol), 6u, &spec, TF_XFRM_DIR_OUT);
   assert(po_len > 100u && pi_len == po_len && dp_len >= 72u);
+
+  /* IPv6 pack/unpack and AF_INET6 /128 Netlink NEWSA/DELSA/NEWPOLICY/DELPOLICY checks. */
+  tf_l2tp_xfrm_spec_t spec6 = spec;
+  spec6.family = TF_L2TP_XFRM_FAMILY_IPV6;
+  spec6.proto = 0u;
+  spec6.use4500 = 0u;
+  const uint8_t v6_local[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2};
+  const uint8_t v6_peer[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
+  memcpy(spec6.local_ip, v6_local, 16u);
+  memcpy(spec6.peer_ip, v6_peer, 16u);
+  assert(tf_l2tp_xfrm_spec_pack(&spec6, wire, sizeof(wire)) == 0);
+  assert(tf_l2tp_xfrm_spec_unpack(wire, sizeof(wire), &unpacked) == 0);
+  assert(memcmp(&spec6, &unpacked, sizeof(spec6)) == 0);
+
+  uint8_t sa6_msg[1024];
+  size_t sa6_len = tf_xfrm_nl_build_newsa(sa6_msg, sizeof(sa6_msg), 11u, &spec6, 0);
+  assert(sa6_len > 234u);
+  /* IPv6 SA must NOT set XFRM_STATE_NOPMTUDISC (flags at nlmsghdr 16 + 216). */
+  assert(sa6_msg[16u + 216u] == 0u);
+  /* xfrm_usersa_info.family sits at nlmsghdr 16 + 212 (AF_INET6 = 10 on Linux). */
+  uint16_t sa6_family = 0u;
+  memcpy(&sa6_family, sa6_msg + 16u + 212u, 2u);
+  assert(sa6_family == 10u);
+
+  uint8_t del6_sa[256];
+  size_t del6_len = tf_xfrm_nl_build_delsa(del6_sa, sizeof(del6_sa), 12u, spec6.family, spec6.peer_ip, spec6.spi_out_be);
+  assert(del6_len >= 40u);
+  /* xfrm_usersa_id.daddr sits at nlmsghdr 16 + 0, family at +20. */
+  assert(memcmp(del6_sa + 16u, v6_peer, 16u) == 0);
+  uint16_t del6_family = 0u;
+  memcpy(&del6_family, del6_sa + 16u + 20u, 2u);
+  assert(del6_family == 10u);
+
+  uint8_t pol6_out[512], del6_pol[256];
+  size_t p6_len = tf_xfrm_nl_build_newpolicy(pol6_out, sizeof(pol6_out), 13u, &spec6, TF_XFRM_DIR_OUT);
+  size_t dp6_len = tf_xfrm_nl_build_delpolicy(del6_pol, sizeof(del6_pol), 14u, &spec6, TF_XFRM_DIR_OUT);
+  assert(p6_len > 100u && dp6_len >= 72u);
+  /* xfrm_selector.family at +40, prefixlen_d at +42, prefixlen_s at +43. */
+  uint16_t sel6_family = 0u;
+  memcpy(&sel6_family, pol6_out + 16u + 40u, 2u);
+  assert(sel6_family == 10u && pol6_out[16u + 42u] == 128u && pol6_out[16u + 43u] == 128u);
 
   /* ACK parser: success (err=0), failure (err=-ENOENT), seq mismatch, malformed. */
   uint8_t ack[36];
@@ -161,7 +206,17 @@ static int run_mock_helper(void) {
     if (plen > 0u && read(STDIN_FILENO, buf, plen) != (ssize_t)plen)
       return 4;
     if (hdr[0] == TF_L2TP_CMD_OPEN_UDP) {
-      uint8_t rep[16] = {TF_L2TP_MSG_REPLY, 0u, 0u, 12u, 0u, 0u, 0u, 0u, 10u, 0u, 2u, 15u, 0x01u, 0xf4u, 0u, 0u};
+      uint8_t rep[28];
+      memset(rep, 0, sizeof(rep));
+      rep[0] = TF_L2TP_MSG_REPLY;
+      rep[3] = 24u;
+      rep[7] = TF_L2TP_XFRM_FAMILY_IPV4;
+      rep[8] = 10u;
+      rep[9] = 0u;
+      rep[10] = 2u;
+      rep[11] = 15u;
+      rep[24] = 0x01u;
+      rep[25] = 0xf4u;
       if (write(STDOUT_FILENO, rep, sizeof(rep)) != (ssize_t)sizeof(rep))
         return 5;
     } else if (hdr[0] == TF_L2TP_CMD_XFRM_INSTALL) {
@@ -239,20 +294,22 @@ static void test_l2tp_root_ipc_and_su_probe(const char *self_path) {
   setenv("TF_TEST_L2TP_SU", su_root, 1);
   l2tp_root_t root;
   l2tp_root_init(&root);
-  assert(l2tp_root_start(&root, helper_stub, 1, "wlan0") == TUNNEL_EXIT_OK);
+  assert(l2tp_root_start(&root, helper_stub, 1, "wlan0", "wlan0") == TUNNEL_EXIT_OK);
 
-  const uint8_t peer_ip[4] = {198u, 51u, 100u, 2u};
-  uint8_t local_ip[4] = {0};
+  const uint8_t peer_ip[16] = {198u, 51u, 100u, 2u};
+  uint8_t local_ip[16] = {0};
   uint16_t local_port_be = 0u;
   int err = 0;
-  assert(l2tp_root_open_udp(&root, peer_ip, 500u, 500u, 1, local_ip, &local_port_be, &err) == 0);
+  assert(l2tp_root_open_udp(&root, TF_L2TP_XFRM_FAMILY_IPV4, peer_ip, 500u, 500u, 1, local_ip, &local_port_be, &err) ==
+         0);
   assert(local_ip[0] == 10u && local_ip[3] == 15u);
   assert(local_port_be == host_htons_bytes(500u));
 
   tf_l2tp_xfrm_spec_t spec;
   memset(&spec, 0, sizeof(spec));
-  memcpy(spec.local_ipv4, local_ip, 4u);
-  memcpy(spec.peer_ipv4, peer_ip, 4u);
+  spec.family = TF_L2TP_XFRM_FAMILY_IPV4;
+  memcpy(spec.local_ip, local_ip, 4u);
+  memcpy(spec.peer_ip, peer_ip, 4u);
   spec.l2tp_local_port_be = host_htons_bytes(40000u);
   spec.ike_local_port_be = local_port_be;
   util_write_be32((uint8_t *)&spec.spi_out_be, 0x11223344u);
@@ -275,8 +332,9 @@ static void test_l2tp_root_ipc_and_su_probe(const char *self_path) {
   /* Teardown IKE Delete + XFRM delete must still complete after g_stop=1. */
   l2tp_root_t root_td;
   l2tp_root_init(&root_td);
-  assert(l2tp_root_start(&root_td, helper_stub, 1, "wlan0") == TUNNEL_EXIT_OK);
-  assert(l2tp_root_open_udp(&root_td, peer_ip, 500u, 500u, 1, local_ip, &local_port_be, &err) == 0);
+  assert(l2tp_root_start(&root_td, helper_stub, 1, "wlan0", "wlan0") == TUNNEL_EXIT_OK);
+  assert(l2tp_root_open_udp(&root_td, TF_L2TP_XFRM_FAMILY_IPV4, peer_ip, 500u, 500u, 1, local_ip, &local_port_be,
+                            &err) == 0);
   g_test_should_stop = 1;
   const uint8_t oversized_nat_t[TF_L2TP_MAX_FRAME - 3u] = {0};
   errno = 0;

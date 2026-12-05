@@ -740,11 +740,13 @@ class ProfileStore {
     required TunnelProtocol protocol,
     required String server,
     required String user,
-  }) => '${protocol.jsonValue}|${server.trim().toLowerCase()}|$user';
+  }) =>
+      '${protocol.jsonValue}|${Profile.normalizeServer(server).toLowerCase()}|$user';
 
   static bool _sameProfileFields(Profile a, Profile b) {
     return a.displayName == b.displayName &&
-        a.server.trim().toLowerCase() == b.server.trim().toLowerCase() &&
+        Profile.normalizeServer(a.server).toLowerCase() ==
+            Profile.normalizeServer(b.server).toLowerCase() &&
         a.user == b.user &&
         a.protocol == b.protocol &&
         a.pppAuth == b.pppAuth &&
@@ -760,7 +762,8 @@ class ProfileStore {
         a.mtu == b.mtu &&
         a.subscriptionId == b.subscriptionId &&
         a.forceUserspaceVpn == b.forceUserspaceVpn &&
-        a.l2tpv3Mode == b.l2tpv3Mode;
+        a.l2tpv3Mode == b.l2tpv3Mode &&
+        a.disableIpv6 == b.disableIpv6;
   }
 
   Future<List<Subscription>> loadSubscriptions() async {

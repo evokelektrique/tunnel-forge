@@ -58,6 +58,108 @@ class NettyProxyServerRuntimeTest {
     }
 
     @Test
+    fun httpConnectParsesIpv6TargetAndLoopbackFamilyHintAndRejectsZoneId() {
+        val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val opened = CountDownLatch(1)
+        val runtime =
+            NettyProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = findFreePort(), socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                            requests.add(request)
+                            opened.countDown()
+                            return inertSession(request)
+                        }
+                    },
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", runtime.exposureInfo().httpPort).use { socket ->
+                val output = BufferedOutputStream(socket.getOutputStream())
+                val input = BufferedInputStream(socket.getInputStream())
+                output.write(
+                    (
+                        "CONNECT [2001:0db8::1]:443 HTTP/1.1\r\n" +
+                            "Host: [2001:0db8::1]:443\r\n" +
+                            "X-TF-IP-Family: ipv6\r\n" +
+                            "\r\n"
+                    ).toByteArray(StandardCharsets.US_ASCII),
+                )
+                output.flush()
+                assertTrue(readHeaders(input).startsWith("HTTP/1.1 200 Connection Established"))
+            }
+            assertTrue(opened.await(2, TimeUnit.SECONDS))
+            assertEquals(
+                ProxyConnectRequest("2001:db8::1", 443, "http-connect", ProxyIpFamily.IPV6),
+                requests.first(),
+            )
+
+            // Zone IDs inside brackets must be rejected with 400
+            Socket("127.0.0.1", runtime.exposureInfo().httpPort).use { socket ->
+                val output = BufferedOutputStream(socket.getOutputStream())
+                val input = BufferedInputStream(socket.getInputStream())
+                output.write(
+                    "CONNECT [fe80::1%wlan0]:443 HTTP/1.1\r\nHost: [fe80::1%wlan0]:443\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                output.flush()
+                assertTrue(readHeaders(input).startsWith("HTTP/1.1 400"))
+            }
+            assertEquals(1, requests.size)
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun socksConnectParsesIpv6Atyp0x04Target() {
+        val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val opened = CountDownLatch(1)
+        val runtime =
+            NettyProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = false, httpPort = 8080, socksEnabled = true, socksPort = findFreePort()),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                            requests.add(request)
+                            opened.countDown()
+                            return inertSession(request)
+                        }
+                    },
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", runtime.exposureInfo().socksPort).use { socket ->
+                socket.soTimeout = 2_000
+                val output = BufferedOutputStream(socket.getOutputStream())
+                val input = BufferedInputStream(socket.getInputStream())
+                output.write(byteArrayOf(0x05, 0x01, 0x00))
+                output.flush()
+                assertArrayEquals(byteArrayOf(0x05, 0x00), input.readNBytes(2))
+
+                // ATYP 0x04: 2001:db8::7 port 443
+                output.write(
+                    byteArrayOf(
+                        0x05, 0x01, 0x00, 0x04,
+                        0x20, 0x01, 0x0d, 0xb8.toByte(),
+                        0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x00, 0x07,
+                        0x01, 0xbb.toByte(),
+                    ),
+                )
+                output.flush()
+                assertArrayEquals(byteArrayOf(0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0), input.readNBytes(10))
+            }
+            assertTrue(opened.await(2, TimeUnit.SECONDS))
+            assertEquals(ProxyConnectRequest("2001:db8::7", 443, "socks5-connect"), requests.first())
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
     fun socksConnectRelaysImmediatePayloadAndLogsRequest() {
         val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
         val debugLogs = CopyOnWriteArrayList<String>()
@@ -125,7 +227,7 @@ class NettyProxyServerRuntimeTest {
             )
         runtime.start()
         try {
-            for (request in listOf("GET http://example.com/" to "method-not-supported", "CONNECT [2001:db8::1]:443" to "ipv6-unsupported")) {
+            for (request in listOf("GET http://example.com/" to "method-not-supported")) {
                 val (requestLine, reason) = request
                 Socket("127.0.0.1", runtime.exposureInfo().httpPort).use { socket ->
                     socket.soTimeout = 2_000
@@ -138,7 +240,6 @@ class NettyProxyServerRuntimeTest {
             val socksRequests =
                 listOf(
                     Triple(byteArrayOf(0x05, 0x03, 0, 0x01, 0, 0, 0, 0, 0, 0), 0x07, "unsupported-command"),
-                    Triple(byteArrayOf(0x05, 0x01, 0, 0x04) + ByteArray(15) + byteArrayOf(1, 1, 0xbb.toByte()), 0x04, "ipv6-unsupported"),
                     Triple(byteArrayOf(0x05, 0x01, 0, 0x09), null, "malformed-request"),
                 )
             for ((request, status, reason) in socksRequests) {

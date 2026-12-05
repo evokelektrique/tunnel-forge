@@ -189,6 +189,15 @@ final class ProfileFormForceUserspaceVpnChanged extends ProfileFormEvent {
   List<Object?> get props => [value];
 }
 
+final class ProfileFormDisableIpv6Changed extends ProfileFormEvent {
+  const ProfileFormDisableIpv6Changed(this.value);
+
+  final bool value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
 final class ProfileFormL2tpv3ModeChanged extends ProfileFormEvent {
   const ProfileFormL2tpv3ModeChanged(this.value);
 
@@ -241,6 +250,7 @@ class ProfileFormState extends Equatable {
     this.rootDetected = false,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
+    this.disableIpv6 = false,
     this.favorite = false,
     this.subscriptionId,
     this.messageId = 0,
@@ -273,6 +283,7 @@ class ProfileFormState extends Equatable {
   final bool rootDetected;
   final bool forceUserspaceVpn;
   final L2tpv3Mode l2tpv3Mode;
+  final bool disableIpv6;
   final bool favorite;
   final String? subscriptionId;
   final int messageId;
@@ -280,13 +291,26 @@ class ProfileFormState extends Equatable {
   final bool saved;
   final bool secureStorageWriteFailed;
 
+  String? get serverErrorText {
+    final t = AppL10n.current;
+    if (Profile.isIpv6ServerUnsupportedForPptp(protocol, server)) {
+      return t.ipv6ServerUnsupportedForPptp;
+    }
+    if (Profile.isIpv6ServerDisabledConflict(disableIpv6, server)) {
+      return t.ipv6ServerConflictsWithDisableIpv6;
+    }
+    return null;
+  }
+
   String? get userErrorText => _userValidationMessage(user);
   String? get passwordErrorText => _passwordValidationMessage(password);
   String? get passwordHelperText => _passwordPapWarningMessage(password);
-  String? get dns1ErrorText =>
-      dnsAutomatic ? null : _dnsErrorText('DNS 1', dns1, dns1Protocol);
-  String? get dns2ErrorText =>
-      dnsAutomatic ? null : _dnsErrorText('DNS 2', dns2, dns2Protocol);
+  String? get dns1ErrorText => dnsAutomatic
+      ? null
+      : _dnsErrorText('DNS 1', dns1, dns1Protocol, disableIpv6: disableIpv6);
+  String? get dns2ErrorText => dnsAutomatic
+      ? null
+      : _dnsErrorText('DNS 2', dns2, dns2Protocol, disableIpv6: disableIpv6);
   String? get mtuErrorText => _mtuValidationMessage(mtu);
   String? get mppeErrorText =>
       Profile.isIncompatiblePppAuthAndMppe(protocol, pppAuth, mppeMode)
@@ -319,6 +343,7 @@ class ProfileFormState extends Equatable {
     bool? rootDetected,
     bool? forceUserspaceVpn,
     L2tpv3Mode? l2tpv3Mode,
+    bool? disableIpv6,
     bool? favorite,
     String? subscriptionId,
     bool clearSubscriptionId = false,
@@ -353,6 +378,7 @@ class ProfileFormState extends Equatable {
       rootDetected: rootDetected ?? this.rootDetected,
       forceUserspaceVpn: forceUserspaceVpn ?? this.forceUserspaceVpn,
       l2tpv3Mode: l2tpv3Mode ?? this.l2tpv3Mode,
+      disableIpv6: disableIpv6 ?? this.disableIpv6,
       favorite: favorite ?? this.favorite,
       subscriptionId: clearSubscriptionId
           ? null
@@ -391,6 +417,7 @@ class ProfileFormState extends Equatable {
     rootDetected,
     forceUserspaceVpn,
     l2tpv3Mode,
+    disableIpv6,
     favorite,
     subscriptionId,
     messageId,
@@ -526,6 +553,10 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       (event, emit) =>
           emit(state.copyWith(forceUserspaceVpn: event.value, saved: false)),
     );
+    on<ProfileFormDisableIpv6Changed>(
+      (event, emit) =>
+          emit(state.copyWith(disableIpv6: event.value, saved: false)),
+    );
     on<ProfileFormL2tpv3ModeChanged>(
       (event, emit) =>
           emit(state.copyWith(l2tpv3Mode: event.value, saved: false)),
@@ -584,6 +615,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       'swComp=${profile.swCompression.jsonValue} '
       'multilink=${profile.multilink.jsonValue} '
       'forceUserspace=${profile.forceUserspaceVpn} '
+      'disableIpv6=${profile.disableIpv6} '
       'name=${quoteLogValue(profile.displayName)} server=${profile.server} '
       'dnsAuto=${profile.dnsAutomatic} mtu=${profile.mtu?.toString() ?? 'auto'}'
       '${changedFields != null ? ' changed=[${changedFields.join(',')}]' : ''}',
@@ -640,6 +672,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           rootDetected: false,
           forceUserspaceVpn: false,
           l2tpv3Mode: L2tpv3Mode.udp1701,
+          disableIpv6: false,
           favorite: false,
           clearSubscriptionId: true,
           saved: false,
@@ -691,6 +724,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
             ? profile.l2tpv3Mode
             : L2tpv3Mode.udp1701,
+        disableIpv6: profile.disableIpv6,
         favorite: profile.favorite,
         subscriptionId: profile.subscriptionId,
         clearSubscriptionId: profile.subscriptionId == null,
@@ -703,10 +737,19 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     Emitter<ProfileFormState> emit, {
     String? fallbackDisplayName,
   }) {
-    final serverTrim = state.server.trim();
+    final serverTrim = Profile.normalizeServer(state.server);
     if (serverTrim.isEmpty) {
       _log(LogLevel.debug, 'Profile save blocked: empty server');
       emit(_messageState(AppL10n.current.enterServerAddress));
+      return null;
+    }
+    final serverErrorText = state.serverErrorText;
+    if (serverErrorText != null) {
+      _log(
+        LogLevel.debug,
+        'Profile save blocked: invalid server configuration',
+      );
+      emit(_messageState(serverErrorText));
       return null;
     }
     final userErrorText = state.userErrorText;
@@ -738,38 +781,16 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       return null;
     }
     if (!state.dnsAutomatic) {
-      final invalidDns1 = Profile.invalidDnsServer(
-        state.dns1,
-        state.dns1Protocol,
-      );
-      if (invalidDns1 != null) {
+      final dns1ErrorText = state.dns1ErrorText;
+      if (dns1ErrorText != null) {
         _log(LogLevel.debug, 'Profile save blocked: invalid dns1');
-        emit(
-          _messageState(
-            Profile.validationMessageForDnsServer(
-              'DNS 1',
-              state.dns1,
-              state.dns1Protocol,
-            ),
-          ),
-        );
+        emit(_messageState(dns1ErrorText));
         return null;
       }
-      final invalidDns2 = Profile.invalidDnsServer(
-        state.dns2,
-        state.dns2Protocol,
-      );
-      if (invalidDns2 != null) {
+      final dns2ErrorText = state.dns2ErrorText;
+      if (dns2ErrorText != null) {
         _log(LogLevel.debug, 'Profile save blocked: invalid dns2');
-        emit(
-          _messageState(
-            Profile.validationMessageForDnsServer(
-              'DNS 2',
-              state.dns2,
-              state.dns2Protocol,
-            ),
-          ),
-        );
+        emit(_messageState(dns2ErrorText));
         return null;
       }
       if (Profile.orderedDnsServers(
@@ -819,6 +840,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       l2tpv3Mode: state.protocol == TunnelProtocol.l2tpv3 && state.rootDetected
           ? state.l2tpv3Mode
           : L2tpv3Mode.udp1701,
+      disableIpv6: state.disableIpv6,
     );
   }
 
@@ -936,8 +958,18 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
   }
 }
 
-String? _dnsErrorText(String label, String value, DnsProtocol protocol) {
+String? _dnsErrorText(
+  String label,
+  String value,
+  DnsProtocol protocol, {
+  required bool disableIpv6,
+}) {
   final invalid = Profile.invalidDnsServer(value, protocol);
-  if (invalid == null) return null;
-  return Profile.validationMessageForDnsServer(label, value, protocol);
+  if (invalid != null) {
+    return Profile.validationMessageForDnsServer(label, value, protocol);
+  }
+  if (Profile.isIpv6DnsDisabledConflict(disableIpv6, value, protocol)) {
+    return AppL10n.current.ipv6DnsConflictsWithDisableIpv6(label);
+  }
+  return null;
 }

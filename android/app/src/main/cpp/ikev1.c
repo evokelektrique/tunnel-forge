@@ -121,17 +121,25 @@ static void ike_log_isakmp_summary(const char *ctx, const uint8_t *in, int inlen
 }
 
 static void ike_log_endpoint(const char *tag, const struct sockaddr *sa, socklen_t salen) {
-  char host[INET_ADDRSTRLEN];
-  if (sa->sa_family != AF_INET) {
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s: family=%d (not IPv4)", tag, sa->sa_family);
-    return;
+  (void)salen;
+  char host[INET6_ADDRSTRLEN];
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    if (inet_ntop(AF_INET, &sin->sin_addr, host, sizeof(host)) == NULL) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "%s: inet_ntop failed", tag);
+      return;
+    }
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s: %s:%u", tag, host, (unsigned)ntohs(sin->sin_port));
+  } else if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+    if (inet_ntop(AF_INET6, &sin6->sin6_addr, host, sizeof(host)) == NULL) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "%s: inet_ntop6 failed", tag);
+      return;
+    }
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s: [%s]:%u", tag, host, (unsigned)ntohs(sin6->sin6_port));
+  } else {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s: family=%d", tag, sa->sa_family);
   }
-  const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
-  if (inet_ntop(AF_INET, &sin->sin_addr, host, sizeof(host)) == NULL) {
-    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "%s: inet_ntop failed", tag);
-    return;
-  }
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s: %s:%u", tag, host, (unsigned)ntohs(sin->sin_port));
 }
 
 extern const uint8_t rfc3526_modp2048_p[256];
@@ -139,14 +147,23 @@ extern const uint8_t rfc3526_modp2048_p[256];
 static const uint8_t k_vid_rfc3947[IKE_VID_RFC3947_LEN] = {0x4a, 0x13, 0x1c, 0x81, 0x07, 0x03, 0x58, 0x45,
                                                            0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f};
 
-static int resolve_udp_candidates(const char *host, uint16_t port, struct sockaddr_storage *outs, socklen_t *olens,
-                                  size_t max_outs, size_t *out_count) {
+static int resolve_udp_candidates(const char *host, uint16_t port, int disable_ipv6, struct sockaddr_storage *outs,
+                                  socklen_t *olens, size_t max_outs, size_t *out_count) {
   if (host == NULL || outs == NULL || olens == NULL || max_outs == 0u || out_count == NULL)
     return -1;
   *out_count = 0u;
+
+  char clean_host[256];
+  size_t hlen = strlen(host);
+  if (hlen >= 2u && hlen < sizeof(clean_host) && host[0] == '[' && host[hlen - 1u] == ']') {
+    memcpy(clean_host, host + 1u, hlen - 2u);
+    clean_host[hlen - 2u] = '\0';
+    host = clean_host;
+  }
+
   struct addrinfo hints;
   memset(&hints, 0, sizeof(hints));
-  hints.ai_family = AF_INET;
+  hints.ai_family = disable_ipv6 ? AF_INET : AF_UNSPEC;
   hints.ai_socktype = SOCK_DGRAM;
   hints.ai_protocol = IPPROTO_UDP;
   struct addrinfo *res = NULL;
@@ -158,43 +175,81 @@ static int resolve_udp_candidates(const char *host, uint16_t port, struct sockad
                       r ? gai_strerror(r) : "getaddrinfo returned null");
     return -1;
   }
-  size_t total_v4 = 0u;
+  struct sockaddr_storage v4_cands[4];
+  socklen_t v4_lens[4] = {0};
+  size_t v4_count = 0u;
+  struct sockaddr_storage v6_cands[4];
+  socklen_t v6_lens[4] = {0};
+  size_t v6_count = 0u;
+  size_t total = 0u;
   for (struct addrinfo *it = res; it != NULL; it = it->ai_next) {
-    if (it->ai_family != AF_INET || it->ai_addr == NULL || it->ai_addrlen > sizeof(outs[0]))
+    if ((it->ai_family != AF_INET && it->ai_family != AF_INET6) || it->ai_addr == NULL ||
+        it->ai_addrlen > sizeof(outs[0])) {
       continue;
-    total_v4++;
-    int dup = 0;
-    const struct sockaddr_in *cand = (const struct sockaddr_in *)it->ai_addr;
-    for (size_t j = 0u; j < *out_count; j++) {
-      const struct sockaddr_in *existing = (const struct sockaddr_in *)&outs[j];
-      if (existing->sin_addr.s_addr == cand->sin_addr.s_addr && existing->sin_port == cand->sin_port) {
-        dup = 1;
-        break;
-      }
     }
-    if (!dup && *out_count < max_outs) {
-      memcpy(&outs[*out_count], it->ai_addr, it->ai_addrlen);
-      olens[*out_count] = (socklen_t)it->ai_addrlen;
-      (*out_count)++;
+    if (disable_ipv6 && it->ai_family == AF_INET6)
+      continue;
+    total++;
+    if (it->ai_family == AF_INET) {
+      const struct sockaddr_in *cand = (const struct sockaddr_in *)it->ai_addr;
+      int dup = 0;
+      for (size_t j = 0u; j < v4_count; j++) {
+        const struct sockaddr_in *existing = (const struct sockaddr_in *)&v4_cands[j];
+        if (existing->sin_addr.s_addr == cand->sin_addr.s_addr && existing->sin_port == cand->sin_port) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && v4_count < 4u) {
+        memcpy(&v4_cands[v4_count], it->ai_addr, it->ai_addrlen);
+        v4_lens[v4_count] = (socklen_t)it->ai_addrlen;
+        v4_count++;
+      }
+    } else {
+      const struct sockaddr_in6 *cand6 = (const struct sockaddr_in6 *)it->ai_addr;
+      int dup = 0;
+      for (size_t j = 0u; j < v6_count; j++) {
+        const struct sockaddr_in6 *existing6 = (const struct sockaddr_in6 *)&v6_cands[j];
+        if (memcmp(&existing6->sin6_addr, &cand6->sin6_addr, 16u) == 0 && existing6->sin6_port == cand6->sin6_port &&
+            existing6->sin6_scope_id == cand6->sin6_scope_id) {
+          dup = 1;
+          break;
+        }
+      }
+      if (!dup && v6_count < 4u) {
+        memcpy(&v6_cands[v6_count], it->ai_addr, it->ai_addrlen);
+        v6_lens[v6_count] = (socklen_t)it->ai_addrlen;
+        v6_count++;
+      }
     }
   }
   freeaddrinfo(res);
+  for (size_t i = 0u; i < v4_count && *out_count < max_outs; i++) {
+    outs[*out_count] = v4_cands[i];
+    olens[*out_count] = v4_lens[i];
+    (*out_count)++;
+  }
+  for (size_t i = 0u; i < v6_count && *out_count < max_outs; i++) {
+    outs[*out_count] = v6_cands[i];
+    olens[*out_count] = v6_lens[i];
+    (*out_count)++;
+  }
   if (*out_count == 0u) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "resolve_udp host=%s port=%s: no IPv4 addresses", host, portbuf);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "resolve_udp host=%s port=%s: no IP addresses", host, portbuf);
     return -1;
   }
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE resolve host=%s port=%u unique_v4=%zu total_v4=%zu", host,
-                    (unsigned)port, *out_count, total_v4);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE resolve host=%s port=%u v4=%zu v6=%zu total=%zu", host,
+                    (unsigned)port, v4_count, v6_count, total);
   return 0;
 }
 
-static int resolve_udp(const char *host, uint16_t port, struct sockaddr_storage *out, socklen_t *olen) {
+static int resolve_udp(const char *host, uint16_t port, int disable_ipv6, struct sockaddr_storage *out,
+                       socklen_t *olen) {
   size_t count = 0u;
-  return resolve_udp_candidates(host, port, out, olen, 1u, &count);
+  return resolve_udp_candidates(host, port, disable_ipv6, out, olen, 1u, &count);
 }
 
-/* Disable kernel DF / PMTU rejection on IPv4 UDP sockets so large ESP-over-UDP packets fragment instead of raising
- * EMSGSIZE. */
+/* Disable kernel DF / PMTU rejection on IPv4/IPv6 UDP sockets so large ESP-over-UDP packets fragment cleanly. */
 static void ike_disable_ipv4_pmtud(int fd) {
 #if defined(IP_MTU_DISCOVER) && defined(IP_PMTUDISC_DONT)
   int val = IP_PMTUDISC_DONT;
@@ -210,8 +265,32 @@ static void ike_disable_ipv4_pmtud(int fd) {
 #endif
 }
 
+static void ike_disable_ipv6_pmtud(int fd) {
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
+  int val = IPV6_PMTUDISC_DONT;
+  if (setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &val, (socklen_t)sizeof(val)) != 0) {
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: setsockopt(IPV6_MTU_DISCOVER=DONT) errno=%d", errno);
+  }
+#else
+  (void)fd;
+#endif
+}
+
 /* Best-effort local UDP port bind (e.g. port 500 or RFC 3947 port 4500); falls back to ephemeral on failure. */
-static void ike_try_bind_local_port(int fd, uint16_t port) {
+static void ike_try_bind_local_port(int fd, int family, uint16_t port) {
+  if (family == AF_INET6) {
+    struct sockaddr_in6 local6;
+    memset(&local6, 0, sizeof(local6));
+    local6.sin6_family = AF_INET6;
+    local6.sin6_addr = in6addr_any;
+    local6.sin6_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&local6, (socklen_t)sizeof(local6)) != 0) {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: bind6 local port %u skipped errno=%d", (unsigned)port, errno);
+    } else {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: bound6 local port %u", (unsigned)port);
+    }
+    return;
+  }
   struct sockaddr_in local;
   memset(&local, 0, sizeof(local));
   local.sin_family = AF_INET;
@@ -242,6 +321,8 @@ static int ike_open_udp_socket_once(const struct sockaddr_storage *peer, socklen
   }
   if (peer->ss_family == AF_INET) {
     ike_disable_ipv4_pmtud(fd);
+  } else if (peer->ss_family == AF_INET6) {
+    ike_disable_ipv6_pmtud(fd);
   }
 #ifdef __linux__
   {
@@ -257,8 +338,8 @@ static int ike_open_udp_socket_once(const struct sockaddr_storage *peer, socklen
     close(fd);
     return -1;
   }
-  if (attempt_port != 0u && peer->ss_family == AF_INET) {
-    ike_try_bind_local_port(fd, attempt_port);
+  if (attempt_port != 0u) {
+    ike_try_bind_local_port(fd, peer->ss_family, attempt_port);
   }
   if (connect(fd, (const struct sockaddr *)peer, peer_len) == 0) {
     struct sockaddr_storage lss;
@@ -309,15 +390,27 @@ static int ike_open_udp_socket(const struct sockaddr_storage *peer, socklen_t pe
   return fd;
 }
 
-static int cleartext_l2tp(const char *server, ike_session_t *ike, esp_keys_t *esp) {
+static int cleartext_l2tp(const char *server, int disable_ipv6, ike_session_t *ike, esp_keys_t *esp) {
   memset(ike, 0, sizeof(*ike));
+  ike->esp_fd = -1;
   memset(esp, 0, sizeof(*esp));
-  if (resolve_udp(server, L2TP_PORT, &ike->peer, &ike->peer_len) != 0) {
+  struct sockaddr_storage cands[8];
+  socklen_t cand_lens[8] = {0};
+  size_t n_cands = 0u;
+  if (resolve_udp_candidates(server, L2TP_PORT, disable_ipv6, cands, cand_lens, 8u, &n_cands) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "cleartext_l2tp: resolve %s failed", server);
     return -1;
   }
-  ike_log_endpoint("cleartext_l2tp peer", (struct sockaddr *)&ike->peer, ike->peer_len);
-  int fd = ike_open_udp_socket(&ike->peer, ike->peer_len, 0u, 0, "cleartext_l2tp", NULL);
+  int fd = -1;
+  for (size_t i = 0u; i < n_cands; i++) {
+    ike_log_endpoint("cleartext_l2tp peer", (struct sockaddr *)&cands[i], cand_lens[i]);
+    fd = ike_open_udp_socket(&cands[i], cand_lens[i], 0u, 0, "cleartext_l2tp", NULL);
+    if (fd >= 0) {
+      memcpy(&ike->peer, &cands[i], cand_lens[i]);
+      ike->peer_len = cand_lens[i];
+      break;
+    }
+  }
   if (fd < 0)
     return -1;
   ike->esp_fd = fd;
@@ -326,33 +419,55 @@ static int cleartext_l2tp(const char *server, ike_session_t *ike, esp_keys_t *es
   return 0;
 }
 
-static int cleartext_l2tp_ip115(const char *server, ike_session_t *ike, esp_keys_t *esp,
+static int cleartext_l2tp_ip115(const char *server, int disable_ipv6, ike_session_t *ike, esp_keys_t *esp,
                                 const l2tp_root_config_t *root_cfg) {
   memset(ike, 0, sizeof(*ike));
   ike->esp_fd = -1;
   memset(esp, 0, sizeof(*esp));
   if (root_cfg == NULL || !root_cfg->use_root || root_cfg->helper_path[0] == '\0')
     return -1;
-  if (resolve_udp(server, L2TP_PORT, &ike->peer, &ike->peer_len) != 0 || ike->peer.ss_family != AF_INET) {
+  struct sockaddr_storage cands[8];
+  socklen_t cand_lens[8] = {0};
+  size_t n_cands = 0u;
+  if (resolve_udp_candidates(server, L2TP_PORT, disable_ipv6, cands, cand_lens, 8u, &n_cands) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "cleartext_l2tp_ip115: resolve %s failed", server);
     return -1;
   }
-  const struct sockaddr_in *sin = (const struct sockaddr_in *)&ike->peer;
-  uint8_t ip_peer[4];
-  memcpy(ip_peer, &sin->sin_addr.s_addr, 4u);
 
   l2tp_root_t *root = (l2tp_root_t *)calloc(1u, sizeof(l2tp_root_t));
   if (root == NULL)
     return -1;
   l2tp_root_init(root);
-  int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface);
+  int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface, root_cfg->bind_iface_v6);
   if (start_rc != TUNNEL_EXIT_OK) {
     free(root);
     return -1;
   }
   int err = 0;
-  if (l2tp_root_open_raw_proto(root, ip_peer, 115u, NULL, &err) != 0 ||
-      l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &err) != 0) {
+  int opened = 0;
+  for (size_t i = 0u; i < n_cands; i++) {
+    uint8_t ip_peer[16] = {0};
+    uint8_t wfam = TF_L2TP_XFRM_FAMILY_IPV4;
+    if (cands[i].ss_family == AF_INET) {
+      const struct sockaddr_in *sin = (const struct sockaddr_in *)&cands[i];
+      memcpy(ip_peer, &sin->sin_addr.s_addr, 4u);
+      wfam = TF_L2TP_XFRM_FAMILY_IPV4;
+    } else if (cands[i].ss_family == AF_INET6) {
+      const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)&cands[i];
+      memcpy(ip_peer, &sin6->sin6_addr, 16u);
+      wfam = TF_L2TP_XFRM_FAMILY_IPV6;
+    } else {
+      continue;
+    }
+    if (l2tp_root_open_raw_proto(root, wfam, ip_peer, 115u, NULL, &err) == 0 &&
+        l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &err) == 0) {
+      memcpy(&ike->peer, &cands[i], cand_lens[i]);
+      ike->peer_len = cand_lens[i];
+      opened = 1;
+      break;
+    }
+  }
+  if (!opened) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "L2TPv3 IP115 cleartext open failed errno=%d", err);
     l2tp_root_stop(root);
     free(root);
@@ -366,7 +481,7 @@ static int cleartext_l2tp_ip115(const char *server, ike_session_t *ike, esp_keys
   esp->io_recv = l2tp_root_stream_recv_wait;
   ike->esp_fd = -1;
   ike->root = root;
-  ike->xfrm_max_tun_mtu = 1420;
+  ike->xfrm_max_tun_mtu = (ike->peer.ss_family == AF_INET6) ? 1400 : 1420;
   tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                     "L2TPv3 IP protocol 115 without IPsec: plaintext raw IP/115 via root helper");
   return 0;
@@ -874,14 +989,19 @@ static int ike_qm3_finish_recv_loop(int fd, l2tp_root_t *root, const struct sock
   return 0;
 }
 
-static void natd_hash(const uint8_t cky_i[8], const uint8_t cky_r[8], const uint8_t *ip4, uint16_t port_be,
-                      uint8_t out[20]) {
-  uint8_t in[8 + 8 + 4 + 2];
-  memcpy(in, cky_i, 8);
-  memcpy(in + 8, cky_r, 8);
-  memcpy(in + 16, ip4, 4);
-  util_write_be16(in + 20, port_be);
-  mbedtls_sha1_ret(in, sizeof(in), out);
+static void natd_hash_ip(const uint8_t cky_i[8], const uint8_t cky_r[8], const uint8_t *ip, size_t ip_len,
+                         uint16_t port_be, uint8_t out[20]) {
+  uint8_t in[8 + 8 + 16 + 2];
+  size_t off = 0u;
+  memcpy(in + off, cky_i, 8u);
+  off += 8u;
+  memcpy(in + off, cky_r, 8u);
+  off += 8u;
+  memcpy(in + off, ip, ip_len);
+  off += ip_len;
+  util_write_be16(in + off, port_be);
+  off += 2u;
+  mbedtls_sha1_ret(in, off, out);
 }
 
 static int sockaddr_to_v4(const struct sockaddr *sa, socklen_t salen, uint8_t ip4[4], uint16_t *port_be) {
@@ -890,6 +1010,29 @@ static int sockaddr_to_v4(const struct sockaddr *sa, socklen_t salen, uint8_t ip
     const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
     memcpy(ip4, &sin->sin_addr.s_addr, 4);
     *port_be = sin->sin_port;
+    return 0;
+  }
+  return -1;
+}
+
+static int sockaddr_to_ip(const struct sockaddr *sa, socklen_t salen, int *af_out, uint8_t ip_out[16],
+                          size_t *ip_len_out, uint16_t *port_be) {
+  (void)salen;
+  if (sa->sa_family == AF_INET) {
+    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+    *af_out = AF_INET;
+    *ip_len_out = 4u;
+    memset(ip_out, 0, 16u);
+    memcpy(ip_out, &sin->sin_addr.s_addr, 4u);
+    *port_be = sin->sin_port;
+    return 0;
+  }
+  if (sa->sa_family == AF_INET6) {
+    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+    *af_out = AF_INET6;
+    *ip_len_out = 16u;
+    memcpy(ip_out, &sin6->sin6_addr, 16u);
+    *port_be = sin6->sin6_port;
     return 0;
   }
   return -1;
@@ -1338,13 +1481,14 @@ static size_t ike_build_mm1_packet(uint8_t *pkt, size_t pkt_cap, const uint8_t i
 // Build Phase 2 ESP SA payload body (DOI + Situation + Proposal + Transform).
 // Proposes AES-128-CBC (id=12) and 3DES-CBC (id=3), both with HMAC-SHA1-96 and transport mode.
 // Phase 2 SA attribute types are from the IPSEC DOI (RFC 2407 sec 4.5):
-//   type 4 = ENCAPSULATION_MODE (2=Transport)
+//   type 4 = ENCAPSULATION_MODE (2=Transport, 4=UDP-Encap-Transport)
 //   type 5 = AUTH_ALGORITHM    (2=HMAC-SHA1-96)
 //   type 6  = KEY_LENGTH        (128 for AES-128)
-static size_t build_p2_esp_sa(uint8_t *b, size_t cap, uint32_t spi_be) {
+static size_t build_p2_esp_sa(uint8_t *b, size_t cap, uint32_t spi_be, int use4500) {
   size_t o = 0;
   if (o + 56 > cap)
     return 0;
+  const uint8_t encap_mode = use4500 ? 0x04u : 0x02u;
   util_write_be32(b + o, 1);
   o += 4; /* DOI = IPSEC (1) */
   util_write_be32(b + o, 1);
@@ -1369,11 +1513,11 @@ static size_t build_p2_esp_sa(uint8_t *b, size_t cap, uint32_t spi_be) {
   b[o++] = 12; /* transform ID = ESP_AES (12) */
   b[o++] = 0;
   b[o++] = 0; /* reserved */
-  // ENCAPSULATION_MODE = UDP-Encap-Transport (type 4, value 4; RFC 3947 sec 6)
+  /* ENCAPSULATION_MODE: 4=UDP-Encap-Transport (RFC 3947) when NAT-T, 2=Transport when raw ESP */
   b[o++] = 0x80;
   b[o++] = 0x04;
   b[o++] = 0x00;
-  b[o++] = 0x04;
+  b[o++] = encap_mode;
   /* AUTH_ALGORITHM = HMAC-SHA1-96 (type 5, value 2) */
   b[o++] = 0x80;
   b[o++] = 0x05;
@@ -1395,11 +1539,11 @@ static size_t build_p2_esp_sa(uint8_t *b, size_t cap, uint32_t spi_be) {
   b[o++] = 3; /* transform ID = ESP_3DES (3) */
   b[o++] = 0;
   b[o++] = 0;
-  /* UDP-encapsulated transport mode. */
+  /* ENCAPSULATION_MODE: 4=UDP-Encap-Transport when NAT-T, 2=Transport when raw ESP. */
   b[o++] = 0x80;
   b[o++] = 0x04;
   b[o++] = 0x00;
-  b[o++] = 0x04;
+  b[o++] = encap_mode;
   /* AUTH_ALGORITHM = HMAC-SHA1-96 (2). */
   b[o++] = 0x80;
   b[o++] = 0x05;
@@ -1645,8 +1789,8 @@ static int keymat_expand_ikev1(const uint8_t *skd, size_t skd_len, const uint8_t
 
 static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size_t skeyid_d_len, uint32_t spi_i,
                                   uint32_t spi_r, const uint8_t *ni_qm, size_t ni_qm_len, const uint8_t *nr_qm,
-                                  size_t nr_qm_len, uint8_t cipher, size_t esp_enc_key_len, const uint8_t ip_us[4],
-                                  const uint8_t ip_peer[4]) {
+                                  size_t nr_qm_len, uint8_t cipher, size_t esp_enc_key_len, int ip_af,
+                                  const uint8_t ip_us[16], const uint8_t ip_peer[16]) {
   if (esp == NULL || skeyid_d == NULL || ni_qm == NULL || nr_qm == NULL || ni_qm_len > 64u || nr_qm_len > 64u ||
       esp_enc_key_len > 24u)
     return -1;
@@ -1761,8 +1905,12 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
   esp->enc_key_len = esp_enc_key_len;
   esp->auth_key_len = 20;
   esp->cipher = cipher;
-  memcpy(esp->ip_src, ip_us, 4);
-  memcpy(esp->ip_dst, ip_peer, 4);
+  esp->ip_af = (uint8_t)ip_af;
+  size_t ip_copy_len = (ip_af == AF_INET6) ? 16u : 4u;
+  memset(esp->ip_src, 0, sizeof(esp->ip_src));
+  memset(esp->ip_dst, 0, sizeof(esp->ip_dst));
+  memcpy(esp->ip_src, ip_us, ip_copy_len);
+  memcpy(esp->ip_dst, ip_peer, ip_copy_len);
   memcpy(esp->enc_key, keymat_r, esp_enc_key_len);
   memcpy(esp->auth_key, keymat_r + esp_enc_key_len, 20);
   memcpy(esp->enc_key + esp_enc_key_len, keymat_i, esp_enc_key_len);
@@ -1845,24 +1993,37 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
 
 /* --- IKEv1 Main Mode + Quick Mode until ESP keys and udp_encap socket are ready --- */
 
+static int ike_bytes_all_zero(const uint8_t *buf, size_t len) {
+  for (size_t i = 0u; i < len; i++) {
+    if (buf[i] != 0u)
+      return 0;
+  }
+  return 1;
+}
+
 /**
  * Configure root-privileged transport (Tier 1 Kernel XFRM or Tier 2 raw ESP / UDP-4500 stream) after Quick Mode.
  */
-static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, const uint8_t ip_us[4],
-                                       const uint8_t ip_peer[4], uint16_t ike_port_us_be, uint32_t spi_i, int use4500,
-                                       int v3_ip115, ike_session_t *ike, esp_keys_t *esp) {
+static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8_t ip_us[16], const uint8_t ip_peer[16],
+                                       uint16_t ike_port_us_be, uint32_t spi_i, int use4500, int v3_ip115,
+                                       int disable_ipv6, ike_session_t *ike, esp_keys_t *esp) {
+  const int is_v6 = (ip_af == AF_INET6);
+  const uint8_t wfam = is_v6 ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
+  const size_t addr_len = is_v6 ? 16u : 4u;
+
   if (v3_ip115) {
     /* L2TPv3 IP115 uses raw IP protocol 115 socket + kernel XFRM policy (Tier 1) without UDP/1701. */
     esp->inner_proto = 115u;
-    uint8_t l2tp_ip[4] = {0, 0, 0, 0};
+    uint8_t l2tp_ip[16] = {0};
     int raw_err = 0;
-    if (l2tp_root_open_raw_proto(root, ip_peer, 115u, l2tp_ip, &raw_err) == 0) {
-      if ((l2tp_ip[0] | l2tp_ip[1] | l2tp_ip[2] | l2tp_ip[3]) == 0 && ip_us != NULL)
-        memcpy(l2tp_ip, ip_us, 4u);
+    if (l2tp_root_open_raw_proto(root, wfam, ip_peer, 115u, l2tp_ip, &raw_err) == 0) {
+      if (ike_bytes_all_zero(l2tp_ip, addr_len) && ip_us != NULL)
+        memcpy(l2tp_ip, ip_us, addr_len);
       tf_l2tp_xfrm_spec_t xspec;
       memset(&xspec, 0, sizeof(xspec));
-      memcpy(xspec.local_ipv4, l2tp_ip, 4u);
-      memcpy(xspec.peer_ipv4, ip_peer, 4u);
+      xspec.family = wfam;
+      memcpy(xspec.local_ip, l2tp_ip, addr_len);
+      memcpy(xspec.peer_ip, ip_peer, addr_len);
       xspec.ike_local_port_be = ike_port_us_be;
       util_write_be32((uint8_t *)&xspec.spi_out_be, esp->spi_i);
       util_write_be32((uint8_t *)&xspec.spi_in_be, esp->spi_r);
@@ -1898,10 +2059,11 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
         esp->io_send = l2tp_root_stream_send;
         esp->io_recv = l2tp_root_stream_recv_wait;
         ike->esp_fd = -1;
-        ike->xfrm_max_tun_mtu = 1400;
+        ike->xfrm_max_tun_mtu = is_v6 ? 1380 : 1400;
         ike->root = root;
         tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
-                          "L2TPv3 IP115 root Tier 1 active: Kernel XFRM + SOCK_RAW(115) (nat_t=%d)", use4500);
+                          "L2TPv3 IP115 root Tier 1 active: Kernel XFRM + SOCK_RAW(115) (af=%d nat_t=%d)", ip_af,
+                          use4500);
         return 0;
       }
       /* Roll back partial XFRM/encap state before falling through to Tier 2 userspace ESP. */
@@ -1913,20 +2075,33 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
                         "L2TPv3 IP115 Kernel XFRM unavailable (encap=%d xfrm=%d stream=%d); trying Tier 2 fallback",
                         encap_err, xfrm_err, stream_err);
     } else {
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
-                        "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback", raw_err);
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TPv3 IP115 SOCK_RAW(115) failed errno=%d; trying Tier 2 fallback",
+                        raw_err);
     }
   } else {
-    /* UDP-encapsulated L2TP binds a connected UDP/1701 socket so kernel XFRM matches its 5-tuple. */
+    /* Build exact connected peer UDP/1701 endpoint so kernel XFRM matches the negotiated outer peer IP. */
     struct sockaddr_storage peer_1701;
-  socklen_t peer_1701_len = 0;
-  memset(&peer_1701, 0, sizeof(peer_1701));
-  if (resolve_udp(server, L2TP_PORT, &peer_1701, &peer_1701_len) == 0 && peer_1701.ss_family == AF_INET) {
+    socklen_t peer_1701_len = 0;
+    memset(&peer_1701, 0, sizeof(peer_1701));
+    if (is_v6) {
+      struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&peer_1701;
+      s6->sin6_family = AF_INET6;
+      memcpy(&s6->sin6_addr, ip_peer, 16u);
+      s6->sin6_port = htons(L2TP_PORT);
+      peer_1701_len = (socklen_t)sizeof(*s6);
+    } else {
+      struct sockaddr_in *s4 = (struct sockaddr_in *)&peer_1701;
+      s4->sin_family = AF_INET;
+      memcpy(&s4->sin_addr.s_addr, ip_peer, 4u);
+      s4->sin_port = htons(L2TP_PORT);
+      peer_1701_len = (socklen_t)sizeof(*s4);
+    }
+
     int l2tp_fd = ike_open_udp_socket(&peer_1701, peer_1701_len, 0u, 0, "l2tp_xfrm", NULL);
     if (l2tp_fd >= 0) {
 #if defined(__linux__) && defined(SO_NO_CHECK)
-      if (use4500) {
-        /* NAT-T rewrites outer IP without updating encrypted inner UDP checksum; 0 matches RFC 768 + esp_udp. */
+      if (!is_v6 && use4500) {
+        /* IPv4 NAT-T only: RFC 8200 forbids zero UDP checksums on IPv6. */
         int no_check = 1;
         if (setsockopt(l2tp_fd, SOL_SOCKET, SO_NO_CHECK, &no_check, (socklen_t)sizeof(no_check)) != 0) {
           tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: setsockopt(SO_NO_CHECK) skipped errno=%d", errno);
@@ -1935,14 +2110,18 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
 #endif
       struct sockaddr_storage lss_l2tp;
       socklen_t lsl_l2tp = sizeof(lss_l2tp);
-      uint8_t l2tp_ip[4] = {0, 0, 0, 0};
+      int l2tp_af = AF_INET;
+      uint8_t l2tp_ip[16] = {0};
+      size_t l2tp_ip_len = 0u;
       uint16_t l2tp_port_be = 0u;
       if (getsockname(l2tp_fd, (struct sockaddr *)&lss_l2tp, &lsl_l2tp) == 0 &&
-          sockaddr_to_v4((struct sockaddr *)&lss_l2tp, lsl_l2tp, l2tp_ip, &l2tp_port_be) == 0) {
+          sockaddr_to_ip((struct sockaddr *)&lss_l2tp, lsl_l2tp, &l2tp_af, l2tp_ip, &l2tp_ip_len, &l2tp_port_be) == 0 &&
+          l2tp_af == ip_af) {
         tf_l2tp_xfrm_spec_t xspec;
         memset(&xspec, 0, sizeof(xspec));
-        memcpy(xspec.local_ipv4, l2tp_ip, 4u);
-        memcpy(xspec.peer_ipv4, ip_peer, 4u);
+        xspec.family = wfam;
+        memcpy(xspec.local_ip, l2tp_ip, addr_len);
+        memcpy(xspec.peer_ip, ip_peer, addr_len);
         xspec.l2tp_local_port_be = l2tp_port_be;
         xspec.ike_local_port_be = ike_port_us_be;
         util_write_be32((uint8_t *)&xspec.spi_out_be, esp->spi_i);
@@ -1967,16 +2146,29 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
           /* Re-connect after XFRM install so l2tp_fd refreshes sk_dst_cache to the xfrm_dst bundle immediately. */
           (void)connect(l2tp_fd, (const struct sockaddr *)&peer_1701, peer_1701_len);
           int xfrm_ip_mtu = 0;
-#if defined(__linux__) && defined(IP_MTU)
+#if defined(__linux__)
           socklen_t mtu_len = (socklen_t)sizeof(xfrm_ip_mtu);
-          if (getsockopt(l2tp_fd, IPPROTO_IP, IP_MTU, &xfrm_ip_mtu, &mtu_len) != 0)
-            xfrm_ip_mtu = 0;
+          if (is_v6) {
+#if defined(IPV6_MTU)
+            if (getsockopt(l2tp_fd, IPPROTO_IPV6, IPV6_MTU, &xfrm_ip_mtu, &mtu_len) != 0)
+              xfrm_ip_mtu = 0;
 #endif
-          int max_tun_mtu = 1380;
-          if (xfrm_ip_mtu > 616) {
-            max_tun_mtu = xfrm_ip_mtu - 40;
-            if (max_tun_mtu > 1500)
-              max_tun_mtu = 1500;
+          } else {
+#if defined(IP_MTU)
+            if (getsockopt(l2tp_fd, IPPROTO_IP, IP_MTU, &xfrm_ip_mtu, &mtu_len) != 0)
+              xfrm_ip_mtu = 0;
+#endif
+          }
+#endif
+          int max_tun_mtu = is_v6 ? 1360 : 1380;
+          int hdr_overhead = is_v6 ? 60 : 40;
+          if (xfrm_ip_mtu > 576 + hdr_overhead) {
+            max_tun_mtu = xfrm_ip_mtu - hdr_overhead;
+            if (max_tun_mtu > (is_v6 ? 1480 : 1500))
+              max_tun_mtu = is_v6 ? 1480 : 1500;
+          }
+          if (!disable_ipv6 && max_tun_mtu < 1280 && (xfrm_ip_mtu == 0 || xfrm_ip_mtu >= 1280 + hdr_overhead)) {
+            max_tun_mtu = 1280;
           }
           uint32_t spi_i_keep = esp->spi_i;
           uint32_t spi_r_keep = esp->spi_r;
@@ -1993,25 +2185,31 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
           ike->xfrm_max_tun_mtu = max_tun_mtu;
           ike->root = root;
           tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
-                            "L2TP root Tier 1 active: Kernel XFRM (nat_t=%d local_port=%u ip_mtu=%d max_tun_mtu=%d)",
-                            use4500, (unsigned)ntohs(l2tp_port_be), xfrm_ip_mtu, max_tun_mtu);
+                            "L2TP root Tier 1 active: Kernel XFRM (af=%d nat_t=%d local_port=%u ip_mtu=%d "
+                            "max_tun_mtu=%d)",
+                            ip_af, use4500, (unsigned)ntohs(l2tp_port_be), xfrm_ip_mtu, max_tun_mtu);
           return 0;
         }
         if (encap_ok && use4500)
           (void)l2tp_root_set_encap(root, 0, NULL);
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
-                          "L2TP Kernel XFRM unavailable (encap_err=%d xfrm_err=%d); trying Tier 2 fallback", encap_err,
-                          xfrm_err);
+        if (is_v6 && use4500 && (encap_err == ENOPROTOOPT || encap_err == EOPNOTSUPP)) {
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                            "L2TP IPv6 UDP_ENCAP unsupported by kernel (errno=%d); falling back to Tier 2 ESP-UDP",
+                            encap_err);
+        } else {
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                            "L2TP Kernel XFRM unavailable (encap_err=%d xfrm_err=%d); trying Tier 2 fallback",
+                            encap_err, xfrm_err);
+        }
       }
       close(l2tp_fd);
     }
-  }
   }
 
   /* Tier 2 fallback: tunnel ESP frames through the root helper via raw ESP (non-NAT) or UDP/4500. */
   int tier2_err = 0;
   if (!use4500) {
-    if (l2tp_root_open_raw_esp(root, ip_peer, &tier2_err) == 0 &&
+    if (l2tp_root_open_raw_esp(root, wfam, ip_peer, &tier2_err) == 0 &&
         l2tp_root_start_stream(root, (int)TF_L2TP_STREAM_RAW_ESP, &tier2_err) == 0) {
       esp->udp_encap = 0;
       esp->io_ctx = root;
@@ -2020,7 +2218,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
       ike->esp_fd = -1;
       ike->root = root;
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
-                        "L2TP root Tier 2a active: root SOCK_RAW IPPROTO_ESP over helper stream");
+                        "L2TP root Tier 2a active: root SOCK_RAW IPPROTO_ESP over helper stream (af=%d)", ip_af);
       return 0;
     }
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TP root Tier 2a raw ESP failed errno=%d", tier2_err);
@@ -2034,7 +2232,8 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
     esp->io_recv = l2tp_root_stream_recv_wait;
     ike->esp_fd = -1;
     ike->root = root;
-    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "L2TP root Tier 2b active: userspace ESP-UDP 4500 over root socket");
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                      "L2TP root Tier 2b active: userspace ESP-UDP 4500 over root socket (af=%d)", ip_af);
     return 0;
   }
   tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "L2TP root Tier 2b UDP 4500 stream failed errno=%d", tier2_err);
@@ -2057,7 +2256,7 @@ static int ike_finalize_root_transport(l2tp_root_t *root, const char *server, co
  * @return 0 on success, -1 on negotiation failure or cancellation.
  */
 static int ipsec_negotiate_internal(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                                    l2tp_root_t *root, int v3_ip115) {
+                                    l2tp_root_t *root, int v3_ip115, int disable_ipv6) {
   memset(ike, 0, sizeof(*ike));
   ike->esp_fd = -1;
   memset(esp, 0, sizeof(*esp));
@@ -2075,10 +2274,10 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     return -1;
   }
 
-  struct sockaddr_storage peers500[4];
-  socklen_t peers500_len[4] = {0};
+  struct sockaddr_storage peers500[8];
+  socklen_t peers500_len[8] = {0};
   size_t n_peers500 = 0u;
-  if (resolve_udp_candidates(server, IKE_PORT, peers500, peers500_len, 4u, &n_peers500) != 0) {
+  if (resolve_udp_candidates(server, IKE_PORT, disable_ipv6, peers500, peers500_len, 8u, &n_peers500) != 0) {
     mbedtls_ctr_drbg_free(&ctr);
     mbedtls_entropy_free(&entropy);
     return -1;
@@ -2100,10 +2299,10 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
 
   uint8_t sa_inner[256];
   size_t sa_len = 0u;
-  uint8_t id_body[8];
+  uint8_t id_body[20];
+  size_t id_body_len = 8u;
+  memset(id_body, 0, sizeof(id_body));
   id_body[0] = 1;
-  id_body[1] = id_body[2] = id_body[3] = 0;
-  memset(id_body + 4, 0, 4);
 
   uint8_t pkt[2048];
   uint8_t in[8192];
@@ -2152,13 +2351,19 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       goto fail_early;
     }
 
+    int tried_any_cand = 0;
     for (size_t cidx = 0u; cidx < n_peers500; cidx++) {
       if (tunnel_should_stop())
         break;
       struct sockaddr_storage cand = peers500[cidx];
       socklen_t cand_len = peers500_len[cidx];
+      tried_any_cand = 1;
       if (cand.ss_family == AF_INET) {
         ((struct sockaddr_in *)&cand)->sin_port = htons(st->remote_port);
+      } else if (cand.ss_family == AF_INET6) {
+        ((struct sockaddr_in6 *)&cand)->sin6_port = htons(st->remote_port);
+      } else {
+        continue;
       }
       char peer_label[64];
       snprintf(peer_label, sizeof(peer_label), "IKE peer (%s cand %zu/%zu)", st->label, cidx + 1u, n_peers500);
@@ -2166,12 +2371,15 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
 
       int open_err = 0;
       if (root != NULL) {
-        uint8_t cand_ip[4];
+        int cand_af = AF_INET;
+        uint8_t cand_ip[16] = {0};
+        size_t cand_ip_len = 0u;
         uint16_t cand_port_be = 0u;
-        if (sockaddr_to_v4((struct sockaddr *)&cand, cand_len, cand_ip, &cand_port_be) != 0)
+        if (sockaddr_to_ip((struct sockaddr *)&cand, cand_len, &cand_af, cand_ip, &cand_ip_len, &cand_port_be) != 0)
           continue;
-        if (l2tp_root_open_udp(root, cand_ip, ntohs(cand_port_be), st->local_bind_port, 1, NULL, NULL, &open_err) !=
-            0) {
+        uint8_t cand_wfam = (cand_af == AF_INET6) ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
+        if (l2tp_root_open_udp(root, cand_wfam, cand_ip, ntohs(cand_port_be), st->local_bind_port, 1, NULL, NULL,
+                               &open_err) != 0) {
           stage_err[sidx] = open_err;
           continue;
         }
@@ -2201,6 +2409,13 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
         fd = -1;
       }
     }
+    if (root != NULL && !tried_any_cand) {
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "IKE(root): peer has no IPv4 candidate; falling back to userspace");
+      mbedtls_dhm_free(&dhm);
+      mbedtls_ctr_drbg_free(&ctr);
+      mbedtls_entropy_free(&entropy);
+      return IKE_ROOT_FALLBACK;
+    }
   }
   if (inlen < 28 || (root == NULL && fd < 0)) {
     tunnel_engine_log(
@@ -2220,36 +2435,59 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   struct sockaddr_storage lss;
   socklen_t lsl = sizeof(lss);
   if (root != NULL) {
-    /* Refresh local IPv4/port from helper's connected IKE socket. */
-    uint8_t ip4[4] = {0, 0, 0, 0};
-    uint16_t p_be = 0u;
-    uint8_t peer4[4] = {0, 0, 0, 0};
+    /* Refresh local IP/port from helper's connected IKE socket (IPv4 or IPv6). */
+    int peer_af = AF_INET;
+    uint8_t peer_ip_tmp[16] = {0};
+    size_t peer_ip_len_tmp = 0u;
     uint16_t peer_p_be = 0u;
-    if (sockaddr_to_v4((struct sockaddr *)&peer_active, peer_active_len, peer4, &peer_p_be) != 0 ||
-        l2tp_root_connect_udp(root, peer4, ntohs(peer_p_be), ip4, &p_be, NULL) != 0) {
+    uint8_t local_ip_tmp[16] = {0};
+    uint16_t p_be = 0u;
+    if (sockaddr_to_ip((struct sockaddr *)&peer_active, peer_active_len, &peer_af, peer_ip_tmp, &peer_ip_len_tmp,
+                       &peer_p_be) != 0) {
+      mbedtls_dhm_free(&dhm);
+      goto fail_fd;
+    }
+    uint8_t peer_wfam = (peer_af == AF_INET6) ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
+    if (l2tp_root_connect_udp(root, peer_wfam, peer_ip_tmp, ntohs(peer_p_be), local_ip_tmp, &p_be, NULL) != 0) {
       mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
     memset(&lss, 0, sizeof(lss));
-    struct sockaddr_in *s4 = (struct sockaddr_in *)&lss;
-    s4->sin_family = AF_INET;
-    memcpy(&s4->sin_addr.s_addr, ip4, 4u);
-    s4->sin_port = p_be;
-    lsl = (socklen_t)sizeof(*s4);
+    if (peer_af == AF_INET6) {
+      struct sockaddr_in6 *s6 = (struct sockaddr_in6 *)&lss;
+      s6->sin6_family = AF_INET6;
+      memcpy(&s6->sin6_addr, local_ip_tmp, 16u);
+      s6->sin6_port = p_be;
+      lsl = (socklen_t)sizeof(*s6);
+    } else {
+      struct sockaddr_in *s4 = (struct sockaddr_in *)&lss;
+      s4->sin_family = AF_INET;
+      memcpy(&s4->sin_addr.s_addr, local_ip_tmp, 4u);
+      s4->sin_port = p_be;
+      lsl = (socklen_t)sizeof(*s4);
+    }
   } else if (getsockname(fd, (struct sockaddr *)&lss, &lsl) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: getsockname after MM2 errno=%d", errno);
     mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
-  uint8_t ip_us[4], ip_peer[4];
-  uint16_t port_us_be, port_peer_be;
-  if (sockaddr_to_v4((struct sockaddr *)&lss, lsl, ip_us, &port_us_be) != 0 ||
-      sockaddr_to_v4((struct sockaddr *)&peer_active, peer_active_len, ip_peer, &port_peer_be) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IPv4 required for IKE");
+  int ip_af = AF_INET;
+  size_t ip_len_us = 4u;
+  size_t ip_len_peer = 4u;
+  uint8_t ip_us[16], ip_peer[16];
+  uint16_t port_us_be = 0u, port_peer_be = 0u;
+  if (sockaddr_to_ip((struct sockaddr *)&lss, lsl, &ip_af, ip_us, &ip_len_us, &port_us_be) != 0 ||
+      sockaddr_to_ip((struct sockaddr *)&peer_active, peer_active_len, &ip_af, ip_peer, &ip_len_peer, &port_peer_be) !=
+          0 ||
+      ip_len_us != ip_len_peer) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: unsupported local/peer address family");
     mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
-  memcpy(id_body + 4, ip_us, 4);
+  id_body_len = (ip_af == AF_INET6) ? 20u : 8u;
+  id_body[0] = (ip_af == AF_INET6) ? 5u : 1u;
+  id_body[1] = id_body[2] = id_body[3] = 0u;
+  memcpy(id_body + 4u, ip_us, ip_len_us);
   ike_log_isakmp_summary("IKE MM msg2", in, inlen);
   memcpy(ike->rcookie, in + 8, 8);
 
@@ -2312,14 +2550,17 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
-    if (sockaddr_to_v4((struct sockaddr *)&lss, lsl, ip_us, &port_us_be) != 0 ||
-        sockaddr_to_v4((struct sockaddr *)&peer_active, peer_active_len, ip_peer, &port_peer_be) != 0) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IPv4 required for IKE (MM3 NAT-D)");
+    if (sockaddr_to_ip((struct sockaddr *)&lss, lsl, &ip_af, ip_us, &ip_len_us, &port_us_be) != 0 ||
+        sockaddr_to_ip((struct sockaddr *)&peer_active, peer_active_len, &ip_af, ip_peer, &ip_len_peer,
+                       &port_peer_be) != 0) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: unsupported address family (MM3 NAT-D)");
       mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
   }
-  memcpy(id_body + 4, ip_us, 4);
+  id_body_len = (ip_af == AF_INET6) ? 20u : 8u;
+  id_body[0] = (ip_af == AF_INET6) ? 5u : 1u;
+  memcpy(id_body + 4u, ip_us, ip_len_us);
   tunnel_log("IKE Phase1 transport locked: %s prefix=%d", p1_prefix ? "UDP4500" : "UDP500", p1_prefix);
 
   // IKEv1 Main Mode message 3: KE, Ni, NAT-D (src), NAT-D (peer).
@@ -2327,13 +2568,13 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   // non-NAT paths can negotiate direct Kernel XFRM / raw ESP without UDP encapsulation.
   uint8_t h_us[20], h_peer[20];
   if (root != NULL) {
-    natd_hash(icookie, ike->rcookie, ip_us, port_us_be, h_us);
+    natd_hash_ip(icookie, ike->rcookie, ip_us, ip_len_us, port_us_be, h_us);
   } else {
-    uint8_t fake_ip[4] = {0, 0, 0, 0};
+    uint8_t fake_ip[16] = {0};
     uint16_t fake_port = 0;
-    natd_hash(icookie, ike->rcookie, fake_ip, fake_port, h_us);
+    natd_hash_ip(icookie, ike->rcookie, fake_ip, ip_len_us, fake_port, h_us);
   }
-  natd_hash(icookie, ike->rcookie, ip_peer, port_peer_be, h_peer);
+  natd_hash_ip(icookie, ike->rcookie, ip_peer, ip_len_peer, port_peer_be, h_peer);
 
   o = 0;
   memcpy(pkt + o, ike->icookie, 8);
@@ -2454,21 +2695,25 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     if (use4500) {
       if (peer_active.ss_family == AF_INET) {
         ((struct sockaddr_in *)&peer_active)->sin_port = htons(NAT_T_PORT);
-      } else if (resolve_udp(server, NAT_T_PORT, &peer_active, &peer_active_len) != 0) {
+      } else if (peer_active.ss_family == AF_INET6) {
+        ((struct sockaddr_in6 *)&peer_active)->sin6_port = htons(NAT_T_PORT);
+      } else if (resolve_udp(server, NAT_T_PORT, disable_ipv6, &peer_active, &peer_active_len) != 0) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: resolve NAT-T :4500 failed");
         goto fail_fd;
       }
       ike_log_endpoint("IKE peer:4500", (struct sockaddr *)&peer_active, peer_active_len);
       if (root != NULL) {
         int err = 0;
-        int float_rc = (port_us_be == htons(IKE_PORT))
-                           ? l2tp_root_open_udp(root, ip_peer, NAT_T_PORT, NAT_T_PORT, 1, ip_us, &port_us_be, &err)
-                           : l2tp_root_connect_udp(root, ip_peer, NAT_T_PORT, ip_us, &port_us_be, &err);
+        uint8_t wfam = (ip_af == AF_INET6) ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
+        int float_rc =
+            (port_us_be == htons(IKE_PORT))
+                ? l2tp_root_open_udp(root, wfam, ip_peer, NAT_T_PORT, NAT_T_PORT, 1, ip_us, &port_us_be, &err)
+                : l2tp_root_connect_udp(root, wfam, ip_peer, NAT_T_PORT, ip_us, &port_us_be, &err);
         if (float_rc != 0) {
           tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE(root): float(4500) errno=%d (%s)", err, strerror(err));
           goto fail_fd;
         }
-        memcpy(id_body + 4, ip_us, 4);
+        memcpy(id_body + 4, ip_us, ip_len_us);
       } else if (connect(fd, (struct sockaddr *)&peer_active, peer_active_len) != 0) {
         int err = errno;
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: connect(4500) errno=%d (%s)", err, strerror(err));
@@ -2480,6 +2725,15 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "NAT-T: using UDP 4500 before MM5");
     } else {
       esp->udp_encap = 0;
+      if (root == NULL && ip_af == AF_INET6) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                          "IKE: IPv6 peer declined NAT-T; raw ESP requires root on Android.");
+        if (fd >= 0)
+          close(fd);
+        mbedtls_ctr_drbg_free(&ctr);
+        mbedtls_entropy_free(&entropy);
+        return IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
+      }
     }
   }
 
@@ -2598,7 +2852,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     // HASH_I = prf(SKEYID, g^xi | g^xr | CKY-I | CKY-R | SAi_b | IDii_b).
     uint8_t hash_i[20];
     {
-      size_t hl = pubkey_len + ke_r_len + 8 + 8 + sa_hash_len + sizeof(id_body);
+      size_t hl = pubkey_len + ke_r_len + 8 + 8 + sa_hash_len + id_body_len;
       uint8_t *hb = malloc(hl ? hl : 1);
       if (!hb) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: malloc HASH_I material failed");
@@ -2615,13 +2869,13 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       q += 8;
       memcpy(hb + q, sa_hash, sa_hash_len);
       q += sa_hash_len;
-      memcpy(hb + q, id_body, sizeof(id_body));
-      q += sizeof(id_body);
+      memcpy(hb + q, id_body, id_body_len);
+      q += id_body_len;
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "HASH_I material [%s]: pubkey_len=%zu ke_r_len=%zu sa_len=%zu id_body_len=%zu total=%zu",
-                        sa_hash_tag, pubkey_len, ke_r_len, sa_hash_len, sizeof(id_body), q);
+                        sa_hash_tag, pubkey_len, ke_r_len, sa_hash_len, id_body_len, q);
       ike_hex_dump("HASH_I sa", sa_hash, sa_hash_len, sa_hash_len);
-      ike_hex_dump("HASH_I id_body", id_body, sizeof(id_body), sizeof(id_body));
+      ike_hex_dump("HASH_I id_body", id_body, id_body_len, id_body_len);
       if (prf_hmac_sha1(skeyid, sizeof(skeyid), hb, q, hash_i) != 0) {
         free(hb);
         goto fail_fd;
@@ -2634,10 +2888,10 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     size_t i5 = 0;
     inner5[i5++] = IKE_PT_HASH;
     inner5[i5++] = 0;
-    util_write_be16(inner5 + i5, (uint16_t)(4 + sizeof(id_body)));
+    util_write_be16(inner5 + i5, (uint16_t)(4 + id_body_len));
     i5 += 2;
-    memcpy(inner5 + i5, id_body, sizeof(id_body));
-    i5 += sizeof(id_body);
+    memcpy(inner5 + i5, id_body, id_body_len);
+    i5 += id_body_len;
     inner5[i5++] = IKE_PT_NONE;
     inner5[i5++] = 0;
     util_write_be16(inner5 + i5, (uint16_t)(4 + sizeof(hash_i)));
@@ -2832,7 +3086,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   mbedtls_ctr_drbg_random(&ctr, (uint8_t *)&spi_i, sizeof(spi_i));
 
   uint8_t esp_sa[256];
-  size_t esp_sa_len = build_p2_esp_sa(esp_sa, sizeof(esp_sa), spi_i);
+  size_t esp_sa_len = build_p2_esp_sa(esp_sa, sizeof(esp_sa), spi_i, use4500);
   if (esp_sa_len == 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: build_p2_esp_sa failed");
     goto fail_fd;
@@ -2841,22 +3095,19 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   uint8_t ni_qm[16];
   mbedtls_ctr_drbg_random(&ctr, ni_qm, sizeof(ni_qm));
 
-  /* ID payloads: [ID_type=1(IPv4), Protocol, Port(BE), IPv4].
-   * l2tp-psk uses leftprotoport=17/1701 (server) and rightprotoport=17/%any (client);
-   * L2TPv3 over IP 115 uses protocol 115, port 0. */
-  uint8_t id_ci[8], id_cr[8];
-  id_ci[0] = 1;
+  /* ID payloads: [ID_type=1(IPv4) or 5(IPv6), Protocol, Port(BE), Address]. */
+  uint8_t id_ci[20], id_cr[20];
+  size_t qm_id_len = (ip_af == AF_INET6) ? 20u : 8u;
+  id_ci[0] = (ip_af == AF_INET6) ? 5u : 1u;
   id_ci[1] = v3_ip115 ? 115 : 17;
   util_write_be16(id_ci + 2, 0);
-  memcpy(id_ci + 4, ip_us, 4);
-  id_cr[0] = 1;
+  memcpy(id_ci + 4, ip_us, ip_len_us);
+  id_cr[0] = (ip_af == AF_INET6) ? 5u : 1u;
   id_cr[1] = v3_ip115 ? 115 : 17;
   util_write_be16(id_cr + 2, v3_ip115 ? 0 : 1701);
-  memcpy(id_cr + 4, ip_peer, 4);
+  memcpy(id_cr + 4, ip_peer, ip_len_peer);
 
   // HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr) (RFC 2409 sec 5.5).
-  // Each hashed payload includes its 4-byte generic header, matching the QM1 encrypted body
-  // (except the HASH payload itself).
   uint8_t hash1_in[256];
   size_t h1l = 0;
   util_write_be32(hash1_in + h1l, qm_mid);
@@ -2878,17 +3129,17 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   /* Full IDci payload */
   hash1_in[h1l++] = IKE_PT_ID;
   hash1_in[h1l++] = 0;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4 + sizeof(id_ci)));
+  util_write_be16(hash1_in + h1l, (uint16_t)(4 + qm_id_len));
   h1l += 2;
-  memcpy(hash1_in + h1l, id_ci, sizeof(id_ci));
-  h1l += sizeof(id_ci);
+  memcpy(hash1_in + h1l, id_ci, qm_id_len);
+  h1l += qm_id_len;
   /* Full IDcr payload */
   hash1_in[h1l++] = IKE_PT_NONE;
   hash1_in[h1l++] = 0;
-  util_write_be16(hash1_in + h1l, (uint16_t)(4 + sizeof(id_cr)));
+  util_write_be16(hash1_in + h1l, (uint16_t)(4 + qm_id_len));
   h1l += 2;
-  memcpy(hash1_in + h1l, id_cr, sizeof(id_cr));
-  h1l += sizeof(id_cr);
+  memcpy(hash1_in + h1l, id_cr, qm_id_len);
+  h1l += qm_id_len;
   uint8_t hv1[20];
   if (prf_hmac_sha1(skeyid_a, sizeof(skeyid_a), hash1_in, h1l, hv1) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: prf HASH(1) failed");
@@ -2917,16 +3168,16 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   pq += sizeof(ni_qm);
   plain_qm[pq++] = IKE_PT_ID;
   plain_qm[pq++] = 0;
-  util_write_be16(plain_qm + pq, (uint16_t)(4 + sizeof(id_ci)));
+  util_write_be16(plain_qm + pq, (uint16_t)(4 + qm_id_len));
   pq += 2;
-  memcpy(plain_qm + pq, id_ci, sizeof(id_ci));
-  pq += sizeof(id_ci);
+  memcpy(plain_qm + pq, id_ci, qm_id_len);
+  pq += qm_id_len;
   plain_qm[pq++] = IKE_PT_NONE;
   plain_qm[pq++] = 0;
-  util_write_be16(plain_qm + pq, (uint16_t)(4 + sizeof(id_cr)));
+  util_write_be16(plain_qm + pq, (uint16_t)(4 + qm_id_len));
   pq += 2;
-  memcpy(plain_qm + pq, id_cr, sizeof(id_cr));
-  pq += sizeof(id_cr);
+  memcpy(plain_qm + pq, id_cr, qm_id_len);
+  pq += qm_id_len;
 
   uint8_t ct_qm[768];
   size_t ct_qm_len = 0;
@@ -3272,14 +3523,20 @@ qm2_received:
 
   if (root == NULL && !use4500) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                      "IKE: NAT-T was not negotiated; raw ESP requires root (impossible on Android). "
-                      "This should not happen with forced NAT-D.");
+                      "IKE: NAT-T was not negotiated; raw ESP requires root (impossible on Android).");
+    if (ip_af == AF_INET6) {
+      if (fd >= 0)
+        close(fd);
+      mbedtls_ctr_drbg_free(&ctr);
+      mbedtls_entropy_free(&entropy);
+      return IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
+    }
     goto fail_fd;
   }
 
   const size_t esp_enc_key_len = qm_selection.enc_key_len;
   if (ike_install_esp_keymat(esp, skeyid_d, sizeof(skeyid_d), spi_i, spi_r, ni_qm, sizeof(ni_qm), nr_qm, nr_qm_len,
-                             qm_selection.cipher, esp_enc_key_len, ip_us, ip_peer) != 0) {
+                             qm_selection.cipher, esp_enc_key_len, ip_af, ip_us, ip_peer) != 0) {
     goto fail_fd;
   }
 
@@ -3299,8 +3556,8 @@ qm2_received:
   ike->nat_t = use4500 ? 1 : 0;
 
   if (root != NULL) {
-    int root_rc = ike_finalize_root_transport(root, server, ip_us, ip_peer, port_us_be, spi_i, use4500, v3_ip115, ike,
-                                              esp);
+    int root_rc = ike_finalize_root_transport(root, ip_af, ip_us, ip_peer, port_us_be, spi_i, use4500, v3_ip115,
+                                              disable_ipv6, ike, esp);
     if (root_rc != 0) {
       esp_keys_cleanup(esp);
       mbedtls_ctr_drbg_free(&ctr);
@@ -3316,10 +3573,8 @@ qm2_received:
              ike->root != NULL ? 1 : 0);
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE QM SA map: outbound_spi=%08x inbound_spi=%08x profile=%s",
                     (unsigned)esp->spi_i, (unsigned)esp->spi_r, esp->outbound_profile ? "alt-direction" : "primary");
-  tunnel_engine_log(
-      ANDROID_LOG_DEBUG, LOG_TAG,
-      "IKE QM keys: inner_ip_src=%02x%02x%02x%02x inner_ip_dst=%02x%02x%02x%02x (for ESP inner UDP pseudo-hdr)",
-      ip_us[0], ip_us[1], ip_us[2], ip_us[3], ip_peer[0], ip_peer[1], ip_peer[2], ip_peer[3]);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE QM keys: outer_af=%d ip_len=%zu (ESP inner UDP pseudo-hdr ready)",
+                    ip_af, ip_len_us);
   ike_log_endpoint("IKE QM peer (NAT-T/ESP)", (struct sockaddr *)&ike->peer, ike->peer_len);
   return 0;
 
@@ -3337,25 +3592,25 @@ fail_early:
 /* --- Public entry: cleartext L2TP shortcut vs full IPsec negotiation --- */
 
 int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                     const l2tp_root_config_t *root_cfg) {
+                     const l2tp_root_config_t *root_cfg, int disable_ipv6) {
   int v3_ip115 = (root_cfg != NULL && root_cfg->use_root && root_cfg->v3_ip_encap) ? 1 : 0;
   /* Empty PSK = L2TP-only (no IPsec). */
   if (psk == NULL || psk[0] == '\0') {
     if (v3_ip115) {
       tunnel_log("ikev1_connect: empty PSK -> cleartext L2TPv3 over IP 115 (no IPsec)");
-      return cleartext_l2tp_ip115(server, ike, esp, root_cfg);
+      return cleartext_l2tp_ip115(server, disable_ipv6, ike, esp, root_cfg);
     }
     tunnel_log("ikev1_connect: empty PSK -> cleartext L2TP (no IPsec)");
-    return cleartext_l2tp(server, ike, esp);
+    return cleartext_l2tp(server, disable_ipv6, ike, esp);
   }
   if (root_cfg != NULL && root_cfg->use_root && root_cfg->helper_path[0] != '\0') {
     l2tp_root_t *root = (l2tp_root_t *)calloc(1u, sizeof(l2tp_root_t));
     if (root != NULL) {
       l2tp_root_init(root);
-      int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface);
+      int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface, root_cfg->bind_iface_v6);
       if (start_rc == TUNNEL_EXIT_OK) {
         tunnel_log("ikev1_connect: trying root L2TP/IPsec backend (ip115=%d)", v3_ip115);
-        int nrc = ipsec_negotiate_internal(server, psk, ike, esp, root, v3_ip115);
+        int nrc = ipsec_negotiate_internal(server, psk, ike, esp, root, v3_ip115, disable_ipv6);
         if (nrc == 0)
           return 0;
         l2tp_root_stop(root);
@@ -3363,16 +3618,15 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
         if (!v3_ip115 && nrc == IKE_ROOT_FALLBACK && !tunnel_should_stop()) {
           tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                             "L2TP root backend failed before tunnel setup; falling back to default userspace VPN");
-          return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0);
+          return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0, disable_ipv6);
         }
-        return -1;
+        return (nrc == IKE_CONNECT_ERR_IPV6_NATT_REQUIRED) ? IKE_CONNECT_ERR_IPV6_NATT_REQUIRED : -1;
       }
       free(root);
       if (tunnel_should_stop())
         return -1;
       if (v3_ip115) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                          "L2TPv3 IP115 requires root helper (start rc=%d)", start_rc);
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "L2TPv3 IP115 requires root helper (start rc=%d)", start_rc);
         return -1;
       }
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
@@ -3380,11 +3634,11 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
     }
   }
   tunnel_log("ikev1_connect: IPsec+IKE path psk_len=%zu", strlen(psk));
-  return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0);
+  return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0, disable_ipv6);
 }
 
 int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp) {
-  return ikev1_connect_ex(server, psk, ike, esp, NULL);
+  return ikev1_connect_ex(server, psk, ike, esp, NULL, 0);
 }
 
 void ikev1_send_delete(ike_session_t *ike, const esp_keys_t *esp) {

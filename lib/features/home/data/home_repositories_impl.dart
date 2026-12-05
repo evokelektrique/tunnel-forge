@@ -537,13 +537,14 @@ class TunnelRepositoryImpl implements TunnelRepository {
     _client =
         client ??
         VpnClient(
-          onTunnelState: (state, detail, attemptId, failure) {
+          onTunnelState: (state, detail, attemptId, failure, tunnelIpStack) {
             _tunnelStateController.add(
               TunnelHostUpdate(
                 failure: failure,
                 state: state,
                 detail: detail,
                 attemptId: attemptId,
+                tunnelIpStack: tunnelIpStack,
               ),
             );
           },
@@ -630,6 +631,7 @@ class TunnelRepositoryImpl implements TunnelRepository {
       multilink: request.multilink,
       forceUserspaceVpn: request.forceUserspaceVpn,
       l2tpv3Mode: request.l2tpv3Mode,
+      disableIpv6: request.disableIpv6,
       connectionMode: request.connectionMode,
       user: request.user,
       password: request.password,

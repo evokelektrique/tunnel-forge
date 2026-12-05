@@ -15,6 +15,7 @@
 #define PPP_NEGOTIATE_AUTH_MISMATCH (-4)
 #define PPP_NEGOTIATE_COMPRESSION_FAILED (-5)
 #define PPP_NEGOTIATE_MULTILINK_FAILED (-6)
+#define PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL (-7)
 
 /** Transport adapter shared by L2TP (ESP/UDP) and PPTP (Enhanced GRE over root helper). */
 typedef struct {
@@ -29,6 +30,7 @@ typedef struct {
   int lcp_ext_mode;        /**< TUNNEL_PPP_POLICY_* (0 = AUTO, 2 = OFF) */
   int sw_compression_mode; /**< TUNNEL_PPP_POLICY_* (0 = AUTO, 1 = ON, 2 = OFF) */
   int multilink_mode;      /**< TUNNEL_PPP_POLICY_* (0 = AUTO, 1 = ON, 2 = OFF) */
+  int disable_ipv6;        /**< Non-zero skips IPV6CP negotiation */
   /* Saved LCP request state once open so late Configure-Nak/Reject triggers clean renegotiation. */
   uint8_t lcp_cr_id;
   uint16_t lcp_cr_mru;
@@ -71,7 +73,12 @@ int ppp_send_lcp_echo_request_over_transport(ppp_transport_t *transport, ppp_ses
 /** Zero MPPE keys, MS-CHAPv2 secrets, and compression/VJ/multilink heap state stored in @p ppp. */
 void ppp_session_clear_secrets(ppp_session_t *ppp);
 
-/** LCP + auth + optional CCP/VJ/Multilink + IPCP on the L2TP session (recv/tx over esp_fd). */
+/** LCP + auth + optional CCP/VJ/Multilink + IPCP/IPV6CP on the L2TP session (recv/tx over esp_fd). */
+int ppp_negotiate_with_options(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
+                               l2tp_session_t *l2tp, const char *user, const char *password, int tun_mtu,
+                               int auth_policy, int lcp_ext_mode, int sw_compression_mode, int multilink_mode,
+                               int disable_ipv6, ppp_session_t *ppp);
+
 int ppp_negotiate_with_policies(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                                 l2tp_session_t *l2tp, const char *user, const char *password, int tun_mtu,
                                 int auth_policy, int lcp_ext_mode, int sw_compression_mode, int multilink_mode,

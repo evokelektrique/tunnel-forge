@@ -155,5 +155,14 @@ void main() {
     expect(multilinkRejected.label, 'Multi-link PPP rejected');
     expect(multilinkRejected.explanation, contains('RFC 1990'));
     expect(ctrlRejected.label, 'PPTP control connection rejected');
+
+    const ipv6Natt = TunnelFailure(namespace: 'engine', code: '20');
+    const pptpIpv6 = TunnelFailure(namespace: 'engine', code: '21');
+    const ipv6Mtu = TunnelFailure(namespace: 'engine', code: '22');
+    expect(ipv6Natt.label, 'IPv6 requires IPsec NAT-T');
+    expect(ipv6Natt.explanation, contains('4500'));
+    expect(pptpIpv6.label, 'PPTP does not support IPv6');
+    expect(ipv6Mtu.label, 'MTU too small for IPv6');
+    expect(ipv6Mtu.explanation, contains('1280'));
   });
 }

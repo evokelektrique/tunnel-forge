@@ -17,6 +17,7 @@ import 'package:tunnel_forge/features/subscriptions/data/subscription_http_clien
 import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
 import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
+import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
 import 'package:tunnel_forge/features/app_theme/presentation/bloc/app_theme_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/pages/home_page.dart';
 import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
@@ -227,7 +228,7 @@ void _appendGlobalError(String tag, Object error, StackTrace? stack) {
             DiagnosticsContract.argLevel: 'error',
             DiagnosticsContract.argSource: 'dart',
             DiagnosticsContract.argTag: tag,
-            DiagnosticsContract.argMessage: message,
+            DiagnosticsContract.argMessage: redactLogMessage(message),
           },
         ])
         .catchError((_) {}),

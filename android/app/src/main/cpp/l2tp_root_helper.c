@@ -166,25 +166,48 @@ static void helper_protect_socket(int fd, uint32_t flags, uint32_t fwmark, const
   }
 }
 
-static void helper_fill_local_reply(int fd, uint8_t out[12]) {
-  memset(out, 0, 12u);
-  struct sockaddr_in laddr;
+static const char *helper_iface_for_family(uint8_t family, const char *bind_iface_v4, const char *bind_iface_v6) {
+  if (family == TF_L2TP_XFRM_FAMILY_IPV6 && bind_iface_v6 != NULL && bind_iface_v6[0] != '\0')
+    return bind_iface_v6;
+  return bind_iface_v4;
+}
+
+static void helper_fill_local_reply(int fd, uint8_t out[24]) {
+  memset(out, 0, 24u);
+  struct sockaddr_storage laddr;
   socklen_t llen = (socklen_t)sizeof(laddr);
-  if (getsockname(fd, (struct sockaddr *)&laddr, &llen) == 0 && laddr.sin_family == AF_INET) {
-    memcpy(out + 4u, &laddr.sin_addr.s_addr, 4u);
-    memcpy(out + 8u, &laddr.sin_port, 2u);
+  if (getsockname(fd, (struct sockaddr *)&laddr, &llen) != 0)
+    return;
+  if (laddr.ss_family == AF_INET) {
+    const struct sockaddr_in *s4 = (const struct sockaddr_in *)&laddr;
+    out[3] = TF_L2TP_XFRM_FAMILY_IPV4;
+    memcpy(out + 4u, &s4->sin_addr.s_addr, 4u);
+    memcpy(out + 20u, &s4->sin_port, 2u);
+  } else if (laddr.ss_family == AF_INET6) {
+    const struct sockaddr_in6 *s6 = (const struct sockaddr_in6 *)&laddr;
+    out[3] = TF_L2TP_XFRM_FAMILY_IPV6;
+    memcpy(out + 4u, &s6->sin6_addr, 16u);
+    memcpy(out + 20u, &s6->sin6_port, 2u);
   }
 }
 
-static int helper_open_udp_once(const uint8_t peer_ip[4], uint16_t remote_port, uint16_t local_port, uint32_t flags,
-                                uint32_t fwmark, const char *bind_iface, int *out_errno) {
-  int fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+static int helper_open_udp_once(uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port, uint16_t local_port,
+                                uint32_t flags, uint32_t fwmark, const char *bind_iface, int *out_errno) {
+  int af = (family == TF_L2TP_XFRM_FAMILY_IPV6) ? AF_INET6 : AF_INET;
+  int fd = socket(af, SOCK_DGRAM, IPPROTO_UDP);
   if (fd < 0) {
     *out_errno = errno;
     return -1;
   }
-  int pmtud = IP_PMTUDISC_DONT;
-  (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtud, (socklen_t)sizeof(pmtud));
+  if (af == AF_INET6) {
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
+    int pmtud6 = IPV6_PMTUDISC_DONT;
+    (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &pmtud6, (socklen_t)sizeof(pmtud6));
+#endif
+  } else {
+    int pmtud = IP_PMTUDISC_DONT;
+    (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtud, (socklen_t)sizeof(pmtud));
+  }
   int reuse = 1;
   (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, (socklen_t)sizeof(reuse));
   int sock_buf = 524288;
@@ -193,79 +216,127 @@ static int helper_open_udp_once(const uint8_t peer_ip[4], uint16_t remote_port, 
   helper_protect_socket(fd, flags, fwmark, bind_iface);
 
   if (local_port != 0u) {
-    struct sockaddr_in laddr;
-    memset(&laddr, 0, sizeof(laddr));
-    laddr.sin_family = AF_INET;
-    laddr.sin_port = htons(local_port);
-    if (bind(fd, (const struct sockaddr *)&laddr, (socklen_t)sizeof(laddr)) != 0) {
+    if (af == AF_INET6) {
+      struct sockaddr_in6 laddr6;
+      memset(&laddr6, 0, sizeof(laddr6));
+      laddr6.sin6_family = AF_INET6;
+      laddr6.sin6_port = htons(local_port);
+      if (bind(fd, (const struct sockaddr *)&laddr6, (socklen_t)sizeof(laddr6)) != 0) {
+        *out_errno = errno;
+        close(fd);
+        return -1;
+      }
+    } else {
+      struct sockaddr_in laddr;
+      memset(&laddr, 0, sizeof(laddr));
+      laddr.sin_family = AF_INET;
+      laddr.sin_port = htons(local_port);
+      if (bind(fd, (const struct sockaddr *)&laddr, (socklen_t)sizeof(laddr)) != 0) {
+        *out_errno = errno;
+        close(fd);
+        return -1;
+      }
+    }
+  }
+
+  if (af == AF_INET6) {
+    struct sockaddr_in6 peer6;
+    memset(&peer6, 0, sizeof(peer6));
+    peer6.sin6_family = AF_INET6;
+    memcpy(&peer6.sin6_addr, peer_ip, 16u);
+    peer6.sin6_port = htons(remote_port);
+    if (connect(fd, (const struct sockaddr *)&peer6, (socklen_t)sizeof(peer6)) != 0) {
       *out_errno = errno;
       close(fd);
       return -1;
     }
-  }
-
-  struct sockaddr_in peer;
-  memset(&peer, 0, sizeof(peer));
-  peer.sin_family = AF_INET;
-  memcpy(&peer.sin_addr.s_addr, peer_ip, 4u);
-  peer.sin_port = htons(remote_port);
-  if (connect(fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer)) != 0) {
-    *out_errno = errno;
-    close(fd);
-    return -1;
+  } else {
+    struct sockaddr_in peer;
+    memset(&peer, 0, sizeof(peer));
+    peer.sin_family = AF_INET;
+    memcpy(&peer.sin_addr.s_addr, peer_ip, 4u);
+    peer.sin_port = htons(remote_port);
+    if (connect(fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer)) != 0) {
+      *out_errno = errno;
+      close(fd);
+      return -1;
+    }
   }
   *out_errno = 0;
   return fd;
 }
 
 static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *payload, size_t len, uint32_t flags,
-                               uint32_t fwmark, const char *bind_iface, int *ike_fd, int *raw_fd,
-                               uint8_t *raw_proto, uint8_t raw_peer_ip[4], int *xfrm_installed,
-                               tf_l2tp_xfrm_spec_t *xfrm_spec, int *stream_mode, int *active_data_fd) {
+                               uint32_t fwmark, const char *bind_iface_v4, const char *bind_iface_v6, int *ike_fd,
+                               int *raw_fd, uint8_t *raw_proto, uint8_t *raw_family, uint8_t raw_peer_ip[16],
+                               int *xfrm_installed, tf_l2tp_xfrm_spec_t *xfrm_spec, int *stream_mode,
+                               int *active_data_fd) {
   switch (cmd) {
   case TF_L2TP_CMD_OPEN_UDP: {
-    if (len < 12u) {
+    if (len < 22u) {
       helper_send_err_reply(1u, (uint32_t)EINVAL);
+      return;
+    }
+    uint8_t family = payload[0];
+    if (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6) {
+      helper_send_err_reply(1u, (uint32_t)EAFNOSUPPORT);
       return;
     }
     if (*ike_fd >= 0) {
       close(*ike_fd);
       *ike_fd = -1;
     }
-    uint16_t remote_port = helper_read_be16(payload + 4u);
-    uint16_t local_port = helper_read_be16(payload + 6u);
-    int allow_ephemeral = payload[8] != 0u;
+    const uint8_t *peer_ip = payload + 1u;
+    uint16_t remote_port = helper_read_be16(payload + 17u);
+    uint16_t local_port = helper_read_be16(payload + 19u);
+    int allow_ephemeral = payload[21] != 0u;
+    const char *iface = helper_iface_for_family(family, bind_iface_v4, bind_iface_v6);
     int err = 0;
-    int fd = helper_open_udp_once(payload, remote_port, local_port, flags, fwmark, bind_iface, &err);
+    int fd = helper_open_udp_once(family, peer_ip, remote_port, local_port, flags, fwmark, iface, &err);
     if (fd < 0 && local_port != 0u && allow_ephemeral) {
       (void)dprintf(STDERR_FILENO, "l2tp bind(%u) failed errno=%d; retrying ephemeral\n", (unsigned)local_port, err);
-      fd = helper_open_udp_once(payload, remote_port, 0u, flags, fwmark, bind_iface, &err);
+      fd = helper_open_udp_once(family, peer_ip, remote_port, 0u, flags, fwmark, iface, &err);
     }
     if (fd < 0) {
       helper_send_err_reply(1u, (uint32_t)err);
       return;
     }
     *ike_fd = fd;
-    uint8_t rep[12];
+    uint8_t rep[24];
     helper_fill_local_reply(fd, rep);
     (void)helper_send_frame(STDOUT_FILENO, TF_L2TP_MSG_REPLY, 0u, rep, sizeof(rep));
     return;
   }
   case TF_L2TP_CMD_CONNECT_UDP: {
-    if (*ike_fd < 0 || len < 8u) {
+    if (*ike_fd < 0 || len < 19u) {
       helper_send_err_reply(1u, (uint32_t)EINVAL);
       return;
     }
-    struct sockaddr_in peer;
-    memset(&peer, 0, sizeof(peer));
-    peer.sin_family = AF_INET;
-    memcpy(&peer.sin_addr.s_addr, payload, 4u);
-    peer.sin_port = htons(helper_read_be16(payload + 4u));
-    if (connect(*ike_fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer)) != 0) {
+    uint8_t family = payload[0];
+    uint16_t remote_port = helper_read_be16(payload + 17u);
+    int crc = -1;
+    if (family == TF_L2TP_XFRM_FAMILY_IPV6) {
+      struct sockaddr_in6 peer6;
+      memset(&peer6, 0, sizeof(peer6));
+      peer6.sin6_family = AF_INET6;
+      memcpy(&peer6.sin6_addr, payload + 1u, 16u);
+      peer6.sin6_port = htons(remote_port);
+      crc = connect(*ike_fd, (const struct sockaddr *)&peer6, (socklen_t)sizeof(peer6));
+    } else if (family == TF_L2TP_XFRM_FAMILY_IPV4) {
+      struct sockaddr_in peer;
+      memset(&peer, 0, sizeof(peer));
+      peer.sin_family = AF_INET;
+      memcpy(&peer.sin_addr.s_addr, payload + 1u, 4u);
+      peer.sin_port = htons(remote_port);
+      crc = connect(*ike_fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer));
+    } else {
+      errno = EAFNOSUPPORT;
+    }
+    if (crc != 0) {
       helper_send_err_reply(1u, (uint32_t)errno);
       return;
     }
-    uint8_t rep[12];
+    uint8_t rep[24];
     helper_fill_local_reply(*ike_fd, rep);
     (void)helper_send_frame(STDOUT_FILENO, TF_L2TP_MSG_REPLY, 0u, rep, sizeof(rep));
     return;
@@ -358,8 +429,13 @@ static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *paylo
     helper_send_err_reply(0u, 0u);
     return;
   case TF_L2TP_CMD_OPEN_RAW_ESP: {
-    if (len < 4u) {
+    if (len < 17u) {
       helper_send_err_reply(1u, (uint32_t)EINVAL);
+      return;
+    }
+    uint8_t family = payload[0];
+    if (family != TF_L2TP_XFRM_FAMILY_IPV4 && family != TF_L2TP_XFRM_FAMILY_IPV6) {
+      helper_send_err_reply(1u, (uint32_t)EAFNOSUPPORT);
       return;
     }
     if (*raw_fd >= 0) {
@@ -367,31 +443,51 @@ static void helper_handle_ctrl(uint8_t cmd, uint8_t status, const uint8_t *paylo
       *raw_fd = -1;
     }
     uint8_t want_proto = (status == (uint8_t)IPPROTO_L2TP) ? (uint8_t)IPPROTO_L2TP : (uint8_t)IPPROTO_ESP;
-    int fd = socket(AF_INET, SOCK_RAW, want_proto);
+    int af = (family == TF_L2TP_XFRM_FAMILY_IPV6) ? AF_INET6 : AF_INET;
+    int fd = socket(af, SOCK_RAW, want_proto);
     if (fd < 0) {
       helper_send_err_reply(1u, (uint32_t)errno);
       return;
     }
-    int pmtud = IP_PMTUDISC_DONT;
-    (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtud, (socklen_t)sizeof(pmtud));
+    if (af == AF_INET6) {
+#if defined(IPV6_MTU_DISCOVER) && defined(IPV6_PMTUDISC_DONT)
+      int pmtud6 = IPV6_PMTUDISC_DONT;
+      (void)setsockopt(fd, IPPROTO_IPV6, IPV6_MTU_DISCOVER, &pmtud6, (socklen_t)sizeof(pmtud6));
+#endif
+    } else {
+      int pmtud = IP_PMTUDISC_DONT;
+      (void)setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &pmtud, (socklen_t)sizeof(pmtud));
+    }
     int sock_buf = 524288;
     (void)setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sock_buf, (socklen_t)sizeof(sock_buf));
     (void)setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sock_buf, (socklen_t)sizeof(sock_buf));
-    helper_protect_socket(fd, flags, fwmark, bind_iface);
-    struct sockaddr_in peer;
-    memset(&peer, 0, sizeof(peer));
-    peer.sin_family = AF_INET;
-    memcpy(&peer.sin_addr.s_addr, payload, 4u);
-    if (connect(fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer)) != 0) {
+    helper_protect_socket(fd, flags, fwmark, helper_iface_for_family(family, bind_iface_v4, bind_iface_v6));
+    int crc = -1;
+    if (af == AF_INET6) {
+      struct sockaddr_in6 peer6;
+      memset(&peer6, 0, sizeof(peer6));
+      peer6.sin6_family = AF_INET6;
+      memcpy(&peer6.sin6_addr, payload + 1u, 16u);
+      crc = connect(fd, (const struct sockaddr *)&peer6, (socklen_t)sizeof(peer6));
+    } else {
+      struct sockaddr_in peer;
+      memset(&peer, 0, sizeof(peer));
+      peer.sin_family = AF_INET;
+      memcpy(&peer.sin_addr.s_addr, payload + 1u, 4u);
+      crc = connect(fd, (const struct sockaddr *)&peer, (socklen_t)sizeof(peer));
+    }
+    if (crc != 0) {
       int err = errno;
       close(fd);
       helper_send_err_reply(1u, (uint32_t)err);
       return;
     }
     *raw_proto = want_proto;
-    memcpy(raw_peer_ip, payload, 4u);
+    *raw_family = family;
+    memset(raw_peer_ip, 0, 16u);
+    memcpy(raw_peer_ip, payload + 1u, family == TF_L2TP_XFRM_FAMILY_IPV6 ? 16u : 4u);
     *raw_fd = fd;
-    uint8_t rep[12];
+    uint8_t rep[24];
     helper_fill_local_reply(fd, rep);
     (void)helper_send_frame(STDOUT_FILENO, TF_L2TP_MSG_REPLY, 0u, rep, sizeof(rep));
     return;
@@ -448,20 +544,24 @@ int main(void) {
   }
   uint32_t flags = helper_read_be32(init_buf + 4u);
   uint32_t fwmark = helper_read_be32(init_buf + 8u);
-  char bind_iface[24];
-  memcpy(bind_iface, init_buf + 12u, sizeof(bind_iface));
-  bind_iface[sizeof(bind_iface) - 1u] = '\0';
+  char bind_iface_v4[24];
+  memcpy(bind_iface_v4, init_buf + 12u, sizeof(bind_iface_v4));
+  bind_iface_v4[sizeof(bind_iface_v4) - 1u] = '\0';
+  char bind_iface_v6[24];
+  memcpy(bind_iface_v6, init_buf + 36u, sizeof(bind_iface_v6));
+  bind_iface_v6[sizeof(bind_iface_v6) - 1u] = '\0';
   helper_send_err_reply(0u, 0u);
 
   int ike_fd = -1;
   int raw_fd = -1;
   uint8_t raw_proto = IPPROTO_ESP;
+  uint8_t raw_family = TF_L2TP_XFRM_FAMILY_IPV4;
   int active_data_fd = -1;
   int stream_mode = 0; /* 0 = ctrl RPC, 1 = UDP 4500 stream, 2 = SOCK_RAW ESP stream */
   int xfrm_installed = 0;
   tf_l2tp_xfrm_spec_t xfrm_spec;
   memset(&xfrm_spec, 0, sizeof(xfrm_spec));
-  uint8_t raw_peer_ip[4] = {0, 0, 0, 0};
+  uint8_t raw_peer_ip[16] = {0};
 
   uint8_t ctrl_buf[TF_L2TP_MAX_FRAME];
   while (!g_helper_stop && stream_mode == 0) {
@@ -495,8 +595,9 @@ int main(void) {
     }
     if (plen > 0u && helper_read_exact(STDIN_FILENO, ctrl_buf, (size_t)plen) != 0)
       break;
-    helper_handle_ctrl(hdr[0], hdr[1], ctrl_buf, (size_t)plen, flags, fwmark, bind_iface, &ike_fd, &raw_fd, &raw_proto,
-                       raw_peer_ip, &xfrm_installed, &xfrm_spec, &stream_mode, &active_data_fd);
+    helper_handle_ctrl(hdr[0], hdr[1], ctrl_buf, (size_t)plen, flags, fwmark, bind_iface_v4, bind_iface_v6, &ike_fd,
+                       &raw_fd, &raw_proto, &raw_family, raw_peer_ip, &xfrm_installed, &xfrm_spec, &stream_mode,
+                       &active_data_fd);
   }
 
   uint8_t pipe_rx[16384];
@@ -589,7 +690,14 @@ int main(void) {
 
     if ((fds[1].revents & POLLIN) != 0) {
       for (int burst = 0; burst < 64; burst++) {
-        ssize_t n = recv(active_data_fd, raw_buf, sizeof(raw_buf), 0);
+        struct sockaddr_storage from_ss;
+        socklen_t from_len = (socklen_t)sizeof(from_ss);
+        ssize_t n;
+        if (stream_mode == 2 && raw_family == TF_L2TP_XFRM_FAMILY_IPV6) {
+          n = recvfrom(active_data_fd, raw_buf, sizeof(raw_buf), 0, (struct sockaddr *)&from_ss, &from_len);
+        } else {
+          n = recv(active_data_fd, raw_buf, sizeof(raw_buf), 0);
+        }
         if (n < 0) {
           if (errno == EINTR)
             continue;
@@ -600,23 +708,32 @@ int main(void) {
         const uint8_t *pkt_ptr = raw_buf;
         size_t pkt_len = (size_t)n;
         if (stream_mode == 2) {
-          if (n < 20)
-            continue;
-          if ((raw_buf[0] >> 4) != 4u)
-            continue;
-          size_t ihl = (size_t)(raw_buf[0] & 0x0fu) * 4u;
-          if (ihl < 20u || ihl >= (size_t)n)
-            continue;
-          if (raw_buf[9] != raw_proto)
-            continue;
-          if (memcmp(raw_buf + 12u, raw_peer_ip, 4u) != 0)
-            continue;
-          uint16_t ip_total = helper_read_be16(raw_buf + 2u);
-          size_t packet_end = (size_t)n;
-          if (ip_total >= ihl && (size_t)ip_total <= (size_t)n)
-            packet_end = (size_t)ip_total;
-          pkt_ptr = raw_buf + ihl;
-          pkt_len = packet_end - ihl;
+          if (raw_family == TF_L2TP_XFRM_FAMILY_IPV6) {
+            /* AF_INET6 SOCK_RAW delivers payload without outer IPv6 header; verify peer source via recvfrom. */
+            if (from_ss.ss_family != AF_INET6)
+              continue;
+            const struct sockaddr_in6 *from6 = (const struct sockaddr_in6 *)&from_ss;
+            if (memcmp(&from6->sin6_addr, raw_peer_ip, 16u) != 0)
+              continue;
+          } else {
+            if (n < 20)
+              continue;
+            if ((raw_buf[0] >> 4) != 4u)
+              continue;
+            size_t ihl = (size_t)(raw_buf[0] & 0x0fu) * 4u;
+            if (ihl < 20u || ihl >= (size_t)n)
+              continue;
+            if (raw_buf[9] != raw_proto)
+              continue;
+            if (memcmp(raw_buf + 12u, raw_peer_ip, 4u) != 0)
+              continue;
+            uint16_t ip_total = helper_read_be16(raw_buf + 2u);
+            size_t packet_end = (size_t)n;
+            if (ip_total >= ihl && (size_t)ip_total <= (size_t)n)
+              packet_end = (size_t)ip_total;
+            pkt_ptr = raw_buf + ihl;
+            pkt_len = packet_end - ihl;
+          }
         }
         if (pkt_len == 0u || pkt_len > TF_L2TP_MAX_FRAME)
           continue;

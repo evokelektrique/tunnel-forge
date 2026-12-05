@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:mocktail/mocktail.dart';
 import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 
 class _Client extends Mock implements HttpClient {}
 
@@ -152,6 +153,91 @@ void main() {
       expect(result.reachable, isTrue);
       expect(result.statusCode, 204);
       expect(authHeadersSeen, [null, expectedAuth]);
+    },
+  );
+
+  test(
+    'proxy CONNECT sends X-TF-IP-Family for dualStack and ipv6Only probes',
+    () async {
+      final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
+      addTearDown(server.close);
+      final seenFamilies = <String>[];
+      final seenAuth = <String?>[];
+
+      unawaited(() async {
+        await for (final socket in server) {
+          unawaited(() async {
+            final buffer = StringBuffer();
+            final iterator = StreamIterator<List<int>>(socket);
+            while (await iterator.moveNext()) {
+              buffer.write(utf8.decode(iterator.current, allowMalformed: true));
+              if (buffer.toString().contains('\r\n\r\n')) break;
+            }
+            final headers = buffer.toString().split('\r\n');
+            String? family;
+            String? auth;
+            for (final line in headers) {
+              final idx = line.indexOf(':');
+              if (idx <= 0) continue;
+              final key = line.substring(0, idx).trim().toLowerCase();
+              final val = line.substring(idx + 1).trim();
+              if (key == 'x-tf-ip-family') family = val;
+              if (key == 'proxy-authorization') auth = val;
+            }
+            if (family != null) seenFamilies.add(family);
+            seenAuth.add(auth);
+
+            socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+            await socket.flush();
+
+            final reqBuf = StringBuffer();
+            while (await iterator.moveNext()) {
+              reqBuf.write(utf8.decode(iterator.current, allowMalformed: true));
+              if (reqBuf.toString().contains('\r\n\r\n')) break;
+            }
+            socket.write(
+              'HTTP/1.1 204 No Content\r\n'
+              'Content-Length: 0\r\n'
+              'Connection: close\r\n'
+              '\r\n',
+            );
+            await socket.flush();
+            await iterator.cancel();
+            await socket.close();
+          }());
+        }
+      }());
+
+      final dual = await HttpConnectivityChecker().ping(
+        ConnectivityPingRequest.localHttpProxy(
+          url: 'http://example.com/generate_204',
+          proxyPort: server.port,
+          proxyUsername: 'u',
+          proxyPassword: 'p',
+          tunnelIpStack: TunnelIpStack.dualStack,
+        ),
+      );
+      expect(dual.reachable, isTrue);
+      expect(dual.ipv4?.reachable, isTrue);
+      expect(dual.ipv6?.reachable, isTrue);
+      expect(seenFamilies, containsAll(['ipv4', 'ipv6']));
+      expect(
+        seenAuth.every((h) => h == 'Basic ${base64Encode(utf8.encode('u:p'))}'),
+        isTrue,
+      );
+
+      seenFamilies.clear();
+      final v6Only = await HttpConnectivityChecker().ping(
+        ConnectivityPingRequest.localHttpProxy(
+          url: 'http://example.com/generate_204',
+          proxyPort: server.port,
+          tunnelIpStack: TunnelIpStack.ipv6Only,
+        ),
+      );
+      expect(v6Only.reachable, isTrue);
+      expect(v6Only.ipv4, isNull);
+      expect(v6Only.ipv6?.reachable, isTrue);
+      expect(seenFamilies, ['ipv6']);
     },
   );
 }

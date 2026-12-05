@@ -9,13 +9,14 @@ import 'package:tunnel_forge/features/home/domain/home_models.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 
-/// Host -> Dart: [VpnTunnelState] value, a human-readable [detail], and the originating [attemptId].
+/// Host -> Dart: [VpnTunnelState] value, a human-readable [detail], originating [attemptId], [failure], and [tunnelIpStack].
 typedef VpnTunnelHostCallback =
     void Function(
       String state,
       String detail,
       String attemptId,
       TunnelFailure? failure,
+      TunnelIpStack tunnelIpStack,
     );
 
 /// Host -> Dart: one engine log line ([VpnContract.argEngineLogLevel] is an Android log priority).
@@ -69,6 +70,7 @@ class VpnClient {
           update.detail,
           update.attemptId,
           update.failure,
+          update.tunnelIpStack,
         );
       }
       return;
@@ -91,6 +93,7 @@ class VpnClient {
         activeKey: VpnContract.argProxyExposureActive,
         bindAddressKey: VpnContract.argProxyExposureBindAddress,
         displayAddressKey: VpnContract.argProxyExposureDisplayAddress,
+        lanIpv6AddressKey: VpnContract.argProxyExposureLanIpv6,
         httpPortKey: VpnContract.argProxyExposureHttpPort,
         socksPortKey: VpnContract.argProxyExposureSocksPort,
         lanRequestedKey: VpnContract.argProxyExposureLanRequested,
@@ -126,11 +129,15 @@ class VpnClient {
             raw[VpnContract.argTunnelFailure],
             detail: redactLogMessage(detail),
           );
+    final tunnelIpStack = TunnelIpStack.fromWire(
+      raw[VpnContract.argTunnelIpStack],
+    );
     return TunnelHostUpdate(
       state: state,
       detail: detail,
       attemptId: attemptId,
       failure: failure,
+      tunnelIpStack: tunnelIpStack,
     );
   }
 
@@ -182,11 +189,15 @@ class VpnClient {
         activeKey: VpnContract.argProxyExposureActive,
         bindAddressKey: VpnContract.argProxyExposureBindAddress,
         displayAddressKey: VpnContract.argProxyExposureDisplayAddress,
+        lanIpv6AddressKey: VpnContract.argProxyExposureLanIpv6,
         httpPortKey: VpnContract.argProxyExposureHttpPort,
         socksPortKey: VpnContract.argProxyExposureSocksPort,
         lanRequestedKey: VpnContract.argProxyExposureLanRequested,
         lanActiveKey: VpnContract.argProxyExposureLanActive,
         warningKey: VpnContract.argProxyExposureWarning,
+      );
+      final tunnelIpStack = TunnelIpStack.fromWire(
+        raw[VpnContract.argTunnelIpStack],
       );
       return TunnelRuntimeState(
         state: state,
@@ -194,6 +205,7 @@ class VpnClient {
         connectionMode: mode,
         attemptId: attemptId,
         proxyExposure: exposure,
+        tunnelIpStack: tunnelIpStack,
         lastTerminal: _parseTunnelHostUpdate(raw[VpnContract.argLastTerminal]),
       );
     } on PlatformException {
@@ -275,6 +287,7 @@ class VpnClient {
     required PppSettingMode multilink,
     required bool forceUserspaceVpn,
     required L2tpv3Mode l2tpv3Mode,
+    required bool disableIpv6,
     required ConnectionMode connectionMode,
     required String user,
     required String password,
@@ -314,6 +327,7 @@ class VpnClient {
       VpnContract.argL2tpv3Mode: protocol == TunnelProtocol.l2tpv3
           ? l2tpv3Mode.jsonValue
           : L2tpv3Mode.udp1701.jsonValue,
+      VpnContract.argDisableIpv6: disableIpv6,
       VpnContract.argUser: user,
       VpnContract.argPassword: password,
       VpnContract.argPsk: protocol.isPptp ? '' : psk,
@@ -356,6 +370,7 @@ class VpnClient {
     PppSettingMode multilink = PppSettingMode.auto,
     bool forceUserspaceVpn = false,
     L2tpv3Mode l2tpv3Mode = L2tpv3Mode.udp1701,
+    bool disableIpv6 = false,
     ConnectionMode connectionMode = ConnectionMode.vpnTunnel,
     String user = '',
     String password = '',
@@ -379,6 +394,7 @@ class VpnClient {
         multilink: multilink,
         forceUserspaceVpn: forceUserspaceVpn,
         l2tpv3Mode: l2tpv3Mode,
+        disableIpv6: disableIpv6,
         connectionMode: connectionMode,
         user: user,
         password: password,
@@ -413,6 +429,7 @@ class VpnClient {
                 multilink: config.multilink,
                 forceUserspaceVpn: config.forceUserspaceVpn,
                 l2tpv3Mode: config.l2tpv3Mode,
+                disableIpv6: config.disableIpv6,
                 connectionMode: config.connectionMode,
                 user: config.user,
                 password: config.password,

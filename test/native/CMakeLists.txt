@@ -9,8 +9,10 @@ enable_testing()
 add_library(tf_native_common STATIC
   ../../android/app/src/main/cpp/util_endian.c
   ../../android/app/src/main/cpp/ipv4_dataplane.c
+  ../../android/app/src/main/cpp/ipv6_dataplane.c
   ../../android/app/src/main/cpp/nat_t_keepalive.c
   ../../android/app/src/main/cpp/ppp_wire.c
+  ../../android/app/src/main/cpp/ppp_ipv6_autoconfig.c
   ../../android/app/src/main/cpp/ppp_comp.c
   ../../android/app/src/main/cpp/ppp_vj.c
   ../../android/app/src/main/cpp/ppp_mp.c
@@ -51,6 +53,14 @@ add_test(NAME packet_endpoint COMMAND test_packet_endpoint)
 add_executable(test_ipv4_dataplane test_ipv4_dataplane.c)
 target_link_libraries(test_ipv4_dataplane PRIVATE tf_native_common)
 add_test(NAME ipv4_dataplane COMMAND test_ipv4_dataplane)
+
+add_executable(test_ipv6_dataplane test_ipv6_dataplane.c)
+target_link_libraries(test_ipv6_dataplane PRIVATE tf_native_common)
+add_test(NAME ipv6_dataplane COMMAND test_ipv6_dataplane)
+
+add_executable(test_ppp_ipv6 test_ppp_ipv6.c)
+target_link_libraries(test_ppp_ipv6 PRIVATE tf_native_common)
+add_test(NAME ppp_ipv6 COMMAND test_ppp_ipv6)
 
 add_executable(test_pptp_gre test_pptp_gre.c ../../android/app/src/main/cpp/pptp_gre.c)
 target_link_libraries(test_pptp_gre PRIVATE tf_native_common)

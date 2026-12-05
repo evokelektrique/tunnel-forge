@@ -164,6 +164,18 @@ class TunnelFailure extends Equatable {
       'Multi-link PPP rejected',
       'Multi-link negotiation is set to On in this profile, but the server rejected RFC 1990 multi-link PPP. Switch Negotiate multi-link to Auto or Off and try again.',
     ),
+    '20': (
+      'IPv6 requires IPsec NAT-T',
+      'The IPv6 VPN server did not negotiate IPsec NAT-T (UDP/4500), which is required by unprivileged Android tunnels.',
+    ),
+    '21': (
+      'PPTP does not support IPv6',
+      'PPTP only supports IPv4 VPN servers. Use L2TP or L2TPv3 for IPv6 servers.',
+    ),
+    '22': (
+      'MTU too small for IPv6',
+      'IPv6 requires a negotiated tunnel MTU of at least 1280 bytes, and this server rejected IPv4.',
+    ),
   };
   static const _android = <String, (String, String)>{
     '1': (
@@ -309,6 +321,9 @@ class TunnelFailure extends Equatable {
         '17' => t.tunnelFailureEngine17Title,
         '18' => t.tunnelFailureEngine18Title,
         '19' => t.tunnelFailureEngine19Title,
+        '20' => t.tunnelFailureEngine20Title,
+        '21' => t.tunnelFailureEngine21Title,
+        '22' => t.tunnelFailureEngine22Title,
         _ => t.tunnelFailureEngineUnknownTitle,
       },
       'android' => switch (code) {
@@ -376,6 +391,9 @@ class TunnelFailure extends Equatable {
         '17' => t.tunnelFailureEngine17Explanation,
         '18' => t.tunnelFailureEngine18Explanation,
         '19' => t.tunnelFailureEngine19Explanation,
+        '20' => t.tunnelFailureEngine20Explanation,
+        '21' => t.tunnelFailureEngine21Explanation,
+        '22' => t.tunnelFailureEngine22Explanation,
         _ => t.tunnelFailureEngineUnknownExplanation,
       },
       'l2tp-stopccn' || 'l2tp-cdn' => () {

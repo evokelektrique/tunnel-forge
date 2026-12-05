@@ -552,11 +552,15 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
                             onChanged: (value) => context
                                 .read<ProfileFormBloc>()
                                 .add(ProfileFormServerChanged(value)),
-                            decoration: _deco(
-                              context,
-                              label: t.server,
-                              hint: t.serverHint,
-                            ),
+                            decoration:
+                                _deco(
+                                  context,
+                                  label: t.server,
+                                  hint: t.serverHint,
+                                ).copyWith(
+                                  errorText: state.serverErrorText,
+                                  errorMaxLines: 2,
+                                ),
                           ),
                           const SizedBox(height: 12),
                           TextField(
@@ -763,6 +767,33 @@ class _ProfileEditorViewState extends State<ProfileEditorView> {
                               ),
                             ),
                           ],
+                          const SizedBox(height: 12),
+                          Material(
+                            color: Colors.transparent,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(12),
+                              side: BorderSide(
+                                color: theme.colorScheme.outlineVariant,
+                              ),
+                            ),
+                            clipBehavior: Clip.antiAlias,
+                            child: SwitchListTile(
+                              key: const Key('disable_ipv6_switch'),
+                              value: state.disableIpv6,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 4,
+                              ),
+                              title: Text(t.disableIpv6Title),
+                              subtitle: Text(t.disableIpv6Help),
+                              onChanged: state.loading || state.saving
+                                  ? null
+                                  : (value) =>
+                                        context.read<ProfileFormBloc>().add(
+                                          ProfileFormDisableIpv6Changed(value),
+                                        ),
+                            ),
+                          ),
                           if (!state.protocol.isPptp && state.rootDetected) ...[
                             const SizedBox(height: 12),
                             Material(

@@ -192,6 +192,9 @@ internal object TunnelDisconnectNotification {
             15 -> R.string.tunnel_reason_engine_15
             16 -> R.string.tunnel_reason_engine_16
             17 -> R.string.tunnel_reason_engine_17
+            20 -> R.string.tunnel_reason_engine_20
+            21 -> R.string.tunnel_reason_engine_21
+            22 -> R.string.tunnel_reason_engine_22
             else -> null
         }
 

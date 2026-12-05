@@ -8,11 +8,13 @@
 
 #define LOG_TAG "gvisor_bridge"
 
-typedef int (*tf_gvisor_start_fn)(const uint8_t *client_ipv4, int mtu);
+typedef int (*tf_gvisor_start_fn)(const uint8_t *client_ipv4, int has_ipv4, const uint8_t *client_ipv6, int prefix_len,
+                                  int has_ipv6, int mtu);
 typedef void (*tf_gvisor_stop_fn)(void);
 typedef int (*tf_gvisor_inject_inbound_fn)(const uint8_t *packet, int len);
 typedef int (*tf_gvisor_read_outbound_fn)(uint8_t *packet, int len, int timeout_ms);
-typedef int (*tf_gvisor_tcp_open_cancelable_fn)(int open_id, const uint8_t *remote_ipv4, int port, int timeout_ms);
+typedef int (*tf_gvisor_tcp_open_cancelable_fn)(int open_id, int af, const uint8_t *remote_ip, int port,
+                                                int timeout_ms);
 typedef int (*tf_gvisor_tcp_cancel_open_fn)(int open_id);
 typedef int (*tf_gvisor_tcp_read_fn)(int session_id, uint8_t *buf, int len, int timeout_ms);
 typedef int (*tf_gvisor_tcp_write_fn)(int session_id, const uint8_t *buf, int len, int timeout_ms);
@@ -73,10 +75,11 @@ static int ensure_loaded(void) {
   return 0;
 }
 
-int gvisor_bridge_start(const uint8_t client_ipv4[4], int mtu) {
+int gvisor_bridge_start(const uint8_t client_ipv4[4], int has_ipv4, const uint8_t client_ipv6[16], int prefix_len,
+                        int has_ipv6, int mtu) {
   if (ensure_loaded() != 0)
     return -1;
-  return g_gvisor.start(client_ipv4, mtu);
+  return g_gvisor.start(client_ipv4, has_ipv4, client_ipv6, prefix_len, has_ipv6, mtu);
 }
 
 void gvisor_bridge_stop(void) {
@@ -96,10 +99,10 @@ ssize_t gvisor_bridge_read_outbound(uint8_t *packet, size_t len, int timeout_ms)
   return (ssize_t)g_gvisor.read_outbound(packet, (int)len, timeout_ms);
 }
 
-int gvisor_bridge_tcp_open_cancelable(int open_id, const uint8_t remote_ipv4[4], uint16_t port, int timeout_ms) {
-  if (ensure_loaded() != 0 || remote_ipv4 == NULL || open_id <= 0)
+int gvisor_bridge_tcp_open_cancelable(int open_id, int af, const uint8_t remote_ip[16], uint16_t port, int timeout_ms) {
+  if (ensure_loaded() != 0 || remote_ip == NULL || open_id <= 0 || (af != 4 && af != 6))
     return -1;
-  return g_gvisor.tcp_open_cancelable(open_id, remote_ipv4, (int)port, timeout_ms);
+  return g_gvisor.tcp_open_cancelable(open_id, af, remote_ip, (int)port, timeout_ms);
 }
 
 int gvisor_bridge_tcp_cancel_open(int open_id) {

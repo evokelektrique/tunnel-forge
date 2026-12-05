@@ -28,6 +28,7 @@ internal data class TunnelLaunchConfig(
     val multilink: String = VpnContract.PPP_SETTING_AUTO,
     val forceUserspaceVpn: Boolean = false,
     val l2tpv3Mode: String = VpnContract.L2TPV3_MODE_UDP1701,
+    val disableIpv6: Boolean = false,
     val proxyAuthEnabled: Boolean = false,
     val proxyAuthUsername: String = "",
     val proxyAuthPassword: String = "",
@@ -100,6 +101,7 @@ internal data class TunnelLaunchConfig(
                 } else {
                     VpnContract.L2TPV3_MODE_UDP1701
                 }
+            val disableIpv6 = args[VpnContract.ARG_DISABLE_IPV6] as? Boolean ?: false
             val proxyHttpPort = sanitizePort(args[VpnContract.ARG_PROXY_HTTP_PORT], ProxyTunnelService.DEFAULT_HTTP_PORT)
             val proxySocksPort = sanitizePort(args[VpnContract.ARG_PROXY_SOCKS_PORT], ProxyTunnelService.DEFAULT_SOCKS_PORT)
             val proxyAllowLan = args[VpnContract.ARG_PROXY_ALLOW_LAN] as? Boolean ?: false
@@ -133,6 +135,7 @@ internal data class TunnelLaunchConfig(
                 multilink = multilink,
                 forceUserspaceVpn = forceUserspaceVpn,
                 l2tpv3Mode = l2tpv3Mode,
+                disableIpv6 = disableIpv6,
                 proxyAuthEnabled = proxyAuthEnabled,
                 proxyAuthUsername = proxyAuthUsername,
                 proxyAuthPassword = proxyAuthPassword,

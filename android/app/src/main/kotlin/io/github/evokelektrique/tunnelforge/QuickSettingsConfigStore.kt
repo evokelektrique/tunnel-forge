@@ -200,6 +200,7 @@ internal class QuickSettingsConfigStore(
                     VpnContract.L2TPV3_MODE_UDP1701
                 },
             )
+            putBoolean(KEY_DISABLE_IPV6, config.disableIpv6)
             putString(KEY_CONNECTION_MODE, config.connectionMode)
             putBoolean(KEY_SPLIT_TUNNEL_ENABLED, config.splitTunnelEnabled)
             putString(KEY_SPLIT_TUNNEL_MODE, config.splitTunnelMode)
@@ -217,7 +218,8 @@ internal class QuickSettingsConfigStore(
     }
 
     fun load(): TunnelLaunchConfig? {
-        if (store.getInt(KEY_SCHEMA_VERSION, 0) != SCHEMA_VERSION ||
+        val schemaVersion = store.getInt(KEY_SCHEMA_VERSION, 0)
+        if (schemaVersion !in 1..SCHEMA_VERSION ||
             !store.getBoolean(KEY_HAS_CONFIG, false)
         ) {
             return null
@@ -258,6 +260,7 @@ internal class QuickSettingsConfigStore(
             } else {
                 VpnContract.L2TPV3_MODE_UDP1701
             }
+        val disableIpv6 = store.getBoolean(KEY_DISABLE_IPV6, false)
         val connectionMode =
             if (store.getString(KEY_CONNECTION_MODE) == VpnContract.MODE_PROXY_ONLY) {
                 VpnContract.MODE_PROXY_ONLY
@@ -310,6 +313,7 @@ internal class QuickSettingsConfigStore(
             multilink = multilink,
             forceUserspaceVpn = forceUserspaceVpn,
             l2tpv3Mode = l2tpv3Mode,
+            disableIpv6 = disableIpv6,
             proxyAuthEnabled = store.getBoolean(KEY_PROXY_AUTH_ENABLED, false),
             proxyAuthUsername = store.getString(KEY_PROXY_AUTH_USERNAME).orEmpty(),
             proxyAuthPassword = decodedProxyAuthPassword,
@@ -368,7 +372,7 @@ internal class QuickSettingsConfigStore(
     companion object {
         private const val TAG = "QuickSettingsStore"
         private const val PREFS_NAME = "tunnelforge_quick_settings_v1"
-        private const val SCHEMA_VERSION = 1
+        private const val SCHEMA_VERSION = 2
         private const val MAX_SECRET_BYTES = 16 * 1024
 
         private const val KEY_SCHEMA_VERSION = "schema_version"
@@ -393,6 +397,7 @@ internal class QuickSettingsConfigStore(
         private const val KEY_MULTILINK = "multilink"
         private const val KEY_FORCE_USERSPACE_VPN = "force_userspace_vpn"
         private const val KEY_L2TPV3_MODE = "l2tpv3_mode"
+        private const val KEY_DISABLE_IPV6 = "disable_ipv6"
         private const val KEY_CONNECTION_MODE = "connection_mode"
         private const val KEY_SPLIT_TUNNEL_ENABLED = "split_tunnel_enabled"
         private const val KEY_SPLIT_TUNNEL_MODE = "split_tunnel_mode"

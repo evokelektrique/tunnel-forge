@@ -63,10 +63,10 @@ typedef struct {
   int udp_encap;
   /** Transport-mode inner IP protocol: 0 or 17 = UDP (L2TP); 115 = L2TPv3 over IP (RFC 3931). */
   uint8_t inner_proto;
-  /** Our tunnel IPv4 in network byte order for the inner IP header on encrypt. */
-  uint8_t ip_src[4];
-  /** Peer tunnel IPv4 for the inner IP header on encrypt. */
-  uint8_t ip_dst[4];
+  /** Outer peer address family (AF_INET or AF_INET6) and tunnel endpoint bytes for inner UDP checksums. */
+  uint8_t ip_af;
+  uint8_t ip_src[16];
+  uint8_t ip_dst[16];
   /** Lazily initialized per-direction cipher/HMAC contexts; reset on struct copy, freed on close. */
   esp_crypto_cache_t cache;
   /** Optional framed transport hooks for Tier 2 root ESP-over-helper-pipe fallback (NULL on direct sockets). */

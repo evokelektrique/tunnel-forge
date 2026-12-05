@@ -26,8 +26,11 @@ void tunnel_loop_stop(void);
 
 static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring juser, jstring jpassword, jstring jpsk,
                              jint tun_mtu, jint protocol, jint ppp_auth, jint mppe_mode, jint lcp_extensions_mode,
-                             jint sw_compression_mode, jint multilink_mode, jintArray jout_client_ipv4,
-                             jintArray jout_primary_dns_ipv4, jintArray jout_secondary_dns_ipv4, jintArray jout_mtu) {
+                             jint sw_compression_mode, jint multilink_mode, jboolean disable_ipv6,
+                             jintArray jout_client_ipv4, jintArray jout_primary_dns_ipv4,
+                             jintArray jout_secondary_dns_ipv4, jintArray jout_mtu, jintArray jout_ip_flags,
+                             jbyteArray jout_client_ipv6, jbyteArray jout_primary_dns_ipv6,
+                             jbyteArray jout_secondary_dns_ipv6, jbyteArray jout_peer_ip) {
   (void)clazz;
   jint out = (jint)TUNNEL_EXIT_BAD_ARGS;
   const char *server = (*env)->GetStringUTFChars(env, jserver, NULL);
@@ -39,7 +42,8 @@ static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring
     goto cleanup;
   }
   out = (jint)tunnel_negotiate(server, user, password, psk, (int)tun_mtu, (int)protocol, (int)ppp_auth, (int)mppe_mode,
-                               (int)lcp_extensions_mode, (int)sw_compression_mode, (int)multilink_mode);
+                               (int)lcp_extensions_mode, (int)sw_compression_mode, (int)multilink_mode,
+                               disable_ipv6 == JNI_TRUE ? 1 : 0);
   if (out == (jint)TUNNEL_EXIT_OK && jout_client_ipv4 != NULL) {
     jsize alen = (*env)->GetArrayLength(env, jout_client_ipv4);
     if (alen >= 4) {
@@ -75,6 +79,34 @@ static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring
     if (jout_mtu != NULL && (*env)->GetArrayLength(env, jout_mtu) >= 1) {
       jint negotiated_mtu = (jint)tunnel_negotiated_mtu();
       (*env)->SetIntArrayRegion(env, jout_mtu, 0, 1, &negotiated_mtu);
+    }
+    int have_v4 = 0, have_v6 = 0, prefix_len6 = 0;
+    tunnel_negotiated_ip_state(&have_v4, &have_v6);
+    uint8_t client_v6[16], dns1_v6[16], dns2_v6[16];
+    tunnel_negotiated_client_ipv6(client_v6, &prefix_len6);
+    tunnel_negotiated_dns_ipv6(dns1_v6, dns2_v6);
+    if (jout_ip_flags != NULL && (*env)->GetArrayLength(env, jout_ip_flags) >= 3) {
+      jint flags[3] = {(jint)have_v4, (jint)have_v6, (jint)prefix_len6};
+      (*env)->SetIntArrayRegion(env, jout_ip_flags, 0, 3, flags);
+    }
+    if (jout_client_ipv6 != NULL && (*env)->GetArrayLength(env, jout_client_ipv6) >= 16) {
+      (*env)->SetByteArrayRegion(env, jout_client_ipv6, 0, 16, (const jbyte *)client_v6);
+    }
+    if (jout_primary_dns_ipv6 != NULL && (*env)->GetArrayLength(env, jout_primary_dns_ipv6) >= 16) {
+      (*env)->SetByteArrayRegion(env, jout_primary_dns_ipv6, 0, 16, (const jbyte *)dns1_v6);
+    }
+    if (jout_secondary_dns_ipv6 != NULL && (*env)->GetArrayLength(env, jout_secondary_dns_ipv6) >= 16) {
+      (*env)->SetByteArrayRegion(env, jout_secondary_dns_ipv6, 0, 16, (const jbyte *)dns2_v6);
+    }
+    if (jout_peer_ip != NULL && (*env)->GetArrayLength(env, jout_peer_ip) >= 17) {
+      int peer_af = 0;
+      uint8_t peer_bytes[16] = {0};
+      tunnel_negotiated_peer_ip(&peer_af, peer_bytes);
+      jbyte packed[17];
+      packed[0] = (jbyte)peer_af;
+      for (int i = 0; i < 16; i++)
+        packed[1 + i] = (jbyte)peer_bytes[i];
+      (*env)->SetByteArrayRegion(env, jout_peer_ip, 0, 17, packed);
     }
   }
 
@@ -119,16 +151,19 @@ static void native_set_pptp_runtime_config(JNIEnv *env, jclass clazz, jstring jh
 }
 
 static void native_set_l2tp_runtime_config(JNIEnv *env, jclass clazz, jstring jhelper_path, jstring jbind_iface,
-                                           jboolean juse_root, jboolean jv3_ip_encap) {
+                                           jstring jbind_iface_v6, jboolean juse_root, jboolean jv3_ip_encap) {
   (void)clazz;
   const char *helper_path = jhelper_path != NULL ? (*env)->GetStringUTFChars(env, jhelper_path, NULL) : NULL;
   const char *bind_iface = jbind_iface != NULL ? (*env)->GetStringUTFChars(env, jbind_iface, NULL) : NULL;
-  engine_set_l2tp_runtime_config(helper_path, bind_iface, juse_root == JNI_TRUE ? 1 : 0,
+  const char *bind_iface_v6 = jbind_iface_v6 != NULL ? (*env)->GetStringUTFChars(env, jbind_iface_v6, NULL) : NULL;
+  engine_set_l2tp_runtime_config(helper_path, bind_iface, bind_iface_v6, juse_root == JNI_TRUE ? 1 : 0,
                                  jv3_ip_encap == JNI_TRUE ? 1 : 0);
   if (helper_path != NULL)
     (*env)->ReleaseStringUTFChars(env, jhelper_path, helper_path);
   if (bind_iface != NULL)
     (*env)->ReleaseStringUTFChars(env, jbind_iface, bind_iface);
+  if (bind_iface_v6 != NULL)
+    (*env)->ReleaseStringUTFChars(env, jbind_iface_v6, bind_iface_v6);
 }
 
 static jint native_start_loop(JNIEnv *env, jclass clazz, jint tun_fd) {
@@ -143,19 +178,30 @@ static jint native_start_proxy_loop(JNIEnv *env, jclass clazz) {
   return (jint)tunnel_run_proxy_loop();
 }
 
-static jint native_gvisor_start(JNIEnv *env, jclass clazz, jintArray jclient_ipv4, jint mtu) {
+static jint native_gvisor_start(JNIEnv *env, jclass clazz, jintArray jclient_ipv4, jboolean jhas_ipv4,
+                                jbyteArray jclient_ipv6, jint jprefix_len, jboolean jhas_ipv6, jint mtu) {
   (void)clazz;
-  if (jclient_ipv4 == NULL || (*env)->GetArrayLength(env, jclient_ipv4) < 4)
-    return -1;
-  jint tmp[4];
-  (*env)->GetIntArrayRegion(env, jclient_ipv4, 0, 4, tmp);
-  uint8_t client_ipv4[4];
-  for (int i = 0; i < 4; i++) {
-    if (tmp[i] < 0 || tmp[i] > 255)
+  uint8_t client_ipv4[4] = {0, 0, 0, 0};
+  int has_ipv4 = (jhas_ipv4 == JNI_TRUE) ? 1 : 0;
+  if (has_ipv4) {
+    if (jclient_ipv4 == NULL || (*env)->GetArrayLength(env, jclient_ipv4) < 4)
       return -1;
-    client_ipv4[i] = (uint8_t)tmp[i];
+    jint tmp[4];
+    (*env)->GetIntArrayRegion(env, jclient_ipv4, 0, 4, tmp);
+    for (int i = 0; i < 4; i++) {
+      if (tmp[i] < 0 || tmp[i] > 255)
+        return -1;
+      client_ipv4[i] = (uint8_t)tmp[i];
+    }
   }
-  return (jint)gvisor_bridge_start(client_ipv4, (int)mtu);
+  uint8_t client_ipv6[16] = {0};
+  int has_ipv6 = (jhas_ipv6 == JNI_TRUE) ? 1 : 0;
+  if (has_ipv6) {
+    if (jclient_ipv6 == NULL || (*env)->GetArrayLength(env, jclient_ipv6) < 16)
+      return -1;
+    (*env)->GetByteArrayRegion(env, jclient_ipv6, 0, 16, (jbyte *)client_ipv6);
+  }
+  return (jint)gvisor_bridge_start(client_ipv4, has_ipv4, client_ipv6, (int)jprefix_len, has_ipv6, (int)mtu);
 }
 
 static void native_gvisor_stop(JNIEnv *env, jclass clazz) {
@@ -199,21 +245,18 @@ static jbyteArray native_gvisor_read_outbound(JNIEnv *env, jclass clazz, jint ma
   return out;
 }
 
-static jint native_gvisor_tcp_open_cancelable(JNIEnv *env, jclass clazz, jint open_id, jintArray jremote_ipv4,
+static jint native_gvisor_tcp_open_cancelable(JNIEnv *env, jclass clazz, jint open_id, jint af, jbyteArray jremote_ip,
                                               jint port, jint timeout_ms) {
   (void)clazz;
-  if (open_id <= 0 || jremote_ipv4 == NULL || (*env)->GetArrayLength(env, jremote_ipv4) < 4 || port <= 0 ||
-      port > 65535)
+  if (open_id <= 0 || jremote_ip == NULL || (af != 4 && af != 6) || port <= 0 || port > 65535)
     return -1;
-  jint tmp[4];
-  (*env)->GetIntArrayRegion(env, jremote_ipv4, 0, 4, tmp);
-  uint8_t remote_ipv4[4];
-  for (int i = 0; i < 4; i++) {
-    if (tmp[i] < 0 || tmp[i] > 255)
-      return -1;
-    remote_ipv4[i] = (uint8_t)tmp[i];
-  }
-  return (jint)gvisor_bridge_tcp_open_cancelable((int)open_id, remote_ipv4, (uint16_t)port, (int)timeout_ms);
+  jsize rlen = (*env)->GetArrayLength(env, jremote_ip);
+  jsize need = (af == 6) ? 16 : 4;
+  if (rlen < need)
+    return -1;
+  uint8_t remote_ip[16] = {0};
+  (*env)->GetByteArrayRegion(env, jremote_ip, 0, need, (jbyte *)remote_ip);
+  return (jint)gvisor_bridge_tcp_open_cancelable((int)open_id, (int)af, remote_ip, (uint16_t)port, (int)timeout_ms);
 }
 
 static jint native_gvisor_tcp_cancel_open(JNIEnv *env, jclass clazz, jint open_id) {
@@ -349,6 +392,18 @@ static jint native_set_vpn_dns_intercept_ipv4(JNIEnv *env, jclass clazz, jstring
   return (jint)rc;
 }
 
+static jint native_set_vpn_dns_intercept_ipv6(JNIEnv *env, jclass clazz, jstring jipv6) {
+  (void)clazz;
+  if (jipv6 == NULL)
+    return (jint)tunnel_vpn_dns_set_intercept_ipv6(NULL);
+  const char *ipv6 = (*env)->GetStringUTFChars(env, jipv6, NULL);
+  if (ipv6 == NULL)
+    return (jint)TUNNEL_EXIT_BAD_ARGS;
+  int rc = tunnel_vpn_dns_set_intercept_ipv6(ipv6);
+  (*env)->ReleaseStringUTFChars(env, jipv6, ipv6);
+  return (jint)rc;
+}
+
 static jbyteArray native_read_vpn_dns_query(JNIEnv *env, jclass clazz, jint max_len) {
   (void)clazz;
   if (max_len <= 0)
@@ -399,19 +454,20 @@ static jboolean native_probe_root_access(JNIEnv *env, jclass clazz, jint timeout
 static int register_vpn_bridge(JNIEnv *env) {
   static const JNINativeMethod methods[] = {
       {"nativeFailure", "()[I", (void *)native_failure},
-      {"nativeNegotiate", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIII[I[I[I[I)I",
+      {"nativeNegotiate",
+       "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIIIZ[I[I[I[I[I[B[B[B[B)I",
        (void *)native_negotiate},
       {"nativeSetSocketProtectionEnabled", "(Z)V", (void *)native_set_socket_protection_enabled},
       {"nativeSetPptpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)native_set_pptp_runtime_config},
-      {"nativeSetL2tpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;ZZ)V",
+      {"nativeSetL2tpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
        (void *)native_set_l2tp_runtime_config},
       {"nativeStartLoop", "(I)I", (void *)native_start_loop},
       {"nativeStartProxyLoop", "()I", (void *)native_start_proxy_loop},
-      {"nativeGvisorStart", "([II)I", (void *)native_gvisor_start},
+      {"nativeGvisorStart", "([IZ[BIZI)I", (void *)native_gvisor_start},
       {"nativeGvisorStop", "()V", (void *)native_gvisor_stop},
       {"nativeGvisorInjectInbound", "([B)I", (void *)native_gvisor_inject_inbound},
       {"nativeGvisorReadOutbound", "(II)[B", (void *)native_gvisor_read_outbound},
-      {"nativeGvisorTcpOpenCancelable", "(I[III)I", (void *)native_gvisor_tcp_open_cancelable},
+      {"nativeGvisorTcpOpenCancelable", "(II[BII)I", (void *)native_gvisor_tcp_open_cancelable},
       {"nativeGvisorTcpCancelOpen", "(I)I", (void *)native_gvisor_tcp_cancel_open},
       {"nativeGvisorTcpRead", "(III)[B", (void *)native_gvisor_tcp_read},
       {"nativeGvisorTcpWrite", "(I[BI)I", (void *)native_gvisor_tcp_write},
@@ -422,6 +478,7 @@ static int register_vpn_bridge(JNIEnv *env) {
       {"nativeQueueProxyOutboundPacket", "([B)I", (void *)native_queue_proxy_outbound_packet},
       {"nativeReadProxyInboundPacket", "(I)[B", (void *)native_read_proxy_inbound_packet},
       {"nativeSetVpnDnsInterceptIpv4", "(Ljava/lang/String;)I", (void *)native_set_vpn_dns_intercept_ipv4},
+      {"nativeSetVpnDnsInterceptIpv6", "(Ljava/lang/String;)I", (void *)native_set_vpn_dns_intercept_ipv6},
       {"nativeReadVpnDnsQuery", "(I)[B", (void *)native_read_vpn_dns_query},
       {"nativeQueueVpnDnsResponse", "([B)I", (void *)native_queue_vpn_dns_response},
       {"nativeStopTunnel", "()V", (void *)native_stop_tunnel},

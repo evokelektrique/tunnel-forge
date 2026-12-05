@@ -89,12 +89,18 @@ object VpnTunnelEvents {
     }
 
     @AnyThread
-    fun emit(state: String, detail: String?, attemptId: String? = null, failure: Map<String, Any>? = null) {
+    fun emit(
+        state: String,
+        detail: String?,
+        attemptId: String? = null,
+        failure: Map<String, Any>? = null,
+        tunnelIpStack: String = VpnContract.IP_STACK_UNKNOWN,
+    ) {
         DiagnosticLog.write(
             Log.INFO,
             VpnContract.LOG_SOURCE_KOTLIN,
             TAG,
-            "tunnel_state state=$state attempt=${attemptId ?: ""} detail=${detail ?: ""}",
+            "tunnel_state state=$state stack=$tunnelIpStack attempt=${attemptId ?: ""} detail=${detail ?: ""}",
         )
         QuickSettingsTileController.requestUpdate()
         invokeOnMain(
@@ -104,6 +110,7 @@ object VpnTunnelEvents {
                 VpnContract.ARG_TUNNEL_STATE to state,
                 VpnContract.ARG_TUNNEL_DETAIL to (detail ?: ""),
                 VpnContract.ARG_TUNNEL_FAILURE to failure,
+                VpnContract.ARG_TUNNEL_IP_STACK to tunnelIpStack,
             ),
             flushPendingLogsFirst = true,
         )
@@ -121,6 +128,7 @@ object VpnTunnelEvents {
                 VpnContract.ARG_PROXY_EXPOSURE_SOCKS_PORT to exposure.socksPort,
                 VpnContract.ARG_PROXY_EXPOSURE_LAN_REQUESTED to exposure.lanRequested,
                 VpnContract.ARG_PROXY_EXPOSURE_LAN_ACTIVE to exposure.lanActive,
+                VpnContract.ARG_PROXY_EXPOSURE_LAN_IPV6 to exposure.lanIpv6Address,
                 VpnContract.ARG_PROXY_EXPOSURE_WARNING to exposure.warning,
             ),
         )

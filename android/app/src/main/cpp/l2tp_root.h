@@ -24,7 +24,7 @@ typedef pid_t tf_l2tp_pid_t;
 #define TF_L2TP_HELPER_MAGIC1 'F'
 #define TF_L2TP_HELPER_MAGIC2 'L'
 #define TF_L2TP_HELPER_MAGIC3 '2'
-#define TF_L2TP_INIT_PAYLOAD_LEN 36u
+#define TF_L2TP_INIT_PAYLOAD_LEN 60u
 #define TF_L2TP_FLAG_PROTECT_VPN 1u
 #define TF_L2TP_ANDROID_FWMARK_PROTECT 0x00020000u
 
@@ -51,6 +51,7 @@ typedef struct {
   int v3_ip_encap;
   char helper_path[512];
   char bind_iface[24];
+  char bind_iface_v6[24];
 } l2tp_root_config_t;
 
 typedef struct {
@@ -67,17 +68,18 @@ typedef struct {
 void l2tp_root_init(l2tp_root_t *r);
 
 /** Spawn libl2tp_root_helper.so via su and complete the binary init handshake. */
-int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface);
+int l2tp_root_start(l2tp_root_t *r, const char *helper_path, int protect_vpn, const char *bind_iface,
+                    const char *bind_iface_v6);
 
 /** Ask helper to remove XFRM SAs/SPs if installed, close pipes, and reap child cleanly. */
 void l2tp_root_stop(l2tp_root_t *r);
 
-int l2tp_root_open_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint16_t bind_local_port,
-                       int allow_ephemeral_fallback, uint8_t local_ipv4_out[4], uint16_t *local_port_be_out,
-                       int *out_errno);
+int l2tp_root_open_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                       uint16_t bind_local_port, int allow_ephemeral_fallback, uint8_t local_ip_out[16],
+                       uint16_t *local_port_be_out, int *out_errno);
 
-int l2tp_root_connect_udp(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint16_t remote_port, uint8_t local_ipv4_out[4],
-                          uint16_t *local_port_be_out, int *out_errno);
+int l2tp_root_connect_udp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint16_t remote_port,
+                          uint8_t local_ip_out[16], uint16_t *local_port_be_out, int *out_errno);
 
 int l2tp_root_udp_send(l2tp_root_t *r, const uint8_t *data, size_t len, int *out_errno);
 
@@ -89,10 +91,10 @@ int l2tp_root_xfrm_install(l2tp_root_t *r, const tf_l2tp_xfrm_spec_t *spec, int 
 
 void l2tp_root_xfrm_delete(l2tp_root_t *r);
 
-int l2tp_root_open_raw_esp(l2tp_root_t *r, const uint8_t peer_ipv4[4], int *out_errno);
+int l2tp_root_open_raw_esp(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], int *out_errno);
 
-int l2tp_root_open_raw_proto(l2tp_root_t *r, const uint8_t peer_ipv4[4], uint8_t ip_proto, uint8_t local_ipv4_out[4],
-                             int *out_errno);
+int l2tp_root_open_raw_proto(l2tp_root_t *r, uint8_t family, const uint8_t peer_ip[16], uint8_t ip_proto,
+                             uint8_t local_ip_out[16], int *out_errno);
 
 int l2tp_root_start_stream(l2tp_root_t *r, int mode, int *out_errno);
 

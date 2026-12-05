@@ -43,6 +43,11 @@ typedef struct {
 } l2tp_session_t;
 
 typedef struct {
+  /** Set to 1 when per-profile Disable IPv6 is enabled. */
+  int disable_ipv6;
+  /** Negotiated network-layer flags. */
+  int have_ipv4;
+  int have_ipv6;
   /** Our IPv4 from IPCP (Configure-Ack / NAK-assigned); use for TUN addAddress when available. */
   uint8_t local_ip[4];
   /** Peer IPv4 from their IPCP Configure-Request option 3 (link remote), if present. */
@@ -52,7 +57,15 @@ typedef struct {
   int have_ip;
   int have_primary_dns;
   int have_secondary_dns;
-  /** Effective inner IPv4 link MTU after PPP LCP MRU negotiation. */
+  /** Negotiated IPV6CP interface IDs and Phase-1 SLAAC/DHCPv6 address & DNS state. */
+  uint8_t local_iid[8];
+  uint8_t peer_iid[8];
+  uint8_t local_ipv6[16];
+  uint8_t local_ipv6_prefix_len;
+  uint8_t dns1_ipv6[16];
+  uint8_t dns2_ipv6[16];
+  int ipv6_dns_count;
+  /** Effective inner link MTU after PPP LCP MRU negotiation. */
   uint16_t link_mtu;
   /** Peer link MRU advertised via peer LCP Configure-Request (used for Multilink fragmentation). */
   uint16_t peer_mru;
@@ -60,6 +73,8 @@ typedef struct {
   int link_mtu_manual;
   /** TCP MSS clamp derived from [link_mtu] for outbound IPv4 SYN packets. */
   uint16_t tcp_mss;
+  /** TCP MSS clamp derived from [link_mtu] for outbound IPv6 SYN packets. */
+  uint16_t tcp_mss_v6;
   /** LCP option 8 (ACFC) accepted via peer Configure-Request: if set, omit FF 03 on outbound PPP frames. */
   int lcp_acfc;
   /** LCP option 7 (PFC) accepted via peer Configure-Request: if set, compress low-byte PPP protocol fields. */

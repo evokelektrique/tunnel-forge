@@ -48,15 +48,13 @@
 int l2tp_avp_append_u16(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint16_t value);
 
 /** Append a uint16 AVP with explicit Mandatory (M) flag. */
-int l2tp_avp_append_u16_flags(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint16_t value,
-                              int mandatory);
+int l2tp_avp_append_u16_flags(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint16_t value, int mandatory);
 
 /** Append a mandatory uint32 AVP to an AVP buffer. */
 int l2tp_avp_append_u32(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint32_t value);
 
 /** Append a uint32 AVP with explicit Mandatory (M) flag. */
-int l2tp_avp_append_u32_flags(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint32_t value,
-                              int mandatory);
+int l2tp_avp_append_u32_flags(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, uint32_t value, int mandatory);
 
 /** Append an arbitrary byte-slice AVP with explicit Mandatory (M) flag. */
 int l2tp_avp_append_bytes(uint8_t *buf, size_t cap, size_t *off, uint16_t attr_type, const void *value,

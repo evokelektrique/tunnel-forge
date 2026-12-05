@@ -16,7 +16,7 @@ import org.junit.Test
 class DirectSocketProxyTransportTest {
 
     @Test
-    fun awaitConnectedRejectsIpv6OnlyResolution() {
+    fun awaitConnectedRejectsLoopbackIpv6Resolution() {
         val transport =
             DirectSocketProxyTransport(
                 resolver = { listOf(InetAddress.getByName("::1")) },
@@ -28,9 +28,9 @@ class DirectSocketProxyTransportTest {
 
         try {
             session.awaitConnected(1_000)
-            throw AssertionError("Expected IPv6-only resolution to fail")
+            throw AssertionError("Expected loopback IPv6 resolution to fail")
         } catch (e: IOException) {
-            assertTrue(e.message.orEmpty().contains("IPv6"))
+            assertTrue(e.message.orEmpty().contains("local or unspecified"))
         } finally {
             session.close()
         }
@@ -335,7 +335,7 @@ class DirectSocketProxyTransportTest {
             DirectSocketProxyTransport(
                 resolver = { listOf(InetAddress.getByName("127.0.0.1")) },
             )
-        for (target in listOf("127.0.0.1", "0.0.0.0", "internal.local")) {
+        for (target in listOf("127.0.0.1", "0.0.0.0", "internal.local", "fe80::1", "ff02::1", "::ffff:127.0.0.1")) {
             val session =
                 transport.openTcpSession(
                     ProxyConnectRequest(
@@ -351,6 +351,31 @@ class DirectSocketProxyTransportTest {
             } finally {
                 session.close()
             }
+        }
+    }
+
+    @Test
+    fun rejectsDisallowedFamilyTargets() {
+        val v4OnlyTransport =
+            DirectSocketProxyTransport(
+                resolver = { listOf(InetAddress.getByName("2001:db8::5")) },
+                allowIpv4 = true,
+                allowIpv6 = false,
+            )
+        val session =
+            v4OnlyTransport.openTcpSession(
+                ProxyConnectRequest(
+                    host = "v6only.example",
+                    port = 443,
+                    protocol = "http-connect",
+                ),
+            )
+        try {
+            session.awaitConnected(500)
+            throw AssertionError("Expected IPv6 target rejection when allowIpv6=false")
+        } catch (_: ProxyTransportException) {
+        } finally {
+            session.close()
         }
     }
 

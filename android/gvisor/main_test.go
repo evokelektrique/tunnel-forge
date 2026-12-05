@@ -19,6 +19,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
+	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
@@ -27,8 +28,11 @@ func TestTunnelLifecycleAndStats(t *testing.T) {
 	tf_gvisor_stop()
 	t.Cleanup(tf_gvisor_stop)
 	local := [4]byte{192, 0, 2, 1}
+	local6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2}
 	address := unsafe.Pointer(&local[0])
-	if tf_gvisor_start(nil, 1500) != -1 || tf_gvisor_start(address, 575) != -1 {
+	address6 := unsafe.Pointer(&local6[0])
+	if tf_gvisor_start(nil, 1, nil, 0, 0, 1500) != -1 || tf_gvisor_start(address, 1, nil, 0, 0, 575) != -1 ||
+		tf_gvisor_start(nil, 0, nil, 0, 0, 1500) != -1 || tf_gvisor_start(nil, 0, address6, 64, 1, 1200) != -1 {
 		t.Fatal("start accepted an invalid address or MTU")
 	}
 	if tf_gvisor_inject_inbound(nil, 4) != -1 || tf_gvisor_inject_inbound(address, 4) != -2 {
@@ -37,15 +41,15 @@ func TestTunnelLifecycleAndStats(t *testing.T) {
 	if tf_gvisor_read_outbound(nil, 4, 0) != -1 {
 		t.Fatal("read accepted a nil output")
 	}
-	if tf_gvisor_tcp_open_cancelable(1, address, 0, 0) != -1 ||
-		tf_gvisor_tcp_open_cancelable(1, address, 443, 0) != -2 {
+	if tf_gvisor_tcp_open_cancelable(1, 4, address, 0, 0) != -1 ||
+		tf_gvisor_tcp_open_cancelable(1, 4, address, 443, 0) != -2 {
 		t.Fatal("open accepted an invalid port or stopped stack")
 	}
 	if tf_gvisor_tcp_cancel_open(0) != -1 || tf_gvisor_tcp_cancel_open(1) != -2 {
 		t.Fatal("cancel accepted an invalid or unknown ID")
 	}
 
-	if got := tf_gvisor_start(address, 1500); got != 0 {
+	if got := tf_gvisor_start(address, 1, nil, 0, 0, 1500); got != 0 {
 		t.Fatalf("start: %d", got)
 	}
 	left, right := net.Pipe()
@@ -68,7 +72,7 @@ func TestTunnelLifecycleAndStats(t *testing.T) {
 	if got := tf_gvisor_read_outbound(address, 4, 15); got != 0 {
 		t.Fatalf("empty queue read: %d", got)
 	}
-	if got := tf_gvisor_start(address, 1500); got != 0 {
+	if got := tf_gvisor_start(address, 1, nil, 0, 0, 1500); got != 0 {
 		t.Fatalf("restart: %d", got)
 	}
 	if ctx.Err() != context.Canceled {
@@ -182,16 +186,16 @@ func TestOpenFailureDiagnosticsAndCounters(t *testing.T) {
 	t.Cleanup(tf_gvisor_stop)
 	local := [4]byte{192, 0, 2, 1}
 	remote := [4]byte{192, 0, 2, 2}
-	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1500); got != 0 {
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
 		t.Fatalf("start: %d", got)
 	}
 	state.mu.Lock()
-	beginOpenLocked(1, remote[:], 443)
+	beginOpenLocked(1, 4, remote[:], 443)
 	state.mu.Unlock()
-	if got := tf_gvisor_tcp_open_cancelable(1, unsafe.Pointer(&remote[0]), 443, 0); got != -1 {
+	if got := tf_gvisor_tcp_open_cancelable(1, 4, unsafe.Pointer(&remote[0]), 443, 0); got != -1 {
 		t.Fatalf("duplicate open: %d", got)
 	}
-	if got := tf_gvisor_tcp_open_cancelable(2, unsafe.Pointer(&remote[0]), 443, 15); got != -4 {
+	if got := tf_gvisor_tcp_open_cancelable(2, 4, unsafe.Pointer(&remote[0]), 443, 15); got != -4 {
 		t.Fatalf("open without a peer: %d", got)
 	}
 	for _, row := range []struct {
@@ -226,7 +230,7 @@ func TestTunnelPacketRoundTrip(t *testing.T) {
 	const packetSize = header.IPv4MinimumSize + header.ICMPv4MinimumSize
 	local := [4]byte{192, 0, 2, 1}
 	peer := [4]byte{192, 0, 2, 2}
-	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), mtu); got != 0 {
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, mtu); got != 0 {
 		t.Fatalf("start returned %d", got)
 	}
 	t.Cleanup(tf_gvisor_stop)
@@ -287,9 +291,9 @@ func TestDiagnosticsIgnoreUnrelatedTrafficAndTrackFinish(t *testing.T) {
 	noteInboundPacket(fin)
 	state.mu.Lock()
 	finishOpenSuccessLocked(999, 1)
-	beginOpenLocked(1, remote[:], 443)
-	beginOpenLocked(2, unrelated[:], 443)
-	beginOpenLocked(3, remote[:], 443)
+	beginOpenLocked(1, 4, remote[:], 443)
+	beginOpenLocked(2, 4, unrelated[:], 443)
+	beginOpenLocked(3, 4, remote[:], 443)
 	state.pendingOpens[3].localPort = 42001
 	state.mu.Unlock()
 	noteOutboundPacket(syn)
@@ -309,12 +313,12 @@ func TestTCPDiagnosticsValidateHeaderSizes(t *testing.T) {
 	remote := [4]byte{192, 0, 2, 2}
 	packet := buildTCPPacket(local, remote, 42000, 443, tcpFlagSyn)
 	packet[0] = 0x44
-	if _, ok := parseIPv4TCPPacket(packet); ok {
+	if _, ok := parseTCPPacket(packet); ok {
 		t.Fatal("accepted a short IPv4 header")
 	}
 	packet[0] = 0x45
 	packet[32] = 0x40
-	if _, ok := parseIPv4TCPPacket(packet); ok {
+	if _, ok := parseTCPPacket(packet); ok {
 		t.Fatal("accepted a short TCP header")
 	}
 }
@@ -323,7 +327,7 @@ func TestTunnelTCPSessionRoundTrip(t *testing.T) {
 	const mtu = 1500
 	local := [4]byte{192, 0, 2, 1}
 	remote := [4]byte{192, 0, 2, 2}
-	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), mtu); got != 0 {
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, mtu); got != 0 {
 		t.Fatalf("start returned %d", got)
 	}
 	t.Cleanup(tf_gvisor_stop)
@@ -359,7 +363,7 @@ func TestTunnelTCPSessionRoundTrip(t *testing.T) {
 	}
 	defer listener.Close()
 
-	session := tf_gvisor_tcp_open_cancelable(1, unsafe.Pointer(&remote[0]), port, 2000)
+	session := tf_gvisor_tcp_open_cancelable(1, 4, unsafe.Pointer(&remote[0]), port, 2000)
 	if session <= 0 {
 		t.Fatalf("open returned %d", session)
 	}
@@ -398,8 +402,14 @@ func TestTunnelTCPSessionRoundTrip(t *testing.T) {
 
 func forwardTestPackets(ctx context.Context, from, to *channel.Endpoint) {
 	for packet := from.ReadContext(ctx); packet != nil; packet = from.ReadContext(ctx) {
-		inbound := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: packet.ToBuffer()})
-		to.InjectInbound(ipv4.ProtocolNumber, inbound)
+		netProto := ipv4.ProtocolNumber
+		buf := packet.ToBuffer()
+		var first [1]byte
+		if v, _ := buf.ReadAt(first[:], 0); v > 0 && (first[0]>>4) == 6 {
+			netProto = ipv6.ProtocolNumber
+		}
+		inbound := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+		to.InjectInbound(netProto, inbound)
 		inbound.DecRef()
 		packet.DecRef()
 	}
@@ -408,11 +418,12 @@ func forwardTestPackets(ctx context.Context, from, to *channel.Endpoint) {
 func TestParseIPv4TCPPacketExtractsFlowAndFlags(t *testing.T) {
 	packet := buildTCPPacket([4]byte{10, 0, 0, 2}, [4]byte{203, 0, 113, 10}, 42000, 443, tcpFlagSyn)
 
-	parsed, ok := parseIPv4TCPPacket(packet)
+	parsed, ok := parseTCPPacket(packet)
 	if !ok {
-		t.Fatal("parseIPv4TCPPacket returned false")
+		t.Fatal("parseTCPPacket returned false")
 	}
-	if parsed.flow.src != [4]byte{10, 0, 0, 2} || parsed.flow.dst != [4]byte{203, 0, 113, 10} {
+	if parsed.flow.af != 4 || [4]byte(parsed.flow.src[:4]) != [4]byte{10, 0, 0, 2} ||
+		[4]byte(parsed.flow.dst[:4]) != [4]byte{203, 0, 113, 10} {
 		t.Fatalf("unexpected flow addresses: %+v", parsed.flow)
 	}
 	if parsed.flow.sport != 42000 || parsed.flow.dport != 443 {
@@ -424,17 +435,17 @@ func TestParseIPv4TCPPacketExtractsFlowAndFlags(t *testing.T) {
 }
 
 func TestParseIPv4TCPPacketIgnoresMalformedAndNonTCP(t *testing.T) {
-	if _, ok := parseIPv4TCPPacket([]byte{0x45}); ok {
+	if _, ok := parseTCPPacket([]byte{0x45}); ok {
 		t.Fatal("short packet parsed")
 	}
 	packet := buildTCPPacket([4]byte{10, 0, 0, 2}, [4]byte{203, 0, 113, 10}, 42000, 443, tcpFlagSyn)
 	packet[9] = 17
-	if _, ok := parseIPv4TCPPacket(packet); ok {
+	if _, ok := parseTCPPacket(packet); ok {
 		t.Fatal("non-TCP packet parsed")
 	}
 	packet[9] = tcpProtocol
 	packet[3] = 39
-	if _, ok := parseIPv4TCPPacket(packet); ok {
+	if _, ok := parseTCPPacket(packet); ok {
 		t.Fatal("malformed total length parsed")
 	}
 }
@@ -442,7 +453,7 @@ func TestParseIPv4TCPPacketIgnoresMalformedAndNonTCP(t *testing.T) {
 func TestOpenDiagnosticsMatchSynSynAckAndRst(t *testing.T) {
 	resetGvisorDiagnosticsForTest()
 	state.mu.Lock()
-	attempt := beginOpenLocked(1, []byte{203, 0, 113, 10}, 443)
+	attempt := beginOpenLocked(1, 4, []byte{203, 0, 113, 10}, 443)
 	state.mu.Unlock()
 
 	outbound := buildTCPPacket([4]byte{10, 0, 0, 2}, [4]byte{203, 0, 113, 10}, 42000, 443, tcpFlagSyn)
@@ -475,7 +486,7 @@ func TestOpenDiagnosticsMatchSynSynAckAndRst(t *testing.T) {
 func TestFinishOpenFailureStoresDiagnosticSummary(t *testing.T) {
 	resetGvisorDiagnosticsForTest()
 	state.mu.Lock()
-	attempt := beginOpenLocked(1, []byte{203, 0, 113, 10}, 443)
+	attempt := beginOpenLocked(1, 4, []byte{203, 0, 113, 10}, 443)
 	state.mu.Unlock()
 
 	noteOutboundPacket(buildTCPPacket([4]byte{10, 0, 0, 2}, [4]byte{203, 0, 113, 10}, 42000, 443, tcpFlagSyn))
@@ -516,8 +527,8 @@ func TestCancelPendingOpenInvokesRegisteredCancel(t *testing.T) {
 func TestCompletedDiagnosticsArePerOpen(t *testing.T) {
 	resetGvisorDiagnosticsForTest()
 	state.mu.Lock()
-	first := beginOpenLocked(101, []byte{203, 0, 113, 10}, 443)
-	second := beginOpenLocked(202, []byte{198, 51, 100, 20}, 8443)
+	first := beginOpenLocked(101, 4, []byte{203, 0, 113, 10}, 443)
+	second := beginOpenLocked(202, 4, []byte{198, 51, 100, 20}, 8443)
 	state.mu.Unlock()
 
 	finishOpenFailure(first, -4, "timeout")
@@ -581,7 +592,7 @@ func TestConcurrentStopClosesStackAndGuardsNilMaps(t *testing.T) {
 	baseline := runtime.NumGoroutine()
 	local := [4]byte{192, 0, 2, 1}
 	for i := 0; i < 4; i++ {
-		if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1500); got != 0 {
+		if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
 			t.Fatalf("cycle %d start=%d", i, got)
 		}
 		tf_gvisor_stop()
@@ -598,12 +609,12 @@ func TestConcurrentStopClosesStackAndGuardsNilMaps(t *testing.T) {
 	// Race concurrent tcp_open against stop across 4 cycles.
 	remote := [4]byte{192, 0, 2, 2}
 	for i := 0; i < 4; i++ {
-		if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1500); got != 0 {
+		if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
 			t.Fatalf("race cycle %d start=%d", i, got)
 		}
 		done := make(chan int, 1)
 		go func() {
-			done <- int(tf_gvisor_tcp_open_cancelable(1, unsafe.Pointer(&remote[0]), 443, 500))
+			done <- int(tf_gvisor_tcp_open_cancelable(1, 4, unsafe.Pointer(&remote[0]), 443, 500))
 		}()
 		time.Sleep(time.Millisecond)
 		tf_gvisor_stop()
@@ -618,7 +629,7 @@ func TestGvisorReadOutboundWakesWithout5msSleep(t *testing.T) {
 	t.Cleanup(tf_gvisor_stop)
 	local := [4]byte{192, 0, 2, 1}
 	remote := [4]byte{192, 0, 2, 2}
-	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1500); got != 0 {
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
 		t.Fatalf("start=%d", got)
 	}
 	var out [2048]byte
@@ -637,7 +648,7 @@ func TestGvisorReadOutboundWakesWithout5msSleep(t *testing.T) {
 		time.Sleep(500 * time.Microsecond)
 		injectAt := time.Now()
 		go func() {
-			_ = tf_gvisor_tcp_open_cancelable(1, unsafe.Pointer(&remote[0]), 443, 50)
+			_ = tf_gvisor_tcp_open_cancelable(1, 4, unsafe.Pointer(&remote[0]), 443, 50)
 			openDone <- struct{}{}
 		}()
 		finishedAt := <-readDone
@@ -648,5 +659,200 @@ func TestGvisorReadOutboundWakesWithout5msSleep(t *testing.T) {
 	avg := totalAfterInject / cycles
 	if avg >= 25*time.Millisecond {
 		t.Fatalf("tf_gvisor_read_outbound avg latency after inject=%v (expected < 25ms)", avg)
+	}
+}
+
+func TestTunnelIPv6OnlyAndDualStackTCPRoundTrip(t *testing.T) {
+	const mtu = 1400
+	local6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2}
+	remote6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1}
+	remote4 := [4]byte{192, 0, 2, 2}
+
+	if got := tf_gvisor_start(nil, 0, unsafe.Pointer(&local6[0]), 64, 1, mtu); got != 0 {
+		t.Fatalf("ipv6-only start returned %d", got)
+	}
+	t.Cleanup(tf_gvisor_stop)
+	// IPv4 dial on IPv6-only stack must fail immediately as unreachable (-6).
+	if got := tf_gvisor_tcp_open_cancelable(99, 4, unsafe.Pointer(&remote4[0]), 443, 50); got != -6 {
+		t.Fatalf("ipv4 dial on ipv6-only stack returned %d, want -6", got)
+	}
+
+	peer := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer peer.Close()
+	peerLink := channel.New(16, mtu, "")
+	defer peerLink.Close()
+	if err := peer.CreateNIC(nicID, peerLink); err != nil {
+		t.Fatal(err)
+	}
+	peerAddr6 := tcpip.AddrFrom16(remote6)
+	if err := peer.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: peerAddr6, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetRouteTable([]tcpip.Route{{Destination: header.IPv6EmptySubnet, NIC: nicID}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go forwardTestPackets(ctx, state.linkEP, peerLink)
+	go forwardTestPackets(ctx, peerLink, state.linkEP)
+
+	const port = 9443
+	listener, err := gonet.ListenTCP(peer, tcpip.FullAddress{
+		NIC: nicID, Addr: peerAddr6, Port: port,
+	}, ipv6.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+
+	session := tf_gvisor_tcp_open_cancelable(1, 6, unsafe.Pointer(&remote6[0]), port, 2000)
+	if session <= 0 {
+		t.Fatalf("ipv6 open returned %d", session)
+	}
+	defer tf_gvisor_tcp_close(session)
+	conn, err := listener.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(time.Second))
+
+	msg := []byte("v6ok")
+	if got := tf_gvisor_tcp_write(session, unsafe.Pointer(&msg[0]), 4, 1000); got != 4 {
+		t.Fatalf("ipv6 write returned %d", got)
+	}
+	var buf [4]byte
+	if _, err := io.ReadFull(conn, buf[:]); err != nil || !bytes.Equal(buf[:], msg) {
+		t.Fatalf("peer recv6 %q err=%v", buf, err)
+	}
+	resp := []byte("done")
+	if _, err := conn.Write(resp); err != nil {
+		t.Fatal(err)
+	}
+	if got := tf_gvisor_tcp_read(session, unsafe.Pointer(&buf[0]), 4, 1000); got != 4 || !bytes.Equal(buf[:], resp) {
+		t.Fatalf("ipv6 read returned %d %q", got, buf)
+	}
+}
+
+func TestTunnelDualStackAndErrorClassification(t *testing.T) {
+	const mtu = 1400
+	local4 := [4]byte{192, 0, 2, 10}
+	remote4 := [4]byte{192, 0, 2, 11}
+	local6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 10}
+	remote6 := [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 11}
+
+	if code, reason := classifyOpenError(errors.New("no route to host")); code != -6 || reason != "unreachable" {
+		t.Fatalf("classifyOpenError(no route) = (%d, %q), want (-6, unreachable)", code, reason)
+	}
+
+	// IPv4-only stack rejects IPv6 dial with -6 (unreachable).
+	if got := tf_gvisor_start(unsafe.Pointer(&local4[0]), 1, nil, 0, 0, mtu); got != 0 {
+		t.Fatalf("ipv4-only start returned %d", got)
+	}
+	t.Cleanup(tf_gvisor_stop)
+	if got := tf_gvisor_tcp_open_cancelable(101, 6, unsafe.Pointer(&remote6[0]), 443, 50); got != -6 {
+		t.Fatalf("ipv6 dial on ipv4-only stack returned %d, want -6", got)
+	}
+
+	// Dual-stack start with default prefixLen (0 -> 128) handles both IPv4 and IPv6 TCP.
+	if got := tf_gvisor_start(unsafe.Pointer(&local4[0]), 1, unsafe.Pointer(&local6[0]), 0, 1, mtu); got != 0 {
+		t.Fatalf("dual-stack start returned %d", got)
+	}
+
+	peer := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer peer.Close()
+	peerLink := channel.New(32, mtu, "")
+	defer peerLink.Close()
+	if err := peer.CreateNIC(nicID, peerLink); err != nil {
+		t.Fatal(err)
+	}
+	peerAddr4 := tcpip.AddrFrom4(remote4)
+	peerAddr6 := tcpip.AddrFrom16(remote6)
+	if err := peer.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: peerAddr4, PrefixLen: 24},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.AddProtocolAddress(nicID, tcpip.ProtocolAddress{
+		Protocol:          ipv6.ProtocolNumber,
+		AddressWithPrefix: tcpip.AddressWithPrefix{Address: peerAddr6, PrefixLen: 64},
+	}, stack.AddressProperties{}); err != nil {
+		t.Fatal(err)
+	}
+	peer.SetRouteTable([]tcpip.Route{
+		{Destination: header.IPv4EmptySubnet, NIC: nicID},
+		{Destination: header.IPv6EmptySubnet, NIC: nicID},
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go forwardTestPackets(ctx, state.linkEP, peerLink)
+	go forwardTestPackets(ctx, peerLink, state.linkEP)
+
+	l4, err := gonet.ListenTCP(peer, tcpip.FullAddress{NIC: nicID, Addr: peerAddr4, Port: 8443}, ipv4.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l4.Close()
+	l6, err := gonet.ListenTCP(peer, tcpip.FullAddress{NIC: nicID, Addr: peerAddr6, Port: 8444}, ipv6.ProtocolNumber)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l6.Close()
+
+	s4 := tf_gvisor_tcp_open_cancelable(102, 4, unsafe.Pointer(&remote4[0]), 8443, 2000)
+	if s4 <= 0 {
+		t.Fatalf("dual-stack ipv4 open returned %d", s4)
+	}
+	defer tf_gvisor_tcp_close(s4)
+	c4, err := l4.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c4.Close()
+
+	s6 := tf_gvisor_tcp_open_cancelable(103, 6, unsafe.Pointer(&remote6[0]), 8444, 2000)
+	if s6 <= 0 {
+		t.Fatalf("dual-stack ipv6 open returned %d", s6)
+	}
+	defer tf_gvisor_tcp_close(s6)
+	c6, err := l6.Accept()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c6.Close()
+
+	// Verify parseTCPPacket handles IPv6 + Fragment extension header (first fragment).
+	var pkt [40 + 8 + 20]byte
+	pkt[0] = 0x60
+	pkt[4] = 0
+	pkt[5] = 28
+	pkt[6] = 44 // Fragment header
+	copy(pkt[8:24], local6[:])
+	copy(pkt[24:40], remote6[:])
+	pkt[40] = tcpProtocol
+	// First fragment: offset 0, M=0
+	pkt[48] = 0x12
+	pkt[49] = 0x34 // sport 0x1234
+	pkt[50] = 0x01
+	pkt[51] = 0xbb // dport 443
+	pkt[60] = 0x50 // data offset 5 words
+	pkt[61] = tcpFlagSyn
+	parsed, ok := parseTCPPacket(pkt[:])
+	if !ok || parsed.flow.af != 6 || parsed.flow.sport != 0x1234 || parsed.flow.dport != 443 || parsed.flags != tcpFlagSyn {
+		t.Fatalf("parseTCPPacket IPv6+Fragment failed: ok=%v parsed=%+v", ok, parsed)
+	}
+	// Non-first fragment must be ignored.
+	pkt[42] = 0x00
+	pkt[43] = 0x08
+	if _, ok := parseTCPPacket(pkt[:]); ok {
+		t.Fatal("parseTCPPacket accepted non-first IPv6 fragment")
 	}
 }

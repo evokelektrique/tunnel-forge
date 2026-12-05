@@ -33,4 +33,27 @@ void main() {
       expect(redacted, contains('peer=[REDACTED_HOST]:443'));
     },
   );
+
+  test(
+    'redacts NAT64, mapped IPv6, colon boundaries, and exempts ::1 only',
+    () {
+      final redacted = redactLogMessage(
+        'peerIpv6=2001:db8::5 localIpv6=fd00::7 remoteIpv6=fe80::9 '
+        'nat64=64:ff9b::198.51.100.8 bracket=[::ffff:198.51.100.9]:443 '
+        'key:2001:db8::aa 2001:db8::bb: loop=::1 loopBracket=[::1]:8080',
+      );
+      expect(redacted, isNot(contains('198.51.100.8')));
+      expect(redacted, isNot(contains('198.51.100.9')));
+      expect(redacted, isNot(contains('2001:db8::5')));
+      expect(redacted, isNot(contains('fd00::7')));
+      expect(redacted, isNot(contains('fe80::9')));
+      expect(redacted, isNot(contains('2001:db8::aa')));
+      expect(redacted, isNot(contains('2001:db8::bb')));
+      expect(redacted, contains('peerIpv6=[REDACTED_HOST]'));
+      expect(redacted, contains('localIpv6=[REDACTED_HOST]'));
+      expect(redacted, contains('remoteIpv6=[REDACTED_HOST]'));
+      expect(redacted, contains('loop=::1'));
+      expect(redacted, contains('loopBracket=[::1]:8080'));
+    },
+  );
 }

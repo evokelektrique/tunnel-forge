@@ -39,18 +39,34 @@ class ConnectivityState extends Equatable {
   const ConnectivityState({
     this.badgeState = ConnectivityBadgeState.idle,
     this.latencyMs,
+    this.ipv4Reachable,
+    this.ipv6Reachable,
     this.runId = 0,
   });
 
   final ConnectivityBadgeState badgeState;
   final int? latencyMs;
+  final bool? ipv4Reachable;
+  final bool? ipv6Reachable;
   final int runId;
+
+  String? get stackSuffix {
+    if (ipv4Reachable == true && ipv6Reachable == true) return 'v4+v6';
+    if (ipv4Reachable == true) return 'v4';
+    if (ipv6Reachable == true) return 'v6';
+    return null;
+  }
 
   String get badgeLabel {
     return switch (badgeState) {
       ConnectivityBadgeState.idle => 'Tap to check',
       ConnectivityBadgeState.checking => 'Checking...',
-      ConnectivityBadgeState.success => '${latencyMs ?? 0} ms',
+      ConnectivityBadgeState.success => () {
+        final suffix = stackSuffix;
+        return suffix == null
+            ? '${latencyMs ?? 0} ms'
+            : '${latencyMs ?? 0} ms · $suffix';
+      }(),
       ConnectivityBadgeState.failure => 'Unreachable',
     };
   }
@@ -58,18 +74,33 @@ class ConnectivityState extends Equatable {
   ConnectivityState copyWith({
     ConnectivityBadgeState? badgeState,
     int? latencyMs,
+    bool? ipv4Reachable,
+    bool? ipv6Reachable,
     int? runId,
     bool clearLatency = false,
+    bool clearFamilyStatus = false,
   }) {
     return ConnectivityState(
       badgeState: badgeState ?? this.badgeState,
       latencyMs: clearLatency ? null : (latencyMs ?? this.latencyMs),
+      ipv4Reachable: clearFamilyStatus
+          ? null
+          : (ipv4Reachable ?? this.ipv4Reachable),
+      ipv6Reachable: clearFamilyStatus
+          ? null
+          : (ipv6Reachable ?? this.ipv6Reachable),
       runId: runId ?? this.runId,
     );
   }
 
   @override
-  List<Object?> get props => [badgeState, latencyMs, runId];
+  List<Object?> get props => [
+    badgeState,
+    latencyMs,
+    ipv4Reachable,
+    ipv6Reachable,
+    runId,
+  ];
 }
 
 class ConnectivityBloc extends Bloc<ConnectivityEvent, ConnectivityState> {
@@ -166,6 +197,7 @@ class ConnectivityBloc extends Bloc<ConnectivityEvent, ConnectivityState> {
       state.copyWith(
         badgeState: ConnectivityBadgeState.checking,
         clearLatency: true,
+        clearFamilyStatus: true,
         runId: runId,
       ),
     );
@@ -229,11 +261,20 @@ class ConnectivityBloc extends Bloc<ConnectivityEvent, ConnectivityState> {
         state.copyWith(
           badgeState: ConnectivityBadgeState.success,
           latencyMs: result.latencyMs,
+          ipv4Reachable: result.ipv4?.reachable,
+          ipv6Reachable: result.ipv6?.reachable,
         ),
       );
+      final familySummary = [
+        if (result.ipv4 != null)
+          'v4=${result.ipv4!.reachable ? '${result.ipv4!.latencyMs ?? 0}ms' : 'fail'}',
+        if (result.ipv6 != null)
+          'v6=${result.ipv6!.reachable ? '${result.ipv6!.latencyMs ?? 0}ms' : 'fail'}',
+      ].join(' ');
       _log(
         LogLevel.info,
         'Connectivity OK: ${result.latencyMs} ms'
+        '${familySummary.isEmpty ? '' : ' $familySummary'}'
         '${result.setupMs == null ? '' : ' setup=${result.setupMs} ms'}'
         '${result.totalMs == null ? '' : ' total=${result.totalMs} ms'}'
         '${result.statusCode == null ? '' : ' status=${result.statusCode}'}',
@@ -246,6 +287,7 @@ class ConnectivityBloc extends Bloc<ConnectivityEvent, ConnectivityState> {
       state.copyWith(
         badgeState: ConnectivityBadgeState.failure,
         clearLatency: true,
+        clearFamilyStatus: true,
       ),
     );
     _log(

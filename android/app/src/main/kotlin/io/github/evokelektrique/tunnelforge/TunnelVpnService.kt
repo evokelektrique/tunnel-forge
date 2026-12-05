@@ -106,20 +106,29 @@ class TunnelVpnService : VpnService() {
      * Keep IKE/L2TP traffic to the VPN gateway off the TUN default route (API 33+).
      * [protect] alone is unreliable on some OEMs when the peer is on the LAN.
      */
-    private fun applyExcludeRouteForVpnServer(builder: Builder, server: String) {
+    private fun applyExcludeRouteForVpnServer(builder: Builder, server: String, connectedPeer: InetAddress? = null) {
         try {
-            val resolved = InetAddress.getByName(server)
-            when {
-                Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && resolved is Inet4Address -> {
-                    builder.excludeRoute(IpPrefix(resolved, 32))
-                    AppLog.d(TAG, "excludeRoute IPv4/32 for VPN server ${resolved.hostAddress}")
+            val targets =
+                connectedPeer?.let { listOf(it) }
+                    ?: InetAddress.getAllByName(server.trim().removePrefix("[").removeSuffix("]")).toList()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                for (addr in targets) {
+                    when (addr) {
+                        is Inet4Address -> {
+                            builder.excludeRoute(IpPrefix(addr, 32))
+                            AppLog.d(TAG, "excludeRoute IPv4/32 for VPN server ${addr.hostAddress}")
+                        }
+                        is Inet6Address -> {
+                            builder.excludeRoute(IpPrefix(addr, 128))
+                            AppLog.d(TAG, "excludeRoute IPv6/128 for VPN server ${addr.hostAddress}")
+                        }
+                    }
                 }
-                resolved is Inet4Address ->
-                    AppLog.d(
-                        TAG,
-                        "excludeRoute requires API 33+; using socket protect() only (device API ${Build.VERSION.SDK_INT})",
-                    )
-                else -> AppLog.w(TAG, "VPN server is not IPv4; excludeRoute not applied")
+            } else {
+                AppLog.d(
+                    TAG,
+                    "excludeRoute requires API 33+; using socket protect() only (device API ${Build.VERSION.SDK_INT})",
+                )
             }
         } catch (e: Exception) {
             AppLog.w(TAG, "Could not resolve VPN server for excludeRoute: ${e.message}")
@@ -303,6 +312,7 @@ class TunnelVpnService : VpnService() {
                     } else {
                         VpnContract.L2TPV3_MODE_UDP1701
                     }
+                val disableIpv6 = intent.getBooleanExtra(EXTRA_DISABLE_IPV6, false)
                 val dnsAutomatic = intent.getBooleanExtra(EXTRA_DNS_AUTOMATIC, true)
                 val dnsServers = manualDnsServersFromIntent(intent)
                 val requestedMtu = sanitizeOptionalMtu(intent.getIntExtra(EXTRA_MTU, AUTO_TUN_MTU))
@@ -414,6 +424,7 @@ class TunnelVpnService : VpnService() {
                                 multilink,
                                 forceUserspaceVpn,
                                 l2tpv3Mode,
+                                disableIpv6,
                                 dnsAutomatic,
                                 dnsServers,
                                 requestedMtu,
@@ -471,9 +482,16 @@ class TunnelVpnService : VpnService() {
         return matches
     }
 
+    @Volatile
+    private var currentTunnelIpStack: String = VpnContract.IP_STACK_UNKNOWN
+    @Volatile
+    private var activeHaveIpv4: Boolean = true
+    @Volatile
+    private var activeHaveIpv6: Boolean = false
+
     private fun emitAttemptState(attemptId: String, state: String, detail: String, failure: Map<String, Any>? = null): Boolean {
         if (!shouldHandleAttempt(attemptId, "state:$state")) return false
-        VpnTunnelEvents.emit(state, detail, attemptId, failure)
+        VpnTunnelEvents.emit(state, detail, attemptId, failure, tunnelIpStack = currentTunnelIpStack)
         return true
     }
 
@@ -610,6 +628,10 @@ class TunnelVpnService : VpnService() {
         }
         vpnDnsPacketBridge = null
         VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
+        VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
+        currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+        activeHaveIpv4 = true
+        activeHaveIpv6 = false
         stopLocalProxyRuntime()
         val oldTun = tunInterface
         tunInterface = null
@@ -687,6 +709,7 @@ class TunnelVpnService : VpnService() {
         multilink: String,
         forceUserspaceVpn: Boolean,
         l2tpv3Mode: String,
+        disableIpv6: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         requestedMtu: Int?,
@@ -882,6 +905,7 @@ class TunnelVpnService : VpnService() {
                         multilink = multilink,
                         forceUserspaceVpn = forceUserspaceVpn,
                         l2tpv3Mode = l2tpv3Mode,
+                        disableIpv6 = disableIpv6,
                         dnsAutomatic = dnsAutomatic,
                         dnsServers = dnsServers,
                         requestedMtu = requestedMtu,
@@ -1003,6 +1027,7 @@ class TunnelVpnService : VpnService() {
         multilink: String,
         forceUserspaceVpn: Boolean,
         l2tpv3Mode: String,
+        disableIpv6: Boolean,
         dnsAutomatic: Boolean,
         dnsServers: List<DnsServerConfig>,
         requestedMtu: Int?,
@@ -1021,7 +1046,8 @@ class TunnelVpnService : VpnService() {
         emitServerDnsDiagnostics(attemptId, server)
         L2tpRootPolicy.configureForAttempt(
             nativeLibraryDir = applicationInfo.nativeLibraryDir,
-            bindInterface = monitor.activeInterfaceName().orEmpty(),
+            bindInterface = monitor.activeInterfaceName(forIpv6 = false).orEmpty(),
+            bindInterfaceV6 = monitor.activeInterfaceName(forIpv6 = true).orEmpty(),
             protocol = protocol,
             forceUserspaceVpn = forceUserspaceVpn,
             l2tpv3Mode = l2tpv3Mode,
@@ -1032,6 +1058,11 @@ class TunnelVpnService : VpnService() {
         val negotiatedPrimaryDns = IntArray(4)
         val negotiatedSecondaryDns = IntArray(4)
         val negotiatedMtu = IntArray(1)
+        val negotiatedIpFlags = IntArray(3)
+        val negotiatedClientIpv6 = ByteArray(16)
+        val negotiatedPrimaryDnsIpv6 = ByteArray(16)
+        val negotiatedSecondaryDnsIpv6 = ByteArray(16)
+        val negotiatedPeerIp = ByteArray(17)
         val negResult =
             VpnBridge.nativeNegotiate(
                 server,
@@ -1045,10 +1076,16 @@ class TunnelVpnService : VpnService() {
                 VpnContract.lcpExtensionsPolicyCode(lcpExtensions),
                 VpnContract.pppPolicyCode(swCompression),
                 VpnContract.pppPolicyCode(multilink),
+                disableIpv6,
                 negotiatedClientIp,
                 negotiatedPrimaryDns,
                 negotiatedSecondaryDns,
                 negotiatedMtu,
+                negotiatedIpFlags,
+                negotiatedClientIpv6,
+                negotiatedPrimaryDnsIpv6,
+                negotiatedSecondaryDnsIpv6,
+                negotiatedPeerIp,
             )
         VpnTunnelEvents.emitEngineLog(Log.DEBUG, TAG, "${prefixAttempt(attemptId)}nativeNegotiate finished with exit code=$negResult")
         if (sessionStopRequested || !shouldHandleAttempt(attemptId, "post-negotiate")) {
@@ -1082,6 +1119,36 @@ class TunnelVpnService : VpnService() {
         }
 
         val effectiveMtu = sanitizeMtu(negotiatedMtu[0].takeIf { it > 0 } ?: (requestedMtu ?: DEFAULT_TUN_MTU))
+        val haveIpv4 = negotiatedIpFlags[0] != 0
+        val tunIpv6 = formatIpv6OrNull(negotiatedClientIpv6)
+        val prefixLen6 = negotiatedIpFlags[2].takeIf { it in 1..128 } ?: 64
+        val rawHaveIpv6 = negotiatedIpFlags[1] != 0 && tunIpv6 != null
+        val haveIpv6 = rawHaveIpv6 && effectiveMtu >= 1280
+        if (rawHaveIpv6 && effectiveMtu < 1280) {
+            VpnTunnelEvents.emitEngineLog(
+                Log.WARN,
+                TAG,
+                "${prefixAttempt(attemptId)}Skipping TUN IPv6 because effectiveMtu=$effectiveMtu < 1280",
+            )
+        }
+        val peerAddress = decodePackedPeerIp(negotiatedPeerIp)
+        if (!haveIpv4 && !haveIpv6) {
+            return if (rawHaveIpv6 && effectiveMtu < 1280) {
+                AttemptResult(
+                    AttemptResultKind.FATAL_FAILURE,
+                    tunnelExitDetail(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL),
+                    exitCode = VpnBridge.EXIT_IPV6_MTU_TOO_SMALL,
+                )
+            } else {
+                AttemptResult(
+                    AttemptResultKind.FATAL_FAILURE,
+                    "PPP negotiation did not provide IPv4 or IPv6.",
+                )
+            }
+        }
+        activeHaveIpv4 = haveIpv4
+        activeHaveIpv6 = haveIpv6
+        currentTunnelIpStack = computeTunnelIpStack(haveIpv4, haveIpv6)
         val tunIpv4 =
             "${negotiatedClientIp[0]}.${negotiatedClientIp[1]}.${negotiatedClientIp[2]}.${negotiatedClientIp[3]}"
         val useIpcpAddress =
@@ -1091,23 +1158,30 @@ class TunnelVpnService : VpnService() {
         VpnTunnelEvents.emitEngineLog(
             Log.DEBUG,
             TAG,
-            "${prefixAttempt(attemptId)}TUN addAddress=$addressForTun (IPCP=$tunIpv4 useIpcp=$useIpcpAddress) negotiatedMtu=$effectiveMtu",
+            "${prefixAttempt(attemptId)}TUN stack=$currentTunnelIpStack haveV4=$haveIpv4 addr4=$addressForTun haveV6=$haveIpv6 prefix6=$prefixLen6 negotiatedMtu=$effectiveMtu",
         )
-        val automaticDnsServers = DnsConfigSupport.negotiatedServers(negotiatedPrimaryDns, negotiatedSecondaryDns)
+        val automaticDnsServers =
+            DnsConfigSupport.negotiatedServers(
+                negotiatedPrimaryDns,
+                negotiatedSecondaryDns,
+                negotiatedPrimaryDnsIpv6,
+                negotiatedSecondaryDnsIpv6,
+            )
         val manualDnsServers =
             if (dnsAutomatic) {
                 emptyList()
             } else {
-                DnsConfigSupport.resolveUpstreamServers(dnsServers)
+                DnsConfigSupport.resolveUpstreamServers(dnsServers, disableIpv6 = disableIpv6)
             }
-        if ((dnsAutomatic && automaticDnsServers.isEmpty()) ||
+        val builderDnsServers = tunDnsServersForBuilder(dnsAutomatic, automaticDnsServers, haveIpv4, haveIpv6)
+        if ((dnsAutomatic && builderDnsServers.isEmpty()) ||
             (!dnsAutomatic && manualDnsServers.isEmpty())
         ) {
             val msg =
-                if (dnsAutomatic) {
-                    "PPP negotiation did not provide any DNS servers."
-                } else {
-                    "Manual DNS requires at least one DNS server."
+                when {
+                    !dnsAutomatic -> "Manual DNS requires at least one DNS server."
+                    !haveIpv4 && haveIpv6 -> "IPv6-only tunnel did not receive an IPv6 DNS server."
+                    else -> "PPP negotiation did not provide any DNS servers."
                 }
             return AttemptResult(AttemptResultKind.FATAL_FAILURE, msg)
         }
@@ -1117,34 +1191,58 @@ class TunnelVpnService : VpnService() {
             }
             vpnDnsPacketBridge =
                 VpnDnsPacketBridge(
-                    virtualDnsIpv4 = MANUAL_DNS_VIRTUAL_IPV4,
+                    virtualDnsIpv4 = if (haveIpv4) MANUAL_DNS_VIRTUAL_IPV4 else "",
+                    virtualDnsIpv6 = if (haveIpv6) MANUAL_DNS_VIRTUAL_IPV6 else null,
                     exchangeClient =
                         DirectDnsExchangeClient(
                             servers = manualDnsServers,
                             logger = dnsLogger,
                             socketProtector = serviceDnsSocketProtector(),
+                            physicalHasIpv4 = { monitor.hasUsableIpv4() },
+                            physicalHasIpv6 = { monitor.hasUsableIpv6() },
+                            tunnelHasIpv4 = haveIpv4,
+                            tunnelHasIpv6 = haveIpv6,
                         ),
                     logger = dnsLogger,
                 ).also { it.start() }
-            val interceptRc = VpnBridge.nativeSetVpnDnsInterceptIpv4(MANUAL_DNS_VIRTUAL_IPV4)
-            if (interceptRc != 0) {
+            val rc4 =
+                if (haveIpv4) {
+                    VpnBridge.nativeSetVpnDnsInterceptIpv4(MANUAL_DNS_VIRTUAL_IPV4)
+                } else {
+                    VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
+                }
+            val rc6 =
+                if (haveIpv6) {
+                    VpnBridge.nativeSetVpnDnsInterceptIpv6(MANUAL_DNS_VIRTUAL_IPV6)
+                } else {
+                    VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
+                }
+            if (rc4 != 0 || rc6 != 0) {
                 closeLiveDataplane()
                 return AttemptResult(AttemptResultKind.FATAL_FAILURE, "Manual DNS intercept setup failed.")
             }
         } else {
             VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
+            VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
         }
 
         val builder = Builder()
             .setSession(getString(R.string.vpn_session_name))
             .setMtu(effectiveMtu)
-            .addAddress(addressForTun, 32)
-            .addRoute("0.0.0.0", 0)
-        for (dnsServer in tunDnsServersForBuilder(dnsAutomatic, automaticDnsServers)) {
+        if (haveIpv4) {
+            builder.addAddress(addressForTun, 32)
+            builder.addRoute("0.0.0.0", 0)
+            builder.allowFamily(OsConstants.AF_INET)
+        }
+        if (haveIpv6) {
+            builder.addAddress(tunIpv6, prefixLen6)
+            builder.addRoute("::", 0)
+            builder.allowFamily(OsConstants.AF_INET6)
+        }
+        for (dnsServer in builderDnsServers) {
             builder.addDnsServer(dnsServer)
         }
-        builder.allowFamily(OsConstants.AF_INET)
-        applyExcludeRouteForVpnServer(builder, server)
+        applyExcludeRouteForVpnServer(builder, server, peerAddress)
         if (splitTunnelEnabled && splitTunnelMode == VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE) {
             for (pkg in effectiveInclusivePkgs) {
                 try {
@@ -1272,6 +1370,10 @@ class TunnelVpnService : VpnService() {
         }
         vpnDnsPacketBridge = null
         VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
+        VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
+        currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+        activeHaveIpv4 = true
+        activeHaveIpv6 = false
         stopLocalProxyRuntime()
         // Detach TUN ownership immediately for future sessions, but defer closing the FD until the native worker exits
         // so inbound TUN writes during shutdown do not fail with EBADF and abort L2TP/IKEv1 teardown.
@@ -1541,7 +1643,12 @@ class TunnelVpnService : VpnService() {
         val runtime =
             ProxyServerRuntime(
                 config = localProxyRuntimeConfig(effectiveConfig, effectiveExposure),
-                transport = DirectSocketProxyTransport(logger = logger),
+                transport =
+                    DirectSocketProxyTransport(
+                        logger = logger,
+                        allowIpv4 = activeHaveIpv4,
+                        allowIpv6 = activeHaveIpv6,
+                    ),
                 levelLogger = logger,
             )
         try {
@@ -1713,6 +1820,9 @@ class TunnelVpnService : VpnService() {
             17 -> "The VPN server did not accept the selected PPP authentication method."
             18 -> "Software compression negotiation failed."
             19 -> "Multi-link PPP negotiation failed."
+            20 -> "IPv6 VPN server requires IPsec NAT-T (UDP/4500)."
+            21 -> "PPTP does not support IPv6-only servers."
+            22 -> "IPv6 requires an effective tunnel MTU of at least 1280."
             else -> "Tunnel engine exited with code $code"
         }
 
@@ -1743,6 +1853,7 @@ class TunnelVpnService : VpnService() {
         const val EXTRA_MULTILINK = "multilink"
         const val EXTRA_FORCE_USERSPACE_VPN = "forceUserspaceVpn"
         const val EXTRA_L2TPV3_MODE = "l2tpv3Mode"
+        const val EXTRA_DISABLE_IPV6 = "disableIpv6"
         const val EXTRA_DNS_AUTOMATIC = "dnsAutomatic"
         const val EXTRA_DNS_SERVER_1_HOST = "dnsServer1Host"
         const val EXTRA_DNS_SERVER_1_PROTOCOL = "dnsServer1Protocol"
@@ -1775,6 +1886,7 @@ class TunnelVpnService : VpnService() {
         private const val TUN_LOCAL_IPV4 = "10.0.0.2"
         private const val BLOCKING_TUN_IPV6 = "fd00:7466::2"
         internal const val MANUAL_DNS_VIRTUAL_IPV4 = "198.18.0.1"
+        internal const val MANUAL_DNS_VIRTUAL_IPV6 = "fd00:7466::53"
         internal const val DEFAULT_NATIVE_EXIT_STOPPED = 12
         internal const val PPTP_GRE_HELPER_LIB_NAME = "libpptp_gre_helper.so"
         private const val VPN_NETWORK_READY_TIMEOUT_MS = 1_000L
@@ -1852,15 +1964,46 @@ class TunnelVpnService : VpnService() {
                 emptyList()
             }
 
+        internal fun computeTunnelIpStack(hasIpv4: Boolean, hasIpv6: Boolean): String =
+            when {
+                hasIpv4 && hasIpv6 -> VpnContract.IP_STACK_DUAL_STACK
+                hasIpv4 -> VpnContract.IP_STACK_IPV4_ONLY
+                hasIpv6 -> VpnContract.IP_STACK_IPV6_ONLY
+                else -> VpnContract.IP_STACK_UNKNOWN
+            }
+
         internal fun tunDnsServersForBuilder(
             dnsAutomatic: Boolean,
             automaticDnsServers: List<ResolvedDnsServerConfig>,
+            hasIpv4: Boolean = true,
+            hasIpv6: Boolean = false,
         ): List<String> =
             if (dnsAutomatic) {
-                automaticDnsServers.map { it.resolvedIpv4 }
+                val all = automaticDnsServers.mapNotNull { it.resolvedIp.ifEmpty { it.resolvedIpv4 }.takeIf(String::isNotEmpty) }
+                all.filter { ip ->
+                    val isV6 = ip.contains(':')
+                    (isV6 && hasIpv6) || (!isV6 && hasIpv4)
+                }
             } else {
-                listOf(MANUAL_DNS_VIRTUAL_IPV4)
+                buildList {
+                    if (hasIpv4) add(MANUAL_DNS_VIRTUAL_IPV4)
+                    if (hasIpv6) add(MANUAL_DNS_VIRTUAL_IPV6)
+                }
             }
+
+        internal fun formatIpv6OrNull(bytes: ByteArray): String? {
+            if (bytes.size < 16 || bytes.take(16).all { it == 0.toByte() }) return null
+            return bytes.copyOf(16).toRfc5952Ipv6Literal()
+        }
+
+        internal fun decodePackedPeerIp(packed: ByteArray): InetAddress? {
+            if (packed.size < 17) return null
+            return when (packed[0].toInt()) {
+                4 -> InetAddress.getByAddress(packed.copyOfRange(1, 5))
+                6 -> InetAddress.getByAddress(packed.copyOfRange(1, 17))
+                else -> null
+            }
+        }
 
         internal fun manualDnsServersFromIntent(intent: Intent): List<DnsServerConfig> {
             val servers =
@@ -2011,6 +2154,7 @@ class TunnelVpnService : VpnService() {
                 detail = detail,
                 attemptId = attemptId,
                 connectionMode = VpnContract.MODE_VPN_TUNNEL,
+                tunnelIpStack = svc.currentTunnelIpStack,
                 proxyExposure = proxyExposure,
             )
         }
