@@ -124,7 +124,7 @@ int ppp_vj_compress(ppp_vj_state_t *s, const uint8_t *ip_pkt, size_t ip_len, uin
 
   if (s == NULL || !s->tx_enabled || s->tx_slots == NULL || ip_len < 40u || (ip_pkt[0] >> 4) != 4u) {
     memcpy(out, ip_pkt, ip_len);
-    *proto_out = (ip_len > 0u && (ip_pkt[0] >> 4) == 6u) ? PPP_WIRE_PROTO_IPV6 : PPP_WIRE_PROTO_IP;
+    *proto_out = (ip_pkt[0] >> 4) == 6u ? PPP_WIRE_PROTO_IPV6 : PPP_WIRE_PROTO_IP;
     *out_len = ip_len;
     return 0;
   }

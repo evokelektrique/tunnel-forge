@@ -222,6 +222,7 @@ static int pptp_connect_tcp(const char *server, uint8_t peer_ipv4_out[4]) {
     return -1;
   }
 
+  /* PPTP GRE needs an IPv4 peer. Track IPv6 answers for the IPv6-only error. */
   struct sockaddr_in cands[8];
   size_t n_cands = 0u;
   int found_v6 = 0;
@@ -264,6 +265,7 @@ static int pptp_connect_tcp(const char *server, uint8_t peer_ipv4_out[4]) {
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, (socklen_t)sizeof(one));
 
+    /* Keep the control connection outside the VPN so it cannot route through itself. */
     if (util_protect_fd(fd) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp: util_protect_fd failed for TCP control socket");
       close(fd);
@@ -299,6 +301,7 @@ static int pptp_connect_tcp(const char *server, uint8_t peer_ipv4_out[4]) {
                             n_cands);
           break;
         }
+        /* Poll in short slices so tunnel shutdown can interrupt the connect wait. */
         int slice = rem > 200 ? 200 : (int)rem;
         struct pollfd pfd = {.fd = fd, .events = POLLOUT};
         int pr = poll(&pfd, 1, slice);

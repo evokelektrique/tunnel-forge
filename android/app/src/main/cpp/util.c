@@ -313,12 +313,13 @@ static int tunnel_parse_ipv6_bytes(const char *value, size_t len, uint8_t out[16
   if (!saw_colon)
     return 0;
 
+  /* Record where :: appears so its width can be resolved after all groups are parsed. */
   uint16_t words[8] = {0};
   int count = 0;
   int compress_at = -1;
   size_t i = 0;
   if (value[0] == ':') {
-    if (len < 2 || value[1] != ':')
+    if (value[1] != ':')
       return 0;
     compress_at = 0;
     i = 2;
@@ -336,6 +337,7 @@ static int tunnel_parse_ipv6_bytes(const char *value, size_t len, uint8_t out[16
     size_t seg_len = i - start;
     if (seg_len == 0)
       return 0;
+    /* A dotted IPv4 tail must be last and occupies two 16-bit groups. */
     if (saw_dot) {
       if (i != len || count > 6)
         return 0;

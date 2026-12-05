@@ -1004,17 +1004,6 @@ static void natd_hash_ip(const uint8_t cky_i[8], const uint8_t cky_r[8], const u
   mbedtls_sha1_ret(in, off, out);
 }
 
-static int sockaddr_to_v4(const struct sockaddr *sa, socklen_t salen, uint8_t ip4[4], uint16_t *port_be) {
-  (void)salen;
-  if (sa->sa_family == AF_INET) {
-    const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
-    memcpy(ip4, &sin->sin_addr.s_addr, 4);
-    *port_be = sin->sin_port;
-    return 0;
-  }
-  return -1;
-}
-
 static int sockaddr_to_ip(const struct sockaddr *sa, socklen_t salen, int *af_out, uint8_t ip_out[16],
                           size_t *ip_len_out, uint16_t *port_be) {
   (void)salen;

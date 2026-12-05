@@ -728,7 +728,7 @@ class ProxyTunnelService : Service() {
                 )
             }
             if (!haveIpv4 && !haveIpv6) {
-                return if (rawHaveIpv6 && effectiveMtu < 1280) {
+                return if (rawHaveIpv6) {
                     ProxyAttemptOutcome(
                         ProxyAttemptOutcomeKind.FATAL_FAILURE,
                         tunnelExitDetail(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL),
