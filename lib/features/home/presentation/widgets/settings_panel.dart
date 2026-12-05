@@ -568,34 +568,28 @@ class _SettingsPanelState extends State<SettingsPanel>
   }) {
     final children = <Widget>[
       Padding(
-        padding: _kCardContentPadding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _cardTitle(t.connectionMode),
-            const SizedBox(height: 12),
-            SegmentedButton<ConnectionMode>(
-              segments: [
-                ButtonSegment<ConnectionMode>(
-                  value: ConnectionMode.vpnTunnel,
-                  label: Text(t.vpn),
-                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
-                ),
-                ButtonSegment<ConnectionMode>(
-                  value: ConnectionMode.proxyOnly,
-                  label: Text(t.localProxy),
-                  icon: const Icon(Icons.lan_outlined, size: 18),
-                ),
-              ],
-              selected: {widget.connectionMode},
-              onSelectionChanged: widget.routingLocked
-                  ? null
-                  : (next) {
-                      if (next.isEmpty) return;
-                      widget.onConnectionModeChanged(next.first);
-                    },
-            ),
-          ],
+        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+        child: _SegmentedPill<ConnectionMode>(
+          key: const Key('connection_mode_selector'),
+          semanticLabel: t.connectionMode,
+          first: _SegmentedPillOption<ConnectionMode>(
+            key: const Key('connection_mode_vpn'),
+            value: ConnectionMode.vpnTunnel,
+            label: t.vpn,
+            icon: Icons.vpn_key_outlined,
+          ),
+          second: _SegmentedPillOption<ConnectionMode>(
+            key: const Key('connection_mode_proxy'),
+            value: ConnectionMode.proxyOnly,
+            label: t.localProxy,
+            icon: Icons.lan_outlined,
+          ),
+          selected: widget.connectionMode,
+          onChanged: widget.routingLocked
+              ? null
+              : widget.onConnectionModeChanged,
+          colorScheme: widget.colorScheme,
+          textTheme: widget.textTheme,
         ),
       ),
     ];
@@ -636,30 +630,27 @@ class _SettingsPanelState extends State<SettingsPanel>
                   color: widget.colorScheme.onSurfaceVariant,
                 ),
                 const SizedBox(height: 14),
-                SizedBox(
-                  width: double.infinity,
-                  child: SegmentedButton<SplitTunnelMode>(
-                    showSelectedIcon: false,
-                    segments: [
-                      ButtonSegment<SplitTunnelMode>(
-                        value: SplitTunnelMode.inclusive,
-                        label: Text(t.inclusive),
-                      ),
-                      ButtonSegment<SplitTunnelMode>(
-                        value: SplitTunnelMode.exclusive,
-                        label: Text(t.exclusive),
-                      ),
-                    ],
-                    selected: {splitTunnelSettings.mode},
-                    onSelectionChanged: widget.routingLocked
-                        ? null
-                        : (next) {
-                            if (next.isEmpty) return;
-                            widget.onSplitTunnelSettingsChanged(
-                              splitTunnelSettings.copyWith(mode: next.first),
-                            );
-                          },
+                _SegmentedPill<SplitTunnelMode>(
+                  key: const Key('split_tunnel_mode_selector'),
+                  semanticLabel: t.mode,
+                  first: _SegmentedPillOption<SplitTunnelMode>(
+                    key: const Key('split_tunnel_mode_inclusive'),
+                    value: SplitTunnelMode.inclusive,
+                    label: t.inclusive,
                   ),
+                  second: _SegmentedPillOption<SplitTunnelMode>(
+                    key: const Key('split_tunnel_mode_exclusive'),
+                    value: SplitTunnelMode.exclusive,
+                    label: t.exclusive,
+                  ),
+                  selected: splitTunnelSettings.mode,
+                  onChanged: widget.routingLocked
+                      ? null
+                      : (mode) => widget.onSplitTunnelSettingsChanged(
+                          splitTunnelSettings.copyWith(mode: mode),
+                        ),
+                  colorScheme: widget.colorScheme,
+                  textTheme: widget.textTheme,
                 ),
                 const SizedBox(height: 16),
                 ListTile(
@@ -1688,6 +1679,171 @@ class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
   Widget build(BuildContext context) {
     super.build(context);
     return widget.child;
+  }
+}
+
+class _SegmentedPillOption<T> {
+  const _SegmentedPillOption({
+    this.key,
+    required this.value,
+    required this.label,
+    this.icon,
+  });
+
+  final Key? key;
+  final T value;
+  final String label;
+  final IconData? icon;
+}
+
+class _SegmentedPill<T> extends StatelessWidget {
+  static const Duration _kTransitionDuration = Duration(milliseconds: 220);
+
+  const _SegmentedPill({
+    super.key,
+    required this.semanticLabel,
+    required this.first,
+    required this.second,
+    required this.selected,
+    required this.onChanged,
+    required this.colorScheme,
+    required this.textTheme,
+  });
+
+  final String semanticLabel;
+  final _SegmentedPillOption<T> first;
+  final _SegmentedPillOption<T> second;
+  final T selected;
+  final ValueChanged<T>? onChanged;
+  final ColorScheme colorScheme;
+  final TextTheme textTheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final enabled = onChanged != null;
+    final trackColor = enabled
+        ? colorScheme.surfaceContainerHighest
+        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
+    final borderColor = enabled
+        ? colorScheme.outlineVariant
+        : colorScheme.outlineVariant.withValues(alpha: 0.55);
+    final thumbColor = enabled
+        ? colorScheme.primary
+        : colorScheme.onSurface.withValues(alpha: 0.12);
+    final alignment = selected == first.value
+        ? AlignmentDirectional.centerStart
+        : AlignmentDirectional.centerEnd;
+
+    return Semantics(
+      container: true,
+      label: semanticLabel,
+      child: Container(
+        padding: const EdgeInsets.all(4),
+        decoration: BoxDecoration(
+          color: trackColor,
+          borderRadius: BorderRadius.circular(999),
+          border: Border.all(color: borderColor),
+        ),
+        child: Stack(
+          children: [
+            Positioned.fill(
+              child: AnimatedAlign(
+                alignment: alignment,
+                duration: _kTransitionDuration,
+                curve: Curves.easeOutCubic,
+                child: FractionallySizedBox(
+                  widthFactor: 0.5,
+                  heightFactor: 1,
+                  child: AnimatedContainer(
+                    duration: _kTransitionDuration,
+                    curve: Curves.easeOutCubic,
+                    decoration: BoxDecoration(
+                      color: thumbColor,
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            Row(
+              children: [
+                Expanded(child: _buildHalf(first, enabled: enabled)),
+                Expanded(child: _buildHalf(second, enabled: enabled)),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildHalf(_SegmentedPillOption<T> option, {required bool enabled}) {
+    final isSelected = selected == option.value;
+    final foregroundColor = enabled
+        ? (isSelected ? colorScheme.onPrimary : colorScheme.onSurfaceVariant)
+        : (isSelected
+              ? colorScheme.onSurface.withValues(alpha: 0.38)
+              : colorScheme.onSurfaceVariant.withValues(alpha: 0.48));
+
+    return Semantics(
+      button: true,
+      selected: isSelected,
+      enabled: enabled,
+      child: Material(
+        type: MaterialType.transparency,
+        child: InkWell(
+          key: option.key,
+          onTap: enabled
+              ? () {
+                  if (!isSelected) {
+                    onChanged!(option.value);
+                  }
+                }
+              : null,
+          borderRadius: BorderRadius.circular(999),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Center(
+                child: TweenAnimationBuilder<Color?>(
+                  tween: ColorTween(end: foregroundColor),
+                  duration: _kTransitionDuration,
+                  curve: Curves.easeOutCubic,
+                  builder: (context, animatedColor, _) {
+                    final effectiveColor = animatedColor ?? foregroundColor;
+                    return Row(
+                      mainAxisSize: MainAxisSize.min,
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        if (option.icon != null) ...[
+                          Icon(option.icon, size: 18, color: effectiveColor),
+                          const SizedBox(width: 8),
+                        ],
+                        Flexible(
+                          child: Text(
+                            option.label,
+                            maxLines: 1,
+                            softWrap: false,
+                            overflow: TextOverflow.ellipsis,
+                            style: textTheme.labelLarge?.copyWith(
+                              color: effectiveColor,
+                              fontWeight: isSelected
+                                  ? FontWeight.w700
+                                  : FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ],
+                    );
+                  },
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }
 

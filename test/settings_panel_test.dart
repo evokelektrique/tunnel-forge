@@ -463,7 +463,7 @@ void main() {
       expect(find.byKey(const Key('settings_language_tile')), findsNothing);
 
       await tester.fling(
-        find.text('Connection mode'),
+        find.byKey(const Key('connection_mode_selector')),
         const Offset(-300, 0),
         1000,
       );
