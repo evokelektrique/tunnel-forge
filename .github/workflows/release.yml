@@ -243,6 +243,52 @@ jobs:
           cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" \
             "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-arm64-v8a.apk"
 
+      - name: Prepare armeabi-v7a source workspace
+        run: |
+          rm -rf "${REPRO_SOURCE_DIR}"
+          mkdir -p "${REPRO_SOURCE_DIR}"
+
+          rsync -a --delete \
+            --exclude build \
+            --exclude .dart_tool \
+            --exclude .gradle \
+            ./ "${REPRO_SOURCE_DIR}/"
+
+          {
+            echo "flutter.sdk=${REPRO_FLUTTER_DIR}"
+            echo "sdk.dir=${REPRO_ANDROID_SDK}"
+            echo "ndk.dir=${REPRO_ANDROID_SDK}/ndk/${ANDROID_NDK}"
+          } > "${REPRO_SOURCE_DIR}/android/local.properties"
+
+      - name: Resolve armeabi-v7a Flutter dependencies
+        working-directory: ${{ env.REPRO_SOURCE_DIR }}
+        run: |
+          export PUB_CACHE="$(pwd)/.pub-cache"
+          "${REPRO_FLUTTER_DIR}/bin/flutter" pub get --enforce-lockfile
+
+      - name: Resolve armeabi-v7a Go dependencies
+        working-directory: ${{ env.REPRO_SOURCE_DIR }}/android/gvisor
+        run: |
+          go mod download
+          go version
+          go env GOTOOLCHAIN GOVERSION GOOS GOARCH CGO_ENABLED
+
+      - name: Build armeabi-v7a release APK
+        working-directory: ${{ env.REPRO_SOURCE_DIR }}
+        env:
+          TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
+          TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          export PUB_CACHE="$(pwd)/.pub-cache"
+          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release --split-per-abi --target-platform android-arm
+
+      - name: Collect armeabi-v7a release APK
+        run: |
+          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk" \
+            "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-armeabi-v7a.apk"
+
       - name: Prepare x86_64 source workspace
         run: |
           rm -rf "${REPRO_SOURCE_DIR}"

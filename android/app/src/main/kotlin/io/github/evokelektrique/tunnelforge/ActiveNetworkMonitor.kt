@@ -6,6 +6,7 @@ import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.util.Log
 import java.net.Inet4Address
@@ -410,6 +411,7 @@ internal class ActiveNetworkMonitor(
                     "${tierFor(netCaps)}:${netLp?.interfaceName ?: "?"}:val=$validated"
                 }
             }
+        val linkMtu = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) lp?.mtu ?: 0 else 0
         return "netHandle=${active?.networkHandle ?: -1L} " +
             "tier=${tierFor(caps)} " +
             "iface=${lp?.interfaceName ?: "none"} " +
@@ -417,7 +419,7 @@ internal class ActiveNetworkMonitor(
             "captivePortal=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_CAPTIVE_PORTAL) == true} " +
             "internet=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) == true} " +
             "metered=${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == false} " +
-            "linkMtu=${lp?.mtu ?: 0} " +
+            "linkMtu=$linkMtu " +
             "v4=$v4Addrs v6Count=$v6Count v6HasGlobal=$v6HasGlobal defaultV4=$defaultV4 defaultV6=$defaultV6 gwV4=$gwV4 gwV6=$gwV6Present " +
             "$dnsSummary privateDns=$privateDnsMode " +
             "defaultNetMatches=$defaultMatches dataSaver=${connectivityManager.restrictBackgroundStatus} " +

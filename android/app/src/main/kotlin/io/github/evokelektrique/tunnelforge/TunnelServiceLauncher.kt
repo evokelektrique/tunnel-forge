@@ -1,7 +1,10 @@
 package io.github.evokelektrique.tunnelforge
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import androidx.annotation.RequiresApi
 
 /** Shared builder and foreground-service dispatcher for VPN and local-proxy sessions. */
 internal object TunnelServiceLauncher {
@@ -92,6 +95,13 @@ internal object TunnelServiceLauncher {
     fun startForegroundWorkerService(context: Context, intent: Intent) {
         context.startForegroundService(intent)
     }
+
+    fun isForegroundServiceStartNotAllowed(error: Throwable): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && isForegroundServiceStartNotAllowedApi31(error)
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun isForegroundServiceStartNotAllowedApi31(error: Throwable): Boolean =
+        error is ForegroundServiceStartNotAllowedException
 
     fun stop(
         context: Context,

@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.UiModeManager
-import android.app.ForegroundServiceStartNotAllowedException
 import android.content.ActivityNotFoundException
 import android.content.ComponentName
 import android.content.Context
@@ -308,12 +307,14 @@ class MainActivity : FlutterActivity() {
                 AppInfoContract.SET_THEME_MODE -> {
                     // Android 12+ renders the starting window before Flutter starts.
                     // Persist the app override with Android so that splash matches it.
-                    val mode = when (call.arguments as? String) {
-                        "dark" -> UiModeManager.MODE_NIGHT_YES
-                        "light" -> UiModeManager.MODE_NIGHT_NO
-                        else -> UiModeManager.MODE_NIGHT_AUTO
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                        val mode = when (call.arguments as? String) {
+                            "dark" -> UiModeManager.MODE_NIGHT_YES
+                            "light" -> UiModeManager.MODE_NIGHT_NO
+                            else -> UiModeManager.MODE_NIGHT_AUTO
+                        }
+                        getSystemService(UiModeManager::class.java)?.setApplicationNightMode(mode)
                     }
-                    getSystemService(UiModeManager::class.java).setApplicationNightMode(mode)
                     result.success(null)
                 }
                 AppInfoContract.SET_APP_LOCALE -> {
@@ -766,13 +767,6 @@ class MainActivity : FlutterActivity() {
             TunnelServiceLauncher.startForegroundWorkerService(this, intent)
             AppLog.d(TAG, "$logPrefix dispatched")
             result.success(null)
-        } catch (e: ForegroundServiceStartNotAllowedException) {
-            AppLog.e(TAG, "$logPrefix failed foreground_service_start_not_allowed", e)
-            result.error(
-                "start_service_failed",
-                "Android blocked starting the foreground service.",
-                null,
-            )
         } catch (e: SecurityException) {
             AppLog.e(TAG, "$logPrefix failed security_exception", e)
             result.error(
@@ -781,12 +775,21 @@ class MainActivity : FlutterActivity() {
                 null,
             )
         } catch (e: RuntimeException) {
-            AppLog.e(TAG, "$logPrefix failed runtime_exception", e)
-            result.error(
-                "start_service_failed",
-                "Could not start the tunnel service.",
-                null,
-            )
+            if (TunnelServiceLauncher.isForegroundServiceStartNotAllowed(e)) {
+                AppLog.e(TAG, "$logPrefix failed foreground_service_start_not_allowed", e)
+                result.error(
+                    "start_service_failed",
+                    "Android blocked starting the foreground service.",
+                    null,
+                )
+            } else {
+                AppLog.e(TAG, "$logPrefix failed runtime_exception", e)
+                result.error(
+                    "start_service_failed",
+                    "Could not start the tunnel service.",
+                    null,
+                )
+            }
         }
     }
 

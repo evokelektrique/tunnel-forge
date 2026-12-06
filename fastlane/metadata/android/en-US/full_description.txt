@@ -1,7 +1,7 @@
 TunnelForge is an Android VPN client for networks that still rely on PPTP/L2TP.
 
 Android 12 removed the old built-in L2TP and PPTP VPN options. A lot of offices, schools, universities, and private networks still have them in place.
-TunnelForge is an Android client for those setups. It connects to existing L2TP/PPTP servers, so you can keep using the server you already have while running a current Android version.
+TunnelForge is an Android client for those setups, supporting Android 9 and newer. It connects to existing L2TP/PPTP servers while adding proxy-only mode, split tunneling, custom DNS, and profile subscriptions.
 
 Features:
 

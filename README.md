@@ -54,7 +54,7 @@
 
 Android 12 removed the old built-in L2TP and PPTP VPN options. A lot of offices, schools, universities, and private networks still have them in place.
 
-TunnelForge is an Android client for those setups. It connects to existing L2TP/PPTP servers, so you can keep using the server you already have while running a current Android version.
+TunnelForge is an Android client for those setups, supporting Android 9 and newer. It connects to existing L2TP/PPTP servers while adding proxy-only mode, split tunneling, custom DNS, and profile subscriptions across modern and older Android devices.
 
 ### Key features
 
@@ -109,7 +109,7 @@ L2TP/IPsec server.
 - Go `1.25.9+` for the Android gVisor userspace networking module
 - Android SDK configured for Flutter Android builds
 - Android NDK and CMake
-- Android `minSdk 31` or newer
+- Android `minSdk 28` (Android 9) or newer
 
 ### Setup
 

@@ -279,12 +279,15 @@ internal object AppUpdateInstaller {
                 }
                 markPendingUpdateInstall(appContext)
                 // Mutable so the system can attach EXTRA_STATUS; explicit target keeps it private.
+                val statusFlags =
+                    PendingIntent.FLAG_UPDATE_CURRENT or
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) PendingIntent.FLAG_MUTABLE else 0
                 val statusIntent =
                     PendingIntent.getBroadcast(
                         appContext,
                         sessionId,
                         Intent(appContext, AppUpdateInstallReceiver::class.java).setAction(ACTION_INSTALL_STATUS),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE,
+                        statusFlags,
                     )
                 session.commit(statusIntent.intentSender)
             }

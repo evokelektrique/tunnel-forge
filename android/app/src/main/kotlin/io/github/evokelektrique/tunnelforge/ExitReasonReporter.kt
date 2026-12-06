@@ -1,9 +1,12 @@
 package io.github.evokelektrique.tunnelforge
 
+import android.annotation.SuppressLint
 import android.app.ActivityManager
 import android.app.ApplicationExitInfo
 import android.content.Context
+import android.os.Build
 import android.util.Log
+import androidx.annotation.RequiresApi
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -12,6 +15,7 @@ import java.nio.charset.StandardCharsets
 import java.time.ZoneId
 
 internal object ExitReasonFormatter {
+    @SuppressLint("InlinedApi")
     fun reasonName(reason: Int): String =
         when (reason) {
             ApplicationExitInfo.REASON_UNKNOWN -> "UNKNOWN"
@@ -34,6 +38,7 @@ internal object ExitReasonFormatter {
             else -> "UNKNOWN($reason)"
         }
 
+    @SuppressLint("InlinedApi")
     fun priorityForReason(reason: Int): Int =
         when (reason) {
             ApplicationExitInfo.REASON_USER_REQUESTED,
@@ -69,6 +74,12 @@ object ExitReasonReporter {
     private const val MAX_ANR_TRACE_BYTES = 64 * 1024
 
     fun report(context: Context) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        reportApi30(context)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun reportApi30(context: Context) {
         try {
             val am = context.getSystemService(ActivityManager::class.java) ?: return
             val logsDir = DiagnosticLog.logsDir() ?: File(context.filesDir, "logs").also { it.mkdirs() }
@@ -115,6 +126,7 @@ object ExitReasonReporter {
         }
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun writeAnrTrace(info: ApplicationExitInfo) {
         val stream = info.traceInputStream ?: return
         val bytes = stream.use { readCapped(it, MAX_ANR_TRACE_BYTES) }
@@ -130,6 +142,7 @@ object ExitReasonReporter {
         )
     }
 
+    @RequiresApi(Build.VERSION_CODES.R)
     private fun saveNativeTombstone(logsDir: File, info: ApplicationExitInfo) {
         val stream = info.traceInputStream ?: return
         logsDir

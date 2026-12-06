@@ -2,7 +2,6 @@ package io.github.evokelektrique.tunnelforge
 
 import android.Manifest
 import android.annotation.SuppressLint
-import android.app.ForegroundServiceStartNotAllowedException
 import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -64,14 +63,15 @@ class TunnelQuickSettingsTileService : TileService() {
         try {
             TunnelServiceLauncher.startForegroundWorkerService(this, serviceIntent)
             refreshTile(optimisticConnecting = true, config = config)
-        } catch (e: ForegroundServiceStartNotAllowedException) {
-            AppLog.w(TAG, "qs_tile foreground service blocked; opening app", e)
-            launchAppToConnect()
         } catch (e: SecurityException) {
             AppLog.w(TAG, "qs_tile start rejected; opening app", e)
             launchAppToConnect()
         } catch (e: RuntimeException) {
-            AppLog.e(TAG, "qs_tile start failed", e)
+            if (TunnelServiceLauncher.isForegroundServiceStartNotAllowed(e)) {
+                AppLog.w(TAG, "qs_tile foreground service blocked; opening app", e)
+            } else {
+                AppLog.e(TAG, "qs_tile start failed", e)
+            }
             launchAppToConnect()
         }
     }
@@ -134,8 +134,12 @@ class TunnelQuickSettingsTileService : TileService() {
             )
         tile.state = presentation.state
         tile.label = presentation.label
-        tile.subtitle = presentation.subtitle
-        tile.stateDescription = presentation.stateDescription
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            tile.subtitle = presentation.subtitle
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            tile.stateDescription = presentation.stateDescription
+        }
         tile.icon = Icon.createWithResource(this, R.drawable.ic_qs_tunnel)
         tile.updateTile()
     }

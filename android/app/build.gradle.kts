@@ -268,7 +268,7 @@ configure<ApplicationExtension> {
 
     defaultConfig {
         applicationId = "io.github.evokelektrique.tunnelforge"
-        minSdk = 31
+        minSdk = 28
         targetSdk = 37
         versionCode = flutter.versionCode
         versionName = flutter.versionName
@@ -431,9 +431,9 @@ data class AndroidGoAbi(
 
 val allAndroidGoAbis =
     listOf(
-        AndroidGoAbi("arm64-v8a", "arm64", "aarch64-linux-android31-clang"),
-        AndroidGoAbi("armeabi-v7a", "arm", "armv7a-linux-androideabi31-clang", goArm = "7"),
-        AndroidGoAbi("x86_64", "amd64", "x86_64-linux-android31-clang"),
+        AndroidGoAbi("arm64-v8a", "arm64", "aarch64-linux-android28-clang"),
+        AndroidGoAbi("armeabi-v7a", "arm", "armv7a-linux-androideabi28-clang", goArm = "7"),
+        AndroidGoAbi("x86_64", "amd64", "x86_64-linux-android28-clang"),
     )
 
 val targetPlatformToAbi =
