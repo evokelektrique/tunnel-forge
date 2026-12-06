@@ -394,18 +394,30 @@ static void test_ppp_policies_and_dataplane(void) {
     assert(ppp_lcp_negotiate_transport(&t, &auth, &sess) == PPP_NEGOTIATE_MULTILINK_FAILED);
     ppp_session_clear_secrets(&sess);
 
-    /* Auto: omits MRRU in CR, accepts peer MRRU + SSNHF (18), fragments & reassembles 700B IP packet at peer_mru=576. */
+    /* Auto: omits MRRU initially, upgrades to symmetric MRRU + SSNHF (18) + Endpoint Discriminator when peer offers
+     * MRRU, ignores stale Ack for id=1, and fragments & reassembles 700B IP packet at peer_mru=576. */
     static const uint8_t peer_mp_cr[] = {0xff, 0x03, 0xc0, 0x21, 1, 1, 0, 18, 1, 4, 0x02, 0x40,
                                          PPP_LCP_OPT_MRRU, 4, 0x05, 0xdc, PPP_LCP_OPT_SHORT_SEQ, 2, 3, 4, 0xc0, 0x23};
     static const uint8_t ack1[] = {0xff, 0x03, 0xc0, 0x21, 2, 1, 0, 4};
-    dp_mock_t mock_mp = {.frames = {peer_mp_cr, ack1}, .lens = {sizeof(peer_mp_cr), sizeof(ack1)}, .count = 2};
+    static const uint8_t ack2[] = {0xff, 0x03, 0xc0, 0x21, 2, 2, 0, 4};
+    dp_mock_t mock_mp = {.frames = {peer_mp_cr, ack1, ack2},
+                         .lens = {sizeof(peer_mp_cr), sizeof(ack1), sizeof(ack2)},
+                         .count = 3};
     t.ctx = &mock_mp;
     t.multilink_mode = TUNNEL_PPP_POLICY_AUTO;
     memset(&sess, 0, sizeof(sess));
     sess.link_mtu = 1450u;
     assert(ppp_lcp_negotiate_transport(&t, &auth, &sess) == 0);
+    assert(mock_mp.tx_count == 3u);
     assert(!ppp_lcp_has_option(mock_mp.tx[0] + 4u, mock_mp.tx_lens[0] - 4u, PPP_LCP_OPT_MRRU));
-    assert(sess.mp.tx_enabled == 1 && sess.mp.rx_enabled == 1 && sess.mp.tx_short_seq == 1);
+    /* Symmetric upgrade CR (id=2) is sent before ConfAck for peer's CR. */
+    assert(mock_mp.tx[1][4] == 1u && mock_mp.tx[1][5] == 2u);
+    assert(ppp_lcp_has_option(mock_mp.tx[1] + 4u, mock_mp.tx_lens[1] - 4u, PPP_LCP_OPT_MRRU));
+    assert(ppp_lcp_has_option(mock_mp.tx[1] + 4u, mock_mp.tx_lens[1] - 4u, PPP_LCP_OPT_SHORT_SEQ));
+    assert(ppp_lcp_has_option(mock_mp.tx[1] + 4u, mock_mp.tx_lens[1] - 4u, PPP_LCP_OPT_ENDPOINT_DISC));
+    assert(mock_mp.tx[2][4] == 2u && mock_mp.tx[2][5] == 1u);
+    assert(sess.mp.tx_enabled == 1 && sess.mp.rx_enabled == 1 && sess.mp.tx_short_seq == 1 &&
+           sess.mp.rx_short_seq == 1);
     assert(sess.peer_mru == 576u);
 
     uint8_t ip_pkt[700];
@@ -427,6 +439,44 @@ static void test_ppp_policies_and_dataplane(void) {
     assert(ep_ctx.last_len == ip_len && memcmp(ep_ctx.last, ip_pkt, ip_len) == 0);
     ppp_session_clear_secrets(&sess);
     ppp_session_clear_secrets(&rx_sess);
+
+    /* Auto against pppd-style peer: EAP + MRRU 1400 (no SSNHF) + stale Ack id=1 -> symmetric CR id=2 without SSNHF. */
+    static const uint8_t pppd_cr1_eap[] = {0xff, 0x03, 0xc0, 0x21, 1, 1, 0, 16, 1, 4, 0x05, 0x78,
+                                           3, 4, 0xc2, 0x27, PPP_LCP_OPT_MRRU, 4, 0x05, 0x78};
+    static const uint8_t pppd_cr2_mschap[] = {0xff, 0x03, 0xc0, 0x21, 1, 2, 0, 17, 1, 4, 0x05, 0x78,
+                                              3, 5, 0xc2, 0x23, 0x81, PPP_LCP_OPT_MRRU, 4, 0x05, 0x78};
+    dp_mock_t mock_pppd = {.frames = {ack1, pppd_cr1_eap, ack2, pppd_cr2_mschap},
+                           .lens = {sizeof(ack1), sizeof(pppd_cr1_eap), sizeof(ack2), sizeof(pppd_cr2_mschap)},
+                           .count = 4};
+    t.ctx = &mock_pppd;
+    t.multilink_mode = TUNNEL_PPP_POLICY_AUTO;
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1450u;
+    assert(ppp_lcp_negotiate_transport(&t, &auth, &sess) == 0);
+    assert(auth == PPP_AUTH_MSCHAPV2);
+    assert(mock_pppd.tx_count == 4u);
+    assert(mock_pppd.tx[1][4] == 1u && mock_pppd.tx[1][5] == 2u);
+    assert(ppp_lcp_has_option(mock_pppd.tx[1] + 4u, mock_pppd.tx_lens[1] - 4u, PPP_LCP_OPT_MRRU));
+    assert(!ppp_lcp_has_option(mock_pppd.tx[1] + 4u, mock_pppd.tx_lens[1] - 4u, PPP_LCP_OPT_SHORT_SEQ));
+    assert(mock_pppd.tx[2][4] == 3u && mock_pppd.tx[2][5] == 1u); /* Auth ConfNak */
+    assert(mock_pppd.tx[3][4] == 2u && mock_pppd.tx[3][5] == 2u); /* ConfAck for peer CR id=2 */
+    assert(sess.mp.tx_enabled == 1 && sess.mp.rx_enabled == 1 && sess.mp.tx_short_seq == 0 &&
+           sess.mp.rx_short_seq == 0 && sess.link_mtu == 1400u);
+    ppp_session_clear_secrets(&sess);
+
+    /* Auto fallback: peer offered MRRU in its CR, then Configure-Rejects our upgraded MRRU (id=2). */
+    static const uint8_t rej_mrru2[] = {0xff, 0x03, 0xc0, 0x21, 4, 2, 0, 8, PPP_LCP_OPT_MRRU, 4, 0x05, 0xdc};
+    static const uint8_t ack3[] = {0xff, 0x03, 0xc0, 0x21, 2, 3, 0, 4};
+    dp_mock_t mock_asym = {.frames = {peer_mp_cr, rej_mrru2, ack3},
+                           .lens = {sizeof(peer_mp_cr), sizeof(rej_mrru2), sizeof(ack3)},
+                           .count = 3};
+    t.ctx = &mock_asym;
+    t.multilink_mode = TUNNEL_PPP_POLICY_AUTO;
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1450u;
+    assert(ppp_lcp_negotiate_transport(&t, &auth, &sess) == 0);
+    assert(sess.mp.tx_enabled == 1 && sess.mp.rx_enabled == 0);
+    ppp_session_clear_secrets(&sess);
   }
 
   /* A multilink peer runs IPCP and CCP in the bundle as soon as authentication completes. */

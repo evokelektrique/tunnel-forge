@@ -826,8 +826,8 @@ static int ppp_lcp_apply_peer_nak_or_reject(ppp_transport_t *transport, uint8_t 
     size_t lim = len < 40u ? len : 40u;
     for (size_t zi = 0; zi < lim; zi++)
       snprintf(hx + zi * 3, 4, "%02x ", p[zi]);
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: Configure-Reject id=%u len=%zu hex_prefix=%s", (unsigned)rid,
-                      len, hx);
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp: Configure-Reject id=%u len=%zu hex_prefix=%s",
+                      (unsigned)rid, len, hx);
     if (lcp_len >= 4u && 2u + (size_t)lcp_len <= len) {
       int had_mrru = cr_opts->include_mrru;
       int removed_accm = 0;
@@ -1087,6 +1087,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
         peer_saw_auth = 1;
       }
       /* Reject prohibited options before suggesting replacements for supported ones. */
+      int upgraded_mrru = 0;
       {
         uint8_t rejbuf[256];
         size_t prefix = (size_t)(p - in);
@@ -1112,6 +1113,33 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
                               (unsigned)rid);
             continue;
           }
+        }
+        /* RFC 1990 / pppd interoperability: when Auto mode receives a peer MRRU offer, send a matching
+         * Configure-Request with MRRU before replying so both directions negotiate Multilink symmetrically. */
+        uint16_t offered_mrru = 0u;
+        if (ml_mode == TUNNEL_PPP_POLICY_AUTO && !cr_opts.include_mrru && !mrru_rejected &&
+            ppp_lcp_parse_u16_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_MRRU, &offered_mrru) == 0 &&
+            offered_mrru >= 64u) {
+          cr_opts.mrru = PPP_MP_DEFAULT_MRRU;
+          cr_opts.include_mrru = 1;
+          cr_opts.include_short_seq = ppp_lcp_has_option(p + 2u, (size_t)lcp_len, PPP_LCP_OPT_SHORT_SEQ);
+          cr_opts.ep_class = PPP_MP_EP_CLASS_LOCAL;
+          cr_opts.ep_len = 8u;
+          ppp_noncrypto_random_bytes(cr_opts.ep_addr, cr_opts.ep_len, cr_opts.magic ^ 0x4d503139u);
+          cr_opts.include_endpoint_disc = 1;
+          id++;
+          int new_plen = ppp_lcp_build_cr_ex(pkt, sizeof(pkt), id, &cr_opts);
+          if (new_plen < 0)
+            return -1;
+          plen = new_plen;
+          got_ack = 0;
+          if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
+            return -1;
+          last_cr_send_ms = ppp_now_ms();
+          upgraded_mrru = 1;
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                            "ppp lcp: peer offered MRRU=%u in Auto mode, sent symmetric Configure-Request id=%u",
+                            (unsigned)offered_mrru, (unsigned)id);
         }
         rl = lcp_build_nak_for_disallowed_auth(in, prefix, p, len, required_auth, rejbuf, sizeof(rejbuf));
         if (rl < 0)
@@ -1171,7 +1199,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
         peer_mru = auto_mtu ? PPP_UNNEGOTIATED_FALLBACK_MTU : 1500u;
       }
       peer_cr_acked = 1;
-      if (!got_ack && (saw_peer_cr || ppp_now_ms() - last_cr_send_ms >= 1000ll)) {
+      if (!got_ack && !upgraded_mrru && (saw_peer_cr || ppp_now_ms() - last_cr_send_ms >= 1000ll)) {
         if (ppp_transport_send(transport, pkt, (size_t)plen) < 0)
           return -1;
         last_cr_send_ms = ppp_now_ms();
@@ -1189,10 +1217,13 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       continue;
     }
     if ((code == 3u || code == 4u) && rid == id) {
+      int mrru_rejected_now = 0;
       if (ppp_lcp_apply_peer_nak_or_reject(transport, code, p, len, &cr_opts, &id, required_auth, pkt, sizeof(pkt),
-                                           &plen, &got_ack, &mrru_rejected) < 0) {
+                                           &plen, &got_ack, &mrru_rejected_now) < 0) {
         return -1;
       }
+      if (mrru_rejected_now)
+        mrru_rejected = 1;
       if (mrru_rejected && ml_mode == TUNNEL_PPP_POLICY_ON) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                           "ppp lcp: peer Configure-Reject for Multilink MRRU while Multilink is On");
@@ -1224,7 +1255,7 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
   effective_mtu = ppp_clamp_mtu(effective_mtu);
 
   int mp_tx = (ml_mode != TUNNEL_PPP_POLICY_OFF && peer_mp_offered) ? 1 : 0;
-  int mp_rx = (ml_mode != TUNNEL_PPP_POLICY_OFF && (cr_opts.include_mrru || peer_mp_offered)) ? 1 : 0;
+  int mp_rx = (ml_mode != TUNNEL_PPP_POLICY_OFF && cr_opts.include_mrru) ? 1 : 0;
   if (ml_mode == TUNNEL_PPP_POLICY_ON && !mp_tx && !mp_rx) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp lcp: Multilink required but MRRU was not negotiated");
     tunnel_set_failure(0, 0, 0);
@@ -2657,8 +2688,7 @@ static ppp_comp_state_t *ppp_session_rx_comp(ppp_session_t *ppp) {
   return ppp->comp_rx_separate ? &ppp->comp_rx : &ppp->comp;
 }
 
-static void ppp_handle_ccp_reset_frame(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *msg,
-                                       size_t len) {
+static void ppp_handle_ccp_reset_frame(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *msg, size_t len) {
   if (ppp == NULL || msg == NULL || len < 4u)
     return;
   if (msg[0] == CCP_CODE_RESET_REQUEST) {
@@ -2742,8 +2772,8 @@ static int ppp_unwrap_mppe_or_comp(ppp_transport_t *transport, ppp_session_t *pp
     int crc = ppp_comp_decompress(rx_comp, p, len, out, cap, &ulen);
     if (crc == PPP_COMP_NEED_RESET) {
       ppp_vj_note_rx_error(&ppp->vj);
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp comp: need reset len=%zu rx_seq=%u wire=%02x%02x%02x%02x",
-                        len, (unsigned)rx_comp->rx_seq, len > 0u ? (unsigned)p[0] : 0u, len > 1u ? (unsigned)p[1] : 0u,
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp comp: need reset len=%zu rx_seq=%u wire=%02x%02x%02x%02x", len,
+                        (unsigned)rx_comp->rx_seq, len > 0u ? (unsigned)p[0] : 0u, len > 1u ? (unsigned)p[1] : 0u,
                         len > 2u ? (unsigned)p[2] : 0u, len > 3u ? (unsigned)p[3] : 0u);
       if (transport != NULL) {
         uint8_t rid = ++rx_comp->ccp_reset_id;
@@ -3996,6 +4026,7 @@ int ppp_dispatch_ppp_frame(int esp_fd, esp_keys_t *esp, const struct sockaddr *p
     ppp_init_l2tp_transport(&transport, &ctx, esp_fd, esp, peer, peer_len, l2tp, TUNNEL_PPP_AUTH_AUTO,
                             ppp != NULL ? ppp->lcp_ext_mode : TUNNEL_PPP_POLICY_AUTO, TUNNEL_PPP_POLICY_AUTO,
                             TUNNEL_PPP_POLICY_AUTO);
+    transport.bundle = ppp;
     transport_ptr = &transport;
   }
   return ppp_dispatch_ppp_frame_over_transport(transport_ptr, ppp, frame, len, endpoint);
