@@ -371,4 +371,86 @@ void main() {
       expect(shareCalls, hasLength(1));
     },
   );
+
+  testWidgets(
+    'back from Logs and Settings returns to Home and protocol notice opens as dismissible dialog',
+    (WidgetTester tester) async {
+      SharedPreferences.setMockInitialValues({});
+      installVpnChannelMock(<String>[]);
+      addTearDown(uninstallVpnChannelMock);
+      addTearDown(() async {
+        await tester.binding.setSurfaceSize(null);
+      });
+      await tester.binding.setSurfaceSize(const Size(480, 1200));
+
+      await tester.pumpWidget(
+        TunnelForgeApp(
+          onboardingRepository: const _AcceptedOnboardingRepository(),
+          profileStore: ProfileStore(secretsOverride: MemorySecretStore()),
+        ),
+      );
+
+      await tester.pump();
+      for (var i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 100));
+      }
+
+      // Logs -> system back -> Home.
+      await tester.tap(find.text('Logs'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('vpn_connect')), findsNothing);
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('vpn_connect')), findsOneWidget);
+
+      // Settings -> About -> Protocol security notice dialog -> Back closes dialog,
+      // then Back returns to Home.
+      await tester.tap(find.text('Settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('settings_tab_about')));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('l2tp_security_notice_tile')));
+      await tester.pumpAndSettle();
+
+      final dialogFinder = find.byKey(
+        const Key('protocol_security_notice_dialog'),
+      );
+      final dismissFinder = find.byKey(
+        const Key('protocol_security_notice_dismiss_button'),
+      );
+      expect(dialogFinder, findsOneWidget);
+      expect(dismissFinder, findsOneWidget);
+      expect(
+        find.text(
+          "PPTP and L2TP are legacy protocols, kept for compatibility. They don't meet modern security standards, so your traffic may be easier to intercept. Use them when your server requires it, and avoid them for sensitive activity.",
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.text('Use only when compatibility requires it'),
+        findsNothing,
+      );
+      expect(
+        find.text(
+          'Proceed only if this service requires L2TP/IPsec or PPTP and no stronger protocol is available.',
+        ),
+        findsNothing,
+      );
+      expect(tester.getSize(dismissFinder).width, greaterThan(220));
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(dialogFinder, findsNothing);
+      expect(
+        find.byKey(const Key('l2tp_security_notice_tile')),
+        findsOneWidget,
+      );
+
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('vpn_connect')), findsOneWidget);
+    },
+  );
 }

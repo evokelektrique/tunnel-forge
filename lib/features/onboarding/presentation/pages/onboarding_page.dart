@@ -18,15 +18,11 @@ class _OnboardingPageState extends State<OnboardingPage> {
   Widget build(BuildContext context) {
     return BlocBuilder<OnboardingBloc, OnboardingState>(
       builder: (context, state) {
-        final isIntro = state.step == OnboardingStep.intro && state.isBlocking;
-        final isLanguage =
-            state.step == OnboardingStep.language && state.isBlocking;
+        final isIntro = state.step == OnboardingStep.intro;
+        final isLanguage = state.step == OnboardingStep.language;
 
         return PopScope<void>(
-          canPop: state.isReadOnly,
-          onPopInvokedWithResult: (didPop, result) {
-            if (didPop || !state.isReadOnly) return;
-          },
+          canPop: false,
           child: Scaffold(
             body: Stack(
               fit: StackFit.expand,
@@ -72,7 +68,6 @@ class _OnboardingPageState extends State<OnboardingPage> {
                                     onAgree: () => context
                                         .read<OnboardingBloc>()
                                         .add(const OnboardingAgreePressed()),
-                                    onCancel: () => Navigator.of(context).pop(),
                                   ),
                                 ),
                               ),
@@ -101,7 +96,6 @@ class _OnboardingContent extends StatelessWidget {
     required this.onContinue,
     required this.onCheckboxChanged,
     required this.onAgree,
-    required this.onCancel,
   });
 
   final OnboardingState state;
@@ -111,19 +105,14 @@ class _OnboardingContent extends StatelessWidget {
   final VoidCallback onContinue;
   final ValueChanged<bool?> onCheckboxChanged;
   final VoidCallback onAgree;
-  final VoidCallback onCancel;
 
   String _headline(AppLocalizations t) {
-    if (state.isReadOnly) return t.notice;
     if (isLanguage) return t.chooseLanguage;
     if (isIntro) return t.appTitle;
     return t.securityNoticeTitle;
   }
 
   String _subtitle(AppLocalizations t) {
-    if (state.isReadOnly) {
-      return t.securityReadOnlySubtitle;
-    }
     if (isLanguage) {
       return t.languageSubtitle;
     }
@@ -143,16 +132,14 @@ class _OnboardingContent extends StatelessWidget {
 
     return Column(
       children: [
-        if (!state.isReadOnly && !state.skipDisclosureSteps) ...[
+        if (!state.skipDisclosureSteps) ...[
           _StepIndicatorRow(
             key: const Key('onboarding_step_indicator'),
             state: state,
-            isIntro: isIntro,
           ),
           SizedBox(height: compact ? 14 : 18),
         ],
         _HeroSection(
-          state: state,
           isLanguage: isLanguage,
           isIntro: isIntro,
           compact: compact,
@@ -172,7 +159,6 @@ class _OnboardingContent extends StatelessWidget {
             onCheckboxChanged: onCheckboxChanged,
             onContinue: onContinue,
             onAgree: onAgree,
-            onCancel: onCancel,
           ),
         ),
       ],
@@ -181,14 +167,9 @@ class _OnboardingContent extends StatelessWidget {
 }
 
 class _StepIndicatorRow extends StatelessWidget {
-  const _StepIndicatorRow({
-    super.key,
-    required this.state,
-    required this.isIntro,
-  });
+  const _StepIndicatorRow({super.key, required this.state});
 
   final OnboardingState state;
-  final bool isIntro;
 
   @override
   Widget build(BuildContext context) {
@@ -215,7 +196,7 @@ class _StepIndicatorRow extends StatelessWidget {
         const SizedBox(width: 6),
         dot(state.step == OnboardingStep.intro),
         const SizedBox(width: 6),
-        dot(state.isReadOnly || state.step == OnboardingStep.acknowledgement),
+        dot(state.step == OnboardingStep.acknowledgement),
       ],
     );
   }
@@ -223,7 +204,6 @@ class _StepIndicatorRow extends StatelessWidget {
 
 class _HeroSection extends StatelessWidget {
   const _HeroSection({
-    required this.state,
     required this.isLanguage,
     required this.isIntro,
     required this.compact,
@@ -232,7 +212,6 @@ class _HeroSection extends StatelessWidget {
     required this.subtitle,
   });
 
-  final OnboardingState state;
   final bool isLanguage;
   final bool isIntro;
   final bool compact;
@@ -241,9 +220,6 @@ class _HeroSection extends StatelessWidget {
   final String subtitle;
 
   List<String> _paragraphs(AppLocalizations t) {
-    if (state.isReadOnly) {
-      return [t.securityReadOnlyP1, t.securityReadOnlyP2];
-    }
     if (isLanguage) {
       return [t.languageBody];
     }
@@ -255,29 +231,17 @@ class _HeroSection extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
     final t = AppL10n.of(context);
     final textTheme = Theme.of(context).textTheme;
     final brightness = Theme.of(context).brightness;
-    final isDarkHero = state.isBlocking;
-    final isInvertedHero = isDarkHero && brightness == Brightness.dark;
-    final heroBackgroundColor = state.isReadOnly
-        ? Colors.transparent
-        : isDarkHero
-        ? (isInvertedHero ? Colors.white : const Color(0xFF111315))
-        : colorScheme.surfaceContainer;
-    final heroPrimaryTextColor = state.isReadOnly
-        ? colorScheme.onSurface
-        : isDarkHero
-        ? (isInvertedHero ? Colors.black : Colors.white)
-        : colorScheme.onSurface;
-    final heroSecondaryTextColor = state.isReadOnly
-        ? colorScheme.onSurfaceVariant
-        : isDarkHero
-        ? (isInvertedHero
-              ? const Color(0xFF4A4F55)
-              : Colors.white.withValues(alpha: 0.84))
-        : colorScheme.onSurfaceVariant;
+    final isInvertedHero = brightness == Brightness.dark;
+    final heroBackgroundColor = isInvertedHero
+        ? Colors.white
+        : const Color(0xFF111315);
+    final heroPrimaryTextColor = isInvertedHero ? Colors.black : Colors.white;
+    final heroSecondaryTextColor = isInvertedHero
+        ? const Color(0xFF4A4F55)
+        : Colors.white.withValues(alpha: 0.84);
     final paragraphs = _paragraphs(t);
     final brandLineStyle =
         (compact ? textTheme.headlineSmall : textTheme.headlineMedium)
@@ -295,12 +259,10 @@ class _HeroSection extends StatelessWidget {
 
     return Container(
       width: double.infinity,
-      padding: state.isReadOnly
-          ? EdgeInsets.zero
-          : EdgeInsets.all(compact ? 20 : 24),
+      padding: EdgeInsets.all(compact ? 20 : 24),
       decoration: BoxDecoration(
         color: heroBackgroundColor,
-        borderRadius: BorderRadius.circular(state.isReadOnly ? 0 : 28),
+        borderRadius: BorderRadius.circular(28),
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -347,7 +309,6 @@ class _NoticePanel extends StatelessWidget {
     required this.onCheckboxChanged,
     required this.onContinue,
     required this.onAgree,
-    required this.onCancel,
   });
 
   final OnboardingState state;
@@ -357,47 +318,19 @@ class _NoticePanel extends StatelessWidget {
   final ValueChanged<bool?> onCheckboxChanged;
   final VoidCallback onContinue;
   final VoidCallback onAgree;
-  final VoidCallback onCancel;
 
   @override
   Widget build(BuildContext context) {
-    final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
     final t = AppL10n.of(context);
     final languageController = isLanguage
         ? AppLanguageController.of(context)
         : null;
     final checkboxLabel = isIntro ? t.introCheckbox : t.riskCheckbox;
-    final panelTitle = isIntro
-        ? null
-        : (isLanguage ? null : t.compatibilityOnly);
-    final panelBody = isIntro
-        ? null
-        : (isLanguage ? null : t.compatibilityBody);
     return Column(
       key: const Key('onboarding_countdown'),
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        if (panelTitle != null) ...[
-          Text(
-            panelTitle,
-            style: textTheme.titleMedium?.copyWith(
-              fontWeight: FontWeight.w700,
-              letterSpacing: 0,
-            ),
-          ),
-          const SizedBox(height: 10),
-        ],
-        if (panelBody != null) ...[
-          Text(
-            panelBody,
-            style: textTheme.bodyMedium?.copyWith(
-              color: colorScheme.onSurfaceVariant,
-              height: 1.35,
-            ),
-          ),
-          SizedBox(height: compact ? 18 : 22),
-        ],
         if (isLanguage) ...[
           _LanguageChoiceList(
             compact: compact,
@@ -405,7 +338,7 @@ class _NoticePanel extends StatelessWidget {
             onLocaleChanged: languageController.setLocale,
           ),
         ],
-        if (state.isBlocking && !isIntro && !isLanguage) ...[
+        if (!isIntro && !isLanguage) ...[
           Material(
             color: Colors.transparent,
             child: InkWell(
@@ -453,7 +386,6 @@ class _NoticePanel extends StatelessWidget {
           isLanguage: isLanguage,
           onContinue: onContinue,
           onAgree: onAgree,
-          onCancel: onCancel,
         ),
       ],
     );
@@ -529,7 +461,6 @@ class _ActionSection extends StatelessWidget {
     required this.isIntro,
     required this.onContinue,
     required this.onAgree,
-    required this.onCancel,
   });
 
   final OnboardingState state;
@@ -537,7 +468,6 @@ class _ActionSection extends StatelessWidget {
   final bool isIntro;
   final VoidCallback onContinue;
   final VoidCallback onAgree;
-  final VoidCallback onCancel;
 
   String _primaryLabel(AppLocalizations t) {
     if (isLanguage || isIntro) return t.continueLabel;
@@ -558,13 +488,8 @@ class _ActionSection extends StatelessWidget {
     final disabledLabelColor = brightness == Brightness.light
         ? const Color(0xFF5F6B77)
         : const Color(0xFFB4BEC8);
-    final isVisuallyEnabled =
-        state.isReadOnly || isLanguage || isIntro || state.canAgree;
+    final isVisuallyEnabled = isLanguage || isIntro || state.canAgree;
     void primaryAction() {
-      if (state.isReadOnly) {
-        onCancel();
-        return;
-      }
       if (isLanguage || isIntro) {
         onContinue();
         return;
@@ -577,65 +502,44 @@ class _ActionSection extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        if (!state.isReadOnly)
-          Semantics(
-            button: true,
-            enabled: isVisuallyEnabled,
-            child: Material(
-              color: Colors.transparent,
-              child: InkWell(
-                key: Key(
-                  isLanguage || isIntro
-                      ? 'onboarding_continue_button'
-                      : 'onboarding_agree_button',
+        Semantics(
+          button: true,
+          enabled: isVisuallyEnabled,
+          child: Material(
+            color: Colors.transparent,
+            child: InkWell(
+              key: Key(
+                isLanguage || isIntro
+                    ? 'onboarding_continue_button'
+                    : 'onboarding_agree_button',
+              ),
+              onTap: primaryAction,
+              borderRadius: BorderRadius.circular(18),
+              splashColor: Colors.transparent,
+              highlightColor: Colors.transparent,
+              overlayColor: const WidgetStatePropertyAll(Colors.transparent),
+              child: Ink(
+                height: 56,
+                decoration: BoxDecoration(
+                  color: isVisuallyEnabled
+                      ? semanticColors.connected
+                      : disabledButtonColor,
+                  borderRadius: BorderRadius.circular(18),
                 ),
-                onTap: primaryAction,
-                borderRadius: BorderRadius.circular(18),
-                splashColor: Colors.transparent,
-                highlightColor: Colors.transparent,
-                overlayColor: const WidgetStatePropertyAll(Colors.transparent),
-                child: Ink(
-                  height: 56,
-                  decoration: BoxDecoration(
-                    color: isVisuallyEnabled
-                        ? semanticColors.connected
-                        : disabledButtonColor,
-                    borderRadius: BorderRadius.circular(18),
-                  ),
-                  child: Center(
-                    child: Text(
-                      _primaryLabel(t),
-                      style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                        color: isVisuallyEnabled
-                            ? semanticColors.onConnected
-                            : disabledLabelColor,
-                      ),
+                child: Center(
+                  child: Text(
+                    _primaryLabel(t),
+                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                      color: isVisuallyEnabled
+                          ? semanticColors.onConnected
+                          : disabledLabelColor,
                     ),
                   ),
                 ),
               ),
             ),
           ),
-        if (state.isReadOnly)
-          Padding(
-            padding: const EdgeInsets.only(top: 4),
-            child: SizedBox(
-              width: double.infinity,
-              child: FilledButton(
-                key: const Key('onboarding_cancel_button'),
-                onPressed: onCancel,
-                style: FilledButton.styleFrom(
-                  shape: const StadiumBorder(),
-                  minimumSize: const Size.fromHeight(52),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 14,
-                  ),
-                ),
-                child: Text(t.dismiss),
-              ),
-            ),
-          ),
+        ),
       ],
     );
   }

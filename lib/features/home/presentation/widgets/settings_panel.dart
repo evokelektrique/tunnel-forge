@@ -1131,15 +1131,6 @@ class _SettingsPanelState extends State<SettingsPanel>
     }
     children.add(
       Padding(
-        padding: _kCardContentPadding,
-        child: _cardText(
-          t.aboutText,
-          color: widget.colorScheme.onSurfaceVariant,
-        ),
-      ),
-    );
-    children.add(
-      Padding(
         key: const Key('settings_version_footer'),
         padding: const EdgeInsets.all(16),
         child: Text(

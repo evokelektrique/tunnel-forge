@@ -12,8 +12,6 @@ const int kOnboardingAgreeCountdownSeconds = 10;
 
 enum OnboardingFlowStatus { loading, presenting, accepted }
 
-enum OnboardingMode { blockingFirstLaunch, readOnly }
-
 enum OnboardingStep { language, intro, acknowledgement }
 
 sealed class OnboardingEvent extends Equatable {
@@ -25,10 +23,6 @@ sealed class OnboardingEvent extends Equatable {
 
 final class OnboardingStarted extends OnboardingEvent {
   const OnboardingStarted();
-}
-
-final class OnboardingReadOnlyOpened extends OnboardingEvent {
-  const OnboardingReadOnlyOpened();
 }
 
 final class OnboardingContinuePressed extends OnboardingEvent {
@@ -60,7 +54,6 @@ final class _OnboardingTimerTicked extends OnboardingEvent {
 class OnboardingState extends Equatable {
   const OnboardingState({
     this.status = OnboardingFlowStatus.loading,
-    this.mode = OnboardingMode.blockingFirstLaunch,
     this.step = OnboardingStep.language,
     this.checkboxChecked = false,
     this.secondsRemaining = kOnboardingAgreeCountdownSeconds,
@@ -68,18 +61,14 @@ class OnboardingState extends Equatable {
   });
 
   final OnboardingFlowStatus status;
-  final OnboardingMode mode;
   final OnboardingStep step;
   final bool checkboxChecked;
   final int secondsRemaining;
   final bool skipDisclosureSteps;
 
   bool get timerComplete => secondsRemaining <= 0;
-  bool get isBlocking => mode == OnboardingMode.blockingFirstLaunch;
-  bool get isReadOnly => mode == OnboardingMode.readOnly;
   bool get isPresenting => status == OnboardingFlowStatus.presenting;
   bool get canAgree =>
-      isBlocking &&
       step == OnboardingStep.acknowledgement &&
       checkboxChecked &&
       timerComplete &&
@@ -87,7 +76,6 @@ class OnboardingState extends Equatable {
 
   OnboardingState copyWith({
     OnboardingFlowStatus? status,
-    OnboardingMode? mode,
     OnboardingStep? step,
     bool? checkboxChecked,
     int? secondsRemaining,
@@ -95,7 +83,6 @@ class OnboardingState extends Equatable {
   }) {
     return OnboardingState(
       status: status ?? this.status,
-      mode: mode ?? this.mode,
       step: step ?? this.step,
       checkboxChecked: checkboxChecked ?? this.checkboxChecked,
       secondsRemaining: secondsRemaining ?? this.secondsRemaining,
@@ -106,7 +93,6 @@ class OnboardingState extends Equatable {
   @override
   List<Object?> get props => [
     status,
-    mode,
     step,
     checkboxChecked,
     secondsRemaining,
@@ -123,7 +109,6 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
        _logsRepository = logsRepository,
        super(const OnboardingState()) {
     on<OnboardingStarted>(_onStarted);
-    on<OnboardingReadOnlyOpened>(_onReadOnlyOpened);
     on<OnboardingContinuePressed>(_onContinuePressed);
     on<OnboardingCheckboxChanged>(_onCheckboxChanged);
     on<OnboardingAgreePressed>(_onAgreePressed);
@@ -151,7 +136,6 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     emit(
       state.copyWith(
         status: OnboardingFlowStatus.presenting,
-        mode: OnboardingMode.blockingFirstLaunch,
         step: OnboardingStep.language,
         checkboxChecked: false,
         secondsRemaining: kOnboardingAgreeCountdownSeconds,
@@ -160,28 +144,10 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     );
   }
 
-  Future<void> _onReadOnlyOpened(
-    OnboardingReadOnlyOpened event,
-    Emitter<OnboardingState> emit,
-  ) async {
-    await _stopCountdown();
-    _logDebug('Opened L2TP security notice (read-only)');
-    emit(
-      state.copyWith(
-        status: OnboardingFlowStatus.presenting,
-        mode: OnboardingMode.readOnly,
-        step: OnboardingStep.acknowledgement,
-        checkboxChecked: false,
-        secondsRemaining: 0,
-      ),
-    );
-  }
-
   Future<void> _onContinuePressed(
     OnboardingContinuePressed event,
     Emitter<OnboardingState> emit,
   ) async {
-    if (!state.isBlocking) return;
     if (state.step == OnboardingStep.language) {
       if (_skipDisclosureSteps) {
         await _repository.saveAcknowledgedVersion(
@@ -213,7 +179,7 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     OnboardingCheckboxChanged event,
     Emitter<OnboardingState> emit,
   ) {
-    if (!state.isBlocking || state.step != OnboardingStep.acknowledgement) {
+    if (state.step != OnboardingStep.acknowledgement) {
       return;
     }
     emit(state.copyWith(checkboxChecked: event.checked));
@@ -236,7 +202,7 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     _OnboardingTimerTicked event,
     Emitter<OnboardingState> emit,
   ) {
-    if (!state.isBlocking || state.step != OnboardingStep.acknowledgement) {
+    if (state.step != OnboardingStep.acknowledgement) {
       return;
     }
     emit(state.copyWith(secondsRemaining: event.secondsRemaining));

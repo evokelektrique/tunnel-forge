@@ -156,19 +156,5 @@ void main() {
         expect(bloc.state.status, OnboardingFlowStatus.accepted);
       },
     );
-
-    blocTest<OnboardingBloc, OnboardingState>(
-      'read-only mode skips timer and checkbox requirements',
-      build: () => OnboardingBloc(_FakeOnboardingRepository()),
-      act: (bloc) => bloc.add(const OnboardingReadOnlyOpened()),
-      expect: () => [
-        const OnboardingState(
-          status: OnboardingFlowStatus.presenting,
-          mode: OnboardingMode.readOnly,
-          step: OnboardingStep.acknowledgement,
-          secondsRemaining: 0,
-        ),
-      ],
-    );
   });
 }
