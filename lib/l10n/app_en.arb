@@ -317,6 +317,7 @@
   "checkingIp": "Checking IP...",
   "ipUnavailable": "Unavailable",
   "ipCopied": "IP address copied",
+  "copyIpAddress": "Copy IP address",
   "logLevel": "Log level",
   "wordWrapOff": "Turn off word wrap (wide lines scroll sideways)",
   "wordWrapOn": "Turn on word wrap",

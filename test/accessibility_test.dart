@@ -288,10 +288,87 @@ void main() {
             find.byKey(const Key('vpn_connect')),
           );
           expect(connectSemantics.label, contains('Disconnect VPN'));
+          expect(
+            tester.getSize(find.byKey(const Key('vpn_status_badge'))).height,
+            lessThan(40),
+          );
+          expect(find.byKey(const Key('network_check_card')), findsOneWidget);
+          expect(
+            find.byKey(const Key('connectivity_check_row')),
+            findsOneWidget,
+          );
+          expect(find.byKey(const Key('ip_check_copy_button')), findsOneWidget);
           await _expectGuidelines(tester);
         }
       });
     });
+
+    testWidgets(
+      'ConnectionPanel passes guidelines at 2.0x scale and RTL with check card',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          var connectivityTapped = 0;
+          var ipTapped = 0;
+          String? copiedIp;
+          await tester.pumpWidget(
+            _wrapScreen(
+              locale: const Locale('fa'),
+              textScale: 2.0,
+              disableAnimations: true,
+              child: Scaffold(
+                body: Builder(
+                  builder: (context) {
+                    final t = Theme.of(context);
+                    return ConnectionPanel(
+                      profilesLoading: false,
+                      profileSummaryTitle: 'Office VPN',
+                      profileSummarySubtitle: 'vpn.example.com',
+                      activeProfileProtocol: TunnelProtocol.l2tp,
+                      onOpenProfilePicker: () {},
+                      busy: false,
+                      tunnelUp: true,
+                      awaitingTunnel: false,
+                      stopRequested: false,
+                      canStartConnection: true,
+                      connectButtonLabel: 'Connected',
+                      onPrimary: () {},
+                      onUnavailablePrimaryTap: () {},
+                      connectivityBadgeState: ConnectivityBadgeState.success,
+                      connectivityBadgeLabel: '1582 ms · v4',
+                      connectivityCheckEnabled: true,
+                      onConnectivityTap: () => connectivityTapped++,
+                      ipCheckEnabled: true,
+                      ipCheckBadgeState: IpCheckBadgeState.success,
+                      ipv4Address: '185.193.209.3',
+                      ipv6Address: '2001:db8::42',
+                      ipv4Probed: true,
+                      ipv6Probed: true,
+                      onIpCheckTap: () => ipTapped++,
+                      onCopyIp: (ip) => copiedIp = ip,
+                      colorScheme: t.colorScheme,
+                      textTheme: t.textTheme,
+                    );
+                  },
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          await _expectGuidelines(tester);
+
+          await tester.ensureVisible(
+            find.byKey(const Key('connectivity_check_row')),
+          );
+          await tester.tap(find.byKey(const Key('connectivity_check_row')));
+          await tester.tap(find.byKey(const Key('ip_check_card')));
+          await tester.tap(find.byKey(const Key('ip_check_copy_button')));
+          expect(connectivityTapped, 1);
+          expect(ipTapped, 1);
+          expect(copiedIp, '185.193.209.3, 2001:db8::42');
+        });
+      },
+    );
 
     testWidgets('ConnectionPanel missing-profile state has labeled target', (
       tester,

@@ -181,6 +181,7 @@
   "checkingIp": "در حال بررسی IP...",
   "ipUnavailable": "در دسترس نیست",
   "ipCopied": "نشانی IP کپی شد",
+  "copyIpAddress": "کپی نشانی IP",
   "logLevel": "سطح گزارش",
   "wordWrapOff": "خاموش کردن شکست خط",
   "wordWrapOn": "روشن کردن شکست خط",

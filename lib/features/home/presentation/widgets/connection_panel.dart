@@ -388,16 +388,6 @@ class ConnectionPanel extends StatelessWidget {
                       _ConnectionVisualState.connected =>
                         semanticColors.onConnected,
                     };
-                    final connectivityColor = switch (connectivityBadgeState) {
-                      ConnectivityBadgeState.idle =>
-                        colorScheme.onSurfaceVariant,
-                      ConnectivityBadgeState.checking =>
-                        semanticColors.connecting,
-                      ConnectivityBadgeState.success =>
-                        semanticColors.connected,
-                      ConnectivityBadgeState.failure =>
-                        semanticColors.disconnect,
-                    };
                     final showConnectivity =
                         connectivityCheckEnabled &&
                         tunnelUp &&
@@ -581,149 +571,60 @@ class ConnectionPanel extends StatelessWidget {
                               builder: (context, animatedStatusColor, child) {
                                 final effectiveStatusColor =
                                     animatedStatusColor ?? statusColor;
-                                final connectivityIcon =
-                                    switch (connectivityBadgeState) {
-                                      ConnectivityBadgeState.success =>
-                                        Icons.check_circle_outline_rounded,
-                                      ConnectivityBadgeState.failure =>
-                                        Icons.error_outline_rounded,
-                                      ConnectivityBadgeState.idle ||
-                                      ConnectivityBadgeState.checking =>
-                                        Icons.network_check_rounded,
-                                    };
                                 return Semantics(
                                   liveRegion: true,
-                                  button: showConnectivity,
-                                  hint: showConnectivity
-                                      ? t.checkConnectivityAction
-                                      : null,
+                                  container: true,
                                   child: Material(
                                     color: effectiveBadgeBackground,
                                     borderRadius: BorderRadius.circular(999),
-                                    child: InkWell(
-                                      onTap: showConnectivity
-                                          ? onConnectivityTap
-                                          : null,
-                                      borderRadius: BorderRadius.circular(999),
-                                      child: ConstrainedBox(
-                                        constraints: BoxConstraints(
-                                          minHeight: showConnectivity ? 48 : 0,
-                                          minWidth: showConnectivity ? 48 : 0,
-                                        ),
-                                        child: Padding(
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 12,
-                                            vertical: 8,
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 12,
+                                        vertical: 6,
+                                      ),
+                                      child: Wrap(
+                                        crossAxisAlignment:
+                                            WrapCrossAlignment.center,
+                                        alignment: WrapAlignment.center,
+                                        runAlignment: WrapAlignment.center,
+                                        spacing: 8,
+                                        runSpacing: 4,
+                                        children: [
+                                          ExcludeSemantics(
+                                            child: AnimatedContainer(
+                                              duration: animDuration,
+                                              curve: _kConnectionAnimationCurve,
+                                              width: 8,
+                                              height: 8,
+                                              decoration: BoxDecoration(
+                                                color: effectiveStatusColor,
+                                                shape: BoxShape.circle,
+                                              ),
+                                            ),
                                           ),
-                                          child: Wrap(
-                                            crossAxisAlignment:
-                                                WrapCrossAlignment.center,
-                                            alignment: WrapAlignment.center,
-                                            spacing: 8,
-                                            runSpacing: 4,
-                                            children: [
-                                              ExcludeSemantics(
-                                                child: AnimatedContainer(
-                                                  duration: animDuration,
-                                                  curve:
-                                                      _kConnectionAnimationCurve,
-                                                  width: 8,
-                                                  height: 8,
-                                                  decoration: BoxDecoration(
+                                          AnimatedDefaultTextStyle(
+                                            duration: animDuration,
+                                            curve: _kConnectionAnimationCurve,
+                                            style:
+                                                textTheme.labelMedium?.copyWith(
+                                                  color: effectiveStatusColor,
+                                                  fontWeight: FontWeight.w700,
+                                                ) ??
+                                                TextStyle(
+                                                  color: effectiveStatusColor,
+                                                  fontWeight: FontWeight.w700,
+                                                ),
+                                            child: Text(
+                                              connectButtonLabel,
+                                              key: const Key('vpn_status'),
+                                              style: textTheme.labelMedium
+                                                  ?.copyWith(
                                                     color: effectiveStatusColor,
-                                                    shape: BoxShape.circle,
+                                                    fontWeight: FontWeight.w700,
                                                   ),
-                                                ),
-                                              ),
-                                              AnimatedDefaultTextStyle(
-                                                duration: animDuration,
-                                                curve:
-                                                    _kConnectionAnimationCurve,
-                                                style:
-                                                    textTheme.labelMedium
-                                                        ?.copyWith(
-                                                          color:
-                                                              effectiveStatusColor,
-                                                          fontWeight:
-                                                              FontWeight.w700,
-                                                        ) ??
-                                                    TextStyle(
-                                                      color:
-                                                          effectiveStatusColor,
-                                                      fontWeight:
-                                                          FontWeight.w700,
-                                                    ),
-                                                child: Text(
-                                                  connectButtonLabel,
-                                                  key: const Key('vpn_status'),
-                                                  style: textTheme.labelMedium
-                                                      ?.copyWith(
-                                                        color:
-                                                            effectiveStatusColor,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                ),
-                                              ),
-                                              if (showConnectivity) ...[
-                                                ExcludeSemantics(
-                                                  child: Container(
-                                                    width: 1,
-                                                    height: 12,
-                                                    color: effectiveStatusColor
-                                                        .withValues(
-                                                          alpha: 0.28,
-                                                        ),
-                                                  ),
-                                                ),
-                                                if (connectivityBadgeState ==
-                                                    ConnectivityBadgeState
-                                                        .checking)
-                                                  ExcludeSemantics(
-                                                    child: SizedBox(
-                                                      key: const Key(
-                                                        'connectivity_status_spinner',
-                                                      ),
-                                                      width: 12,
-                                                      height: 12,
-                                                      child: CircularProgressIndicator(
-                                                        key: ValueKey<int>(
-                                                          connectivityCheckRunId,
-                                                        ),
-                                                        strokeWidth: 2,
-                                                        color:
-                                                            connectivityColor,
-                                                      ),
-                                                    ),
-                                                  )
-                                                else
-                                                  ExcludeSemantics(
-                                                    child: Icon(
-                                                      connectivityIcon,
-                                                      key: const Key(
-                                                        'connectivity_status_dot',
-                                                      ),
-                                                      size: 14,
-                                                      color: connectivityColor,
-                                                    ),
-                                                  ),
-                                                Text(
-                                                  connectivityBadgeLabel,
-                                                  key: const Key(
-                                                    'connectivity_status',
-                                                  ),
-                                                  style: textTheme.labelMedium
-                                                      ?.copyWith(
-                                                        color:
-                                                            connectivityColor,
-                                                        fontWeight:
-                                                            FontWeight.w700,
-                                                      ),
-                                                ),
-                                              ],
-                                            ],
+                                            ),
                                           ),
-                                        ),
+                                        ],
                                       ),
                                     ),
                                   ),
@@ -732,16 +633,22 @@ class ConnectionPanel extends StatelessWidget {
                             );
                           },
                         ),
-                        if (showIpCheck) ...[
-                          const SizedBox(height: 10),
-                          _IpCheckCard(
-                            badgeState: ipCheckBadgeState,
+                        if (showConnectivity || showIpCheck) ...[
+                          const SizedBox(height: 12),
+                          _NetworkCheckCard(
+                            showConnectivity: showConnectivity,
+                            connectivityBadgeState: connectivityBadgeState,
+                            connectivityBadgeLabel: connectivityBadgeLabel,
+                            connectivityCheckRunId: connectivityCheckRunId,
+                            onConnectivityTap: onConnectivityTap,
+                            showIpCheck: showIpCheck,
+                            ipCheckBadgeState: ipCheckBadgeState,
                             ipv4Address: ipv4Address,
                             ipv6Address: ipv6Address,
                             ipv4Probed: ipv4Probed,
                             ipv6Probed: ipv6Probed,
-                            runId: ipCheckRunId,
-                            onTap: onIpCheckTap,
+                            ipCheckRunId: ipCheckRunId,
+                            onIpCheckTap: onIpCheckTap,
                             onCopyIp: onCopyIp,
                             colorScheme: colorScheme,
                             semanticColors: semanticColors,
@@ -763,15 +670,22 @@ class ConnectionPanel extends StatelessWidget {
   }
 }
 
-class _IpCheckCard extends StatelessWidget {
-  const _IpCheckCard({
-    required this.badgeState,
+/// Material 3 card grouping independent connectivity and IP re-check rows.
+class _NetworkCheckCard extends StatelessWidget {
+  const _NetworkCheckCard({
+    required this.showConnectivity,
+    required this.connectivityBadgeState,
+    required this.connectivityBadgeLabel,
+    required this.connectivityCheckRunId,
+    required this.onConnectivityTap,
+    required this.showIpCheck,
+    required this.ipCheckBadgeState,
     required this.ipv4Address,
     required this.ipv6Address,
     required this.ipv4Probed,
     required this.ipv6Probed,
-    required this.runId,
-    required this.onTap,
+    required this.ipCheckRunId,
+    required this.onIpCheckTap,
     required this.onCopyIp,
     required this.colorScheme,
     required this.semanticColors,
@@ -779,101 +693,164 @@ class _IpCheckCard extends StatelessWidget {
     required this.l10n,
   });
 
-  final IpCheckBadgeState badgeState;
+  final bool showConnectivity;
+  final ConnectivityBadgeState connectivityBadgeState;
+  final String connectivityBadgeLabel;
+  final int connectivityCheckRunId;
+  final VoidCallback onConnectivityTap;
+  final bool showIpCheck;
+  final IpCheckBadgeState ipCheckBadgeState;
   final String? ipv4Address;
   final String? ipv6Address;
   final bool ipv4Probed;
   final bool ipv6Probed;
-  final int runId;
-  final VoidCallback? onTap;
+  final int ipCheckRunId;
+  final VoidCallback? onIpCheckTap;
   final ValueChanged<String>? onCopyIp;
   final ColorScheme colorScheme;
   final AppSemanticColors semanticColors;
   final TextTheme textTheme;
   final AppLocalizations l10n;
 
-  @override
-  Widget build(BuildContext context) {
-    final bgColor = colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
-    final borderColor = colorScheme.outlineVariant.withValues(alpha: 0.45);
-    final Widget content = switch (badgeState) {
-      IpCheckBadgeState.idle => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ExcludeSemantics(
-            child: Icon(
-              Icons.public,
-              size: 14,
-              color: colorScheme.onSurfaceVariant,
+  Widget _buildStatusLine({
+    required Widget leading,
+    required String label,
+    required Color color,
+    Key? textKey,
+  }) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        ExcludeSemantics(child: leading),
+        const SizedBox(width: 8),
+        Flexible(
+          child: Text(
+            label,
+            key: textKey,
+            style: textTheme.labelMedium?.copyWith(
+              color: color,
+              fontWeight: FontWeight.w600,
+              fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              l10n.tapToCheckIp,
-              key: const Key('ip_check_status'),
-              style: textTheme.labelMedium?.copyWith(
-                color: colorScheme.onSurfaceVariant,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
+        ),
+      ],
+    );
+  }
+
+  Widget _buildSpinner(Key key, int runId, Color color) {
+    return SizedBox(
+      key: key,
+      width: 14,
+      height: 14,
+      child: CircularProgressIndicator(
+        key: ValueKey<int>(runId),
+        strokeWidth: 2,
+        color: color,
       ),
-      IpCheckBadgeState.checking => Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ExcludeSemantics(
-            child: SizedBox(
-              key: const Key('ip_check_spinner'),
-              width: 12,
-              height: 12,
-              child: CircularProgressIndicator(
-                key: ValueKey<int>(runId),
-                strokeWidth: 2,
-                color: semanticColors.connecting,
+    );
+  }
+
+  Widget _buildConnectivityRow() {
+    final connectivityColor = switch (connectivityBadgeState) {
+      ConnectivityBadgeState.idle => colorScheme.onSurfaceVariant,
+      ConnectivityBadgeState.checking => semanticColors.connecting,
+      ConnectivityBadgeState.success => semanticColors.connected,
+      ConnectivityBadgeState.failure => semanticColors.disconnect,
+    };
+    final connectivityIcon = switch (connectivityBadgeState) {
+      ConnectivityBadgeState.success => Icons.check_circle_outline_rounded,
+      ConnectivityBadgeState.failure => Icons.error_outline_rounded,
+      ConnectivityBadgeState.idle ||
+      ConnectivityBadgeState.checking => Icons.network_check_rounded,
+    };
+    final leading = connectivityBadgeState == ConnectivityBadgeState.checking
+        ? _buildSpinner(
+            const Key('connectivity_status_spinner'),
+            connectivityCheckRunId,
+            connectivityColor,
+          )
+        : Icon(
+            connectivityIcon,
+            key: const Key('connectivity_status_dot'),
+            size: 16,
+            color: connectivityColor,
+          );
+
+    return MergeSemantics(
+      child: Semantics(
+        liveRegion: true,
+        button: true,
+        hint: l10n.checkConnectivityAction,
+        child: InkWell(
+          key: const Key('connectivity_check_row'),
+          onTap: onConnectivityTap,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: _buildStatusLine(
+                      leading: leading,
+                      label: connectivityBadgeLabel,
+                      color: connectivityColor,
+                      textKey: const Key('connectivity_status'),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  ExcludeSemantics(
+                    child: Icon(
+                      Icons.refresh_rounded,
+                      size: 18,
+                      color: colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                ],
               ),
             ),
           ),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              l10n.checkingIp,
-              key: const Key('ip_check_status'),
-              style: textTheme.labelMedium?.copyWith(
-                color: semanticColors.connecting,
-                fontWeight: FontWeight.w600,
-              ),
-            ),
-          ),
-        ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildIpContent() {
+    return switch (ipCheckBadgeState) {
+      IpCheckBadgeState.idle => _buildStatusLine(
+        leading: Icon(
+          Icons.public,
+          size: 16,
+          color: colorScheme.onSurfaceVariant,
+        ),
+        label: l10n.tapToCheckIp,
+        color: colorScheme.onSurfaceVariant,
+        textKey: const Key('ip_check_status'),
+      ),
+      IpCheckBadgeState.checking => _buildStatusLine(
+        leading: _buildSpinner(
+          const Key('ip_check_spinner'),
+          ipCheckRunId,
+          semanticColors.connecting,
+        ),
+        label: l10n.checkingIp,
+        color: semanticColors.connecting,
+        textKey: const Key('ip_check_status'),
       ),
       IpCheckBadgeState.success || IpCheckBadgeState.failure => () {
         final showV4 = ipv4Probed;
         final showV6 = ipv6Probed;
         if (!showV4 && !showV6) {
-          return Row(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              ExcludeSemantics(
-                child: Icon(
-                  Icons.public_off,
-                  size: 14,
-                  color: semanticColors.disconnect,
-                ),
-              ),
-              const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  l10n.ipUnavailable,
-                  key: const Key('ip_check_status'),
-                  style: textTheme.labelMedium?.copyWith(
-                    color: semanticColors.disconnect,
-                    fontWeight: FontWeight.w600,
-                  ),
-                ),
-              ),
-            ],
+          return _buildStatusLine(
+            leading: Icon(
+              Icons.public_off,
+              size: 16,
+              color: semanticColors.disconnect,
+            ),
+            label: l10n.ipUnavailable,
+            color: semanticColors.disconnect,
+            textKey: const Key('ip_check_status'),
           );
         }
         return Column(
@@ -905,44 +882,99 @@ class _IpCheckCard extends StatelessWidget {
         );
       }(),
     };
+  }
 
+  Widget _buildIpRow() {
     final ipsToCopy = <String>[
       if (ipv4Address != null && ipv4Address!.isNotEmpty) ipv4Address!,
       if (ipv6Address != null && ipv6Address!.isNotEmpty) ipv6Address!,
     ].join(', ');
+    final canCopy = ipsToCopy.isNotEmpty && onCopyIp != null;
 
-    return MergeSemantics(
-      child: Semantics(
-        liveRegion: true,
-        button: onTap != null,
-        hint: onTap != null ? l10n.checkIpAction : null,
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 320, minHeight: 48),
-          child: Material(
-            key: const Key('ip_check_card'),
-            color: bgColor,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(color: borderColor),
-            ),
-            child: InkWell(
-              onTap: onTap,
-              onLongPress: ipsToCopy.isNotEmpty && onCopyIp != null
-                  ? () => onCopyIp!(ipsToCopy)
-                  : null,
-              borderRadius: BorderRadius.circular(14),
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 10,
+    return Row(
+      children: [
+        Expanded(
+          child: MergeSemantics(
+            child: Semantics(
+              liveRegion: true,
+              button: onIpCheckTap != null,
+              hint: onIpCheckTap != null ? l10n.checkIpAction : null,
+              child: InkWell(
+                key: const Key('ip_check_card'),
+                onTap: onIpCheckTap,
+                onLongPress: canCopy ? () => onCopyIp!(ipsToCopy) : null,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
+                    padding: EdgeInsetsDirectional.fromSTEB(
+                      14,
+                      10,
+                      canCopy ? 8 : 14,
+                      10,
+                    ),
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: _buildIpContent(),
+                    ),
                   ),
-                  child: Center(widthFactor: 1, child: content),
                 ),
               ),
             ),
           ),
+        ),
+        if (canCopy) ...[
+          Container(
+            width: 1,
+            height: 24,
+            color: colorScheme.outlineVariant.withValues(alpha: 0.5),
+          ),
+          IconButton(
+            key: const Key('ip_check_copy_button'),
+            onPressed: () => onCopyIp!(ipsToCopy),
+            tooltip: l10n.copyIpAddress,
+            icon: Icon(
+              Icons.copy_rounded,
+              size: 18,
+              color: colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ] else if (onIpCheckTap != null)
+          ExcludeSemantics(
+            child: Padding(
+              padding: const EdgeInsetsDirectional.only(end: 14),
+              child: Icon(
+                Icons.refresh_rounded,
+                size: 18,
+                color: colorScheme.onSurfaceVariant,
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final borderColor = colorScheme.outlineVariant.withValues(alpha: 0.65);
+    return ConstrainedBox(
+      constraints: const BoxConstraints(maxWidth: 336),
+      child: Material(
+        key: const Key('network_check_card'),
+        color: colorScheme.surfaceContainerLow,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(16),
+          side: BorderSide(color: borderColor),
+        ),
+        clipBehavior: Clip.antiAlias,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (showConnectivity) _buildConnectivityRow(),
+            if (showConnectivity && showIpCheck)
+              Divider(height: 1, thickness: 1, color: borderColor),
+            if (showIpCheck) _buildIpRow(),
+          ],
         ),
       ),
     );
