@@ -44,7 +44,9 @@ class ProfileEditorSheet extends StatelessWidget {
       showDragHandle: true,
       useRootNavigator: true,
       useSafeArea: true,
-      sheetAnimationStyle: _kSheetAnimationStyle,
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : _kSheetAnimationStyle,
       backgroundColor: sheetColor,
       builder: (ctx) => ProfileEditorSheet(
         profileId: profileId,
@@ -193,6 +195,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   }) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
       onHorizontalDragStart: focusNode.hasFocus ? null : (_) {},
       onHorizontalDragUpdate: focusNode.hasFocus ? null : (_) {},
       onHorizontalDragEnd: focusNode.hasFocus ? null : (_) {},
@@ -202,11 +205,14 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
 
   Widget _sectionHeader(BuildContext context, String text) {
     final theme = Theme.of(context);
-    return Text(
-      text,
-      style: theme.textTheme.labelLarge?.copyWith(
-        color: theme.colorScheme.primary,
-        fontWeight: FontWeight.w600,
+    return Semantics(
+      header: true,
+      child: Text(
+        text,
+        style: theme.textTheme.labelLarge?.copyWith(
+          color: theme.colorScheme.primary,
+          fontWeight: FontWeight.w600,
+        ),
       ),
     );
   }
@@ -324,6 +330,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   }
 
   Widget _dnsRow({
+    required BuildContext context,
     required TextEditingController controller,
     required FocusNode focusNode,
     required DnsProtocol protocol,
@@ -334,64 +341,80 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required ValueChanged<String> onChanged,
     required ValueChanged<DnsProtocol?> onProtocolChanged,
   }) {
+    final t = AppL10n.of(context);
+    final stackVertically = MediaQuery.textScalerOf(context).scale(14) > 20;
+    final hostField = _guardTextFieldFromTabSwipe(
+      focusNode: focusNode,
+      child: TextField(
+        key: ValueKey('dns_input_$label'),
+        controller: controller,
+        focusNode: focusNode,
+        enabled: !dnsAutomatic,
+        keyboardType: TextInputType.text,
+        onChanged: onChanged,
+        decoration: InputDecoration(
+          labelText: label,
+          hintText: hint,
+          floatingLabelBehavior: FloatingLabelBehavior.always,
+          errorText: errorText,
+          errorMaxLines: 2,
+        ),
+      ),
+    );
+    final protocolDropdown = Semantics(
+      label: t.dnsProtocolLabel(label),
+      child: InputDecorator(
+        key: ValueKey('dns_protocol_$label'),
+        isEmpty: false,
+        decoration: InputDecoration(
+          enabled: !dnsAutomatic,
+          labelText: stackVertically ? t.dnsProtocolLabel(label) : null,
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 12,
+            vertical: 2,
+          ),
+        ),
+        child: DropdownButtonHideUnderline(
+          child: DropdownButton<DnsProtocol>(
+            value: protocol,
+            isExpanded: true,
+            alignment: AlignmentDirectional.centerStart,
+            borderRadius: BorderRadius.circular(12),
+            onChanged: dnsAutomatic ? null : onProtocolChanged,
+            items: DnsProtocol.orderedValues
+                .map(
+                  (value) => DropdownMenuItem<DnsProtocol>(
+                    value: value,
+                    child: Align(
+                      alignment: AlignmentDirectional.centerStart,
+                      child: Text(
+                        value.shortLabel,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ),
+                )
+                .toList(growable: false),
+          ),
+        ),
+      ),
+    );
+
+    if (stackVertically) {
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [hostField, const SizedBox(height: 10), protocolDropdown],
+      );
+    }
+
     return Row(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Expanded(
-          child: _guardTextFieldFromTabSwipe(
-            focusNode: focusNode,
-            child: TextField(
-              key: ValueKey('dns_input_$label'),
-              controller: controller,
-              focusNode: focusNode,
-              enabled: !dnsAutomatic,
-              keyboardType: TextInputType.text,
-              onChanged: onChanged,
-              decoration: InputDecoration(
-                labelText: label,
-                hintText: hint,
-                floatingLabelBehavior: FloatingLabelBehavior.always,
-                errorText: errorText,
-                errorMaxLines: 2,
-              ),
-            ),
-          ),
-        ),
+        Expanded(child: hostField),
         const SizedBox(width: 12),
-        SizedBox(
-          width: 118,
-          child: InputDecorator(
-            key: ValueKey('dns_protocol_$label'),
-            isEmpty: false,
-            decoration: InputDecoration(
-              enabled: !dnsAutomatic,
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 12,
-                vertical: 2,
-              ),
-            ),
-            child: DropdownButtonHideUnderline(
-              child: DropdownButton<DnsProtocol>(
-                value: protocol,
-                isExpanded: true,
-                alignment: Alignment.centerLeft,
-                borderRadius: BorderRadius.circular(12),
-                onChanged: dnsAutomatic ? null : onProtocolChanged,
-                items: DnsProtocol.orderedValues
-                    .map(
-                      (value) => DropdownMenuItem<DnsProtocol>(
-                        value: value,
-                        child: FittedBox(
-                          fit: BoxFit.scaleDown,
-                          alignment: Alignment.centerLeft,
-                          child: Text(value.shortLabel),
-                        ),
-                      ),
-                    )
-                    .toList(growable: false),
-              ),
-            ),
-          ),
+        ConstrainedBox(
+          constraints: const BoxConstraints(minWidth: 118, maxWidth: 148),
+          child: IntrinsicWidth(child: protocolDropdown),
         ),
       ],
     );
@@ -416,6 +439,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         ),
         const SizedBox(height: 12),
         _dnsRow(
+          context: context,
           controller: _dns1Controller,
           focusNode: _dns1FocusNode,
           protocol: state.dns1Protocol,
@@ -432,6 +456,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         ),
         const SizedBox(height: 14),
         _dnsRow(
+          context: context,
           controller: _dns2Controller,
           focusNode: _dns2FocusNode,
           protocol: state.dns2Protocol,
@@ -485,16 +510,22 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required String label,
     required bool hasError,
     required Color errorColor,
+    required Color onErrorColor,
+    required AppLocalizations t,
   }) {
     return Tab(
       key: key,
       icon: Badge(
-        smallSize: 7,
         backgroundColor: errorColor,
+        textColor: onErrorColor,
         isLabelVisible: hasError,
+        label: hasError ? const ExcludeSemantics(child: Text('!')) : null,
         child: Icon(icon),
       ),
-      text: label,
+      child: Text(
+        label,
+        semanticsLabel: hasError ? t.tabHasErrors(label) : label,
+      ),
     );
   }
 
@@ -511,6 +542,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     }
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
       onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
       child: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
@@ -981,7 +1013,9 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
             state.mtuErrorText != null;
 
         return AnimatedPadding(
-          duration: const Duration(milliseconds: 180),
+          duration: MediaQuery.disableAnimationsOf(context)
+              ? Duration.zero
+              : const Duration(milliseconds: 180),
           curve: Curves.easeOutCubic,
           padding: EdgeInsets.only(bottom: keyboard),
           child: SizedBox(
@@ -995,6 +1029,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 surfaceTintColor: Colors.transparent,
                 title: Text(t.profileDetails),
                 leading: IconButton(
+                  tooltip: t.close,
                   icon: const Icon(Icons.close),
                   onPressed: widget.onClose,
                 ),
@@ -1010,7 +1045,12 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 ],
               ),
               body: state.loading
-                  ? const Center(child: CircularProgressIndicator())
+                  ? Center(
+                      child: Semantics(
+                        label: t.loading,
+                        child: const CircularProgressIndicator(),
+                      ),
+                    )
                   : Column(
                       children: [
                         TabBar(
@@ -1025,6 +1065,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                               label: t.general,
                               hasError: generalHasError,
                               errorColor: theme.colorScheme.error,
+                              onErrorColor: theme.colorScheme.onError,
+                              t: t,
                             ),
                             _buildTab(
                               key: const Key('profile_editor_tab_security'),
@@ -1032,6 +1074,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                               label: t.security,
                               hasError: securityHasError,
                               errorColor: theme.colorScheme.error,
+                              onErrorColor: theme.colorScheme.onError,
+                              t: t,
                             ),
                             _buildTab(
                               key: const Key('profile_editor_tab_network'),
@@ -1039,6 +1083,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                               label: t.network,
                               hasError: networkHasError,
                               errorColor: theme.colorScheme.error,
+                              onErrorColor: theme.colorScheme.onError,
+                              t: t,
                             ),
                           ],
                         ),

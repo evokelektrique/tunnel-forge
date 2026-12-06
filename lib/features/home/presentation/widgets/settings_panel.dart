@@ -530,26 +530,51 @@ class _SettingsPanelState extends State<SettingsPanel>
         ),
       );
     }
+    final useStackedBatteryAction =
+        widget.batteryOptimizationStatus.canRequestExemption &&
+        MediaQuery.textScalerOf(context).scale(14) > 18;
+    final batteryActionButton =
+        widget.batteryOptimizationStatus.canRequestExemption
+        ? FilledButton.tonalIcon(
+            key: const Key('battery_optimization_request_button'),
+            onPressed: widget.batteryOptimizationBusy
+                ? null
+                : widget.onRequestBatteryOptimization,
+            icon: const Icon(Icons.shield_outlined),
+            label: Text(t.allowBackgroundVpn),
+          )
+        : null;
     children.add(
-      ListTile(
-        key: const Key('battery_optimization_card'),
-        contentPadding: _kCardTilePadding,
-        title: _cardTitle(t.batteryOptimization),
-        subtitle: _cardText(
-          _batteryOptimizationSubtitle(t),
-          color: _batteryOptimizationColor(),
-        ),
-        trailing: widget.batteryOptimizationStatus.canRequestExemption
-            ? FilledButton.tonalIcon(
-                key: const Key('battery_optimization_request_button'),
-                onPressed: widget.batteryOptimizationBusy
-                    ? null
-                    : widget.onRequestBatteryOptimization,
-                icon: const Icon(Icons.shield_outlined),
-                label: Text(t.allowBackgroundVpn),
-              )
-            : null,
-      ),
+      useStackedBatteryAction
+          ? Padding(
+              key: const Key('battery_optimization_card'),
+              padding: _kCardTilePadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  _cardTitle(t.batteryOptimization),
+                  _cardText(
+                    _batteryOptimizationSubtitle(t),
+                    color: _batteryOptimizationColor(),
+                  ),
+                  const SizedBox(height: 12),
+                  Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: batteryActionButton!,
+                  ),
+                ],
+              ),
+            )
+          : ListTile(
+              key: const Key('battery_optimization_card'),
+              contentPadding: _kCardTilePadding,
+              title: _cardTitle(t.batteryOptimization),
+              subtitle: _cardText(
+                _batteryOptimizationSubtitle(t),
+                color: _batteryOptimizationColor(),
+              ),
+              trailing: batteryActionButton,
+            ),
     );
     return _buildTabList(items: children);
   }
@@ -601,7 +626,7 @@ class _SettingsPanelState extends State<SettingsPanel>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              _cardTitle(t.splitTunneling),
+              _sectionHeading(t.splitTunneling),
               const SizedBox(height: 8),
               SwitchListTile(
                 key: const Key('split_tunnel_enabled_switch'),
@@ -624,7 +649,7 @@ class _SettingsPanelState extends State<SettingsPanel>
               ),
               if (splitTunnelSettings.enabled) ...[
                 const SizedBox(height: 8),
-                _cardTitle(t.mode),
+                _sectionHeading(t.mode),
                 _cardText(
                   isInclusive ? t.inclusiveDescription : t.exclusiveDescription,
                   color: widget.colorScheme.onSurfaceVariant,
@@ -690,7 +715,7 @@ class _SettingsPanelState extends State<SettingsPanel>
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            _cardTitle(t.localProxy),
+            _sectionHeading(t.localProxy),
             const SizedBox(height: 12),
             _buildProxyPortField(
               key: const Key('proxy_http_port_field'),
@@ -769,6 +794,9 @@ class _SettingsPanelState extends State<SettingsPanel>
                   decoration: InputDecoration(
                     labelText: t.proxyAuthPassword,
                     suffixIcon: IconButton(
+                      tooltip: _obscureProxyPassword
+                          ? t.showPassword
+                          : t.hidePassword,
                       icon: Icon(
                         _obscureProxyPassword
                             ? Icons.visibility
@@ -786,14 +814,17 @@ class _SettingsPanelState extends State<SettingsPanel>
               ),
               if (!widget.proxySettings.hasCompleteAuthCredentials) ...[
                 const SizedBox(height: 8),
-                _cardText(
-                  t.proxyAuthCredentialsRequired,
-                  color: widget.colorScheme.error,
+                Semantics(
+                  liveRegion: true,
+                  child: _cardText(
+                    t.proxyAuthCredentialsRequired,
+                    color: widget.colorScheme.error,
+                  ),
                 ),
               ],
             ],
             const SizedBox(height: 12),
-            _cardTitle(t.proxyEndpoints),
+            _sectionHeading(t.proxyEndpoints),
             const SizedBox(height: 8),
             _cardText(
               [
@@ -1107,21 +1138,24 @@ class _SettingsPanelState extends State<SettingsPanel>
                   onPressed: widget.onDebugUpdateTest,
                   style: OutlinedButton.styleFrom(
                     shape: const StadiumBorder(),
-                    minimumSize: const Size.fromHeight(44),
+                    minimumSize: const Size.fromHeight(48),
                   ),
                   icon: const Icon(Icons.bug_report_outlined),
                   label: const Text('UPDATE TEST'),
                 ),
               ],
               const SizedBox(height: 10),
-              Text(
-                _updateStatusText(t),
-                key: const Key('settings_update_status_text'),
-                textAlign: TextAlign.center,
-                style: widget.textTheme.bodySmall?.copyWith(
-                  color: widget.appUpdateStatus == AppUpdateStatus.error
-                      ? widget.colorScheme.error
-                      : widget.colorScheme.onSurfaceVariant,
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  _updateStatusText(t),
+                  key: const Key('settings_update_status_text'),
+                  textAlign: TextAlign.center,
+                  style: widget.textTheme.bodySmall?.copyWith(
+                    color: widget.appUpdateStatus == AppUpdateStatus.error
+                        ? widget.colorScheme.error
+                        : widget.colorScheme.onSurfaceVariant,
+                  ),
                 ),
               ),
             ],
@@ -1157,6 +1191,7 @@ class _SettingsPanelState extends State<SettingsPanel>
     }
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
       onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
       child: ListView(
         padding: const EdgeInsets.only(top: 4, bottom: 24),
@@ -1173,11 +1208,16 @@ class _SettingsPanelState extends State<SettingsPanel>
   }) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
+      excludeFromSemantics: true,
       onHorizontalDragStart: focusNode.hasFocus ? null : (_) {},
       onHorizontalDragUpdate: focusNode.hasFocus ? null : (_) {},
       onHorizontalDragEnd: focusNode.hasFocus ? null : (_) {},
       child: child,
     );
+  }
+
+  Widget _sectionHeading(String text) {
+    return Semantics(header: true, child: _cardTitle(text));
   }
 
   Widget _cardTitle(String text) {
@@ -1712,12 +1752,14 @@ class _SegmentedPill<T> extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final enabled = onChanged != null;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final duration = disableAnimations ? Duration.zero : _kTransitionDuration;
     final trackColor = enabled
         ? colorScheme.surfaceContainerHighest
         : colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
     final borderColor = enabled
-        ? colorScheme.outlineVariant
-        : colorScheme.outlineVariant.withValues(alpha: 0.55);
+        ? colorScheme.outline
+        : colorScheme.outline.withValues(alpha: 0.55);
     final thumbColor = enabled
         ? colorScheme.primary
         : colorScheme.onSurface.withValues(alpha: 0.12);
@@ -1740,13 +1782,13 @@ class _SegmentedPill<T> extends StatelessWidget {
             Positioned.fill(
               child: AnimatedAlign(
                 alignment: alignment,
-                duration: _kTransitionDuration,
+                duration: duration,
                 curve: Curves.easeOutCubic,
                 child: FractionallySizedBox(
                   widthFactor: 0.5,
                   heightFactor: 1,
                   child: AnimatedContainer(
-                    duration: _kTransitionDuration,
+                    duration: duration,
                     curve: Curves.easeOutCubic,
                     decoration: BoxDecoration(
                       color: thumbColor,
@@ -1758,8 +1800,20 @@ class _SegmentedPill<T> extends StatelessWidget {
             ),
             Row(
               children: [
-                Expanded(child: _buildHalf(first, enabled: enabled)),
-                Expanded(child: _buildHalf(second, enabled: enabled)),
+                Expanded(
+                  child: _buildHalf(
+                    first,
+                    enabled: enabled,
+                    duration: duration,
+                  ),
+                ),
+                Expanded(
+                  child: _buildHalf(
+                    second,
+                    enabled: enabled,
+                    duration: duration,
+                  ),
+                ),
               ],
             ),
           ],
@@ -1768,7 +1822,11 @@ class _SegmentedPill<T> extends StatelessWidget {
     );
   }
 
-  Widget _buildHalf(_SegmentedPillOption<T> option, {required bool enabled}) {
+  Widget _buildHalf(
+    _SegmentedPillOption<T> option, {
+    required bool enabled,
+    required Duration duration,
+  }) {
     final isSelected = selected == option.value;
     final foregroundColor = enabled
         ? (isSelected ? colorScheme.onPrimary : colorScheme.onSurfaceVariant)
@@ -1780,6 +1838,7 @@ class _SegmentedPill<T> extends StatelessWidget {
       button: true,
       selected: isSelected,
       enabled: enabled,
+      inMutuallyExclusiveGroup: true,
       child: Material(
         type: MaterialType.transparency,
         child: InkWell(
@@ -1793,13 +1852,13 @@ class _SegmentedPill<T> extends StatelessWidget {
               : null,
           borderRadius: BorderRadius.circular(999),
           child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 40),
+            constraints: const BoxConstraints(minHeight: 48),
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
               child: Center(
                 child: TweenAnimationBuilder<Color?>(
                   tween: ColorTween(end: foregroundColor),
-                  duration: _kTransitionDuration,
+                  duration: duration,
                   curve: Curves.easeOutCubic,
                   builder: (context, animatedColor, _) {
                     final effectiveColor = animatedColor ?? foregroundColor;
@@ -1814,8 +1873,9 @@ class _SegmentedPill<T> extends StatelessWidget {
                         Flexible(
                           child: Text(
                             option.label,
-                            maxLines: 1,
-                            softWrap: false,
+                            maxLines: 2,
+                            softWrap: true,
+                            textAlign: TextAlign.center,
                             overflow: TextOverflow.ellipsis,
                             style: textTheme.labelLarge?.copyWith(
                               color: effectiveColor,

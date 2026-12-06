@@ -23,6 +23,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
 import android.util.Log
+import android.view.accessibility.AccessibilityManager
 import androidx.core.content.IntentCompat
 import androidx.core.graphics.createBitmap
 import androidx.core.graphics.scale
@@ -335,6 +336,12 @@ class MainActivity : FlutterActivity() {
                         mainHandler.post { result.success(detected) }
                     }
                 }
+                AppInfoContract.GET_RECOMMENDED_TIMEOUT_MILLIS -> {
+                    val args = call.arguments as? Map<*, *>
+                    val originalMs = (args?.get(AppInfoContract.ARG_ORIGINAL_TIMEOUT_MS) as? Number)?.toInt() ?: 3000
+                    val hasControls = args?.get(AppInfoContract.ARG_HAS_CONTROLS) == true
+                    result.success(resolveRecommendedTimeoutMillis(originalMs, hasControls))
+                }
                 else -> result.notImplemented()
             }
         }
@@ -587,6 +594,17 @@ class MainActivity : FlutterActivity() {
             AppInfoContract.ARG_VERSION_NAME to versionName,
             AppInfoContract.ARG_BUILD_NUMBER to buildNumber,
         )
+    }
+
+    private fun resolveRecommendedTimeoutMillis(originalMs: Int, hasControls: Boolean): Int {
+        val safeOriginal = originalMs.coerceAtLeast(0)
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return safeOriginal
+        val am = getSystemService(AccessibilityManager::class.java) ?: return safeOriginal
+        var flags = AccessibilityManager.FLAG_CONTENT_TEXT
+        if (hasControls) {
+            flags = flags or AccessibilityManager.FLAG_CONTENT_CONTROLS
+        }
+        return am.getRecommendedTimeoutMillis(safeOriginal, flags).coerceAtLeast(safeOriginal)
     }
 
     override fun onPause() {

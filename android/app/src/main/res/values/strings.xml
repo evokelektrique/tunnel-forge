@@ -21,6 +21,7 @@
     <string name="proxy_notification_title">TunnelForge proxy</string>
     <string name="qs_tile_label" translatable="false">TunnelForge</string>
     <string name="qs_tile_no_profile" translatable="false">No profile selected</string>
+    <string name="qs_tile_disconnected" translatable="false">Disconnected</string>
     <string name="qs_tile_connected" translatable="false">Connected</string>
     <string name="qs_tile_connecting" translatable="false">Connecting…</string>
     <string name="qs_tile_waiting_network" translatable="false">Waiting for network</string>

@@ -84,7 +84,9 @@ class SubscriptionUpdateDialog extends StatelessWidget {
       key: const Key('subscription_update_dialog'),
       title: Text(titleText),
       content: single != null
-          ? _buildSummaryBody(context, single, showNameHeading: false)
+          ? SingleChildScrollView(
+              child: _buildSummaryBody(context, single, showNameHeading: false),
+            )
           : SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,

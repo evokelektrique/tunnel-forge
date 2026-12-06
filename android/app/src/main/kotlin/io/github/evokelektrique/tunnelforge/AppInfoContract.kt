@@ -7,7 +7,10 @@ object AppInfoContract {
     const val SET_THEME_MODE = "setThemeMode"
     const val SET_APP_LOCALE = "setAppLocale"
     const val IS_ROOT_DETECTED = "isRootDetected"
+    const val GET_RECOMMENDED_TIMEOUT_MILLIS = "getRecommendedTimeoutMillis"
 
     const val ARG_VERSION_NAME = "versionName"
     const val ARG_BUILD_NUMBER = "buildNumber"
+    const val ARG_ORIGINAL_TIMEOUT_MS = "originalTimeoutMs"
+    const val ARG_HAS_CONTROLS = "hasControls"
 }

@@ -47,4 +47,27 @@ class AppInfoBridge {
       return false;
     }
   }
+
+  Future<int?> getRecommendedTimeoutMillis(
+    int originalTimeoutMs, {
+    bool hasControls = false,
+  }) async {
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.android) {
+      return null;
+    }
+    try {
+      final result = await _channel.invokeMethod<Object?>(
+        AppInfoContract.getRecommendedTimeoutMillis,
+        <String, Object>{
+          AppInfoContract.argOriginalTimeoutMs: originalTimeoutMs,
+          AppInfoContract.argHasControls: hasControls,
+        },
+      );
+      return result is num ? result.toInt() : null;
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
 }

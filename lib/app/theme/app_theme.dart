@@ -10,11 +10,11 @@ abstract final class AppPalette {
   static const Color lightOnSecondary = Colors.white;
   static const Color lightSecondaryContainer = Color(0xFFDDEEE4);
   static const Color lightOnSecondaryContainer = Color(0xFF163323);
-  static const Color lightTertiary = Color(0xFF16A34A);
+  static const Color lightTertiary = Color(0xFF0E6F31);
   static const Color lightOnTertiary = Colors.white;
   static const Color lightTertiaryContainer = Color(0xFFD9F4E6);
   static const Color lightOnTertiaryContainer = Color(0xFF0E3525);
-  static const Color lightError = Color(0xFFFF6961);
+  static const Color lightError = Color(0xFFB71C1C);
   static const Color lightOnError = Colors.white;
   static const Color lightSurface = Color(0xFFF6F7F8);
   static const Color lightSurfaceDim = Color(0xFFF0F2F4);
@@ -26,8 +26,8 @@ abstract final class AppPalette {
   static const Color lightSurfaceContainerHighest = Color(0xFFE7EAEC);
   static const Color lightOnSurface = Color(0xFF12161B);
   static const Color lightOnSurfaceVariant = Color(0xFF5D6976);
-  static const Color lightOutline = Color(0xFFC7CED6);
-  static const Color lightOutlineVariant = Color(0xFFE1E6EB);
+  static const Color lightOutline = Color(0xFF707A86);
+  static const Color lightOutlineVariant = Color(0xFFD3D9E0);
   static const Color darkPrimary = Color(0xFFECEFF2);
   static const Color darkOnPrimary = Color(0xFF12161B);
   static const Color darkPrimaryContainer = Color(0xFF222A32);
@@ -40,8 +40,8 @@ abstract final class AppPalette {
   static const Color darkOnTertiary = Color(0xFF0B2418);
   static const Color darkTertiaryContainer = Color(0xFF173225);
   static const Color darkOnTertiaryContainer = Color(0xFFC9F2DA);
-  static const Color darkError = Color(0xFFFF6961);
-  static const Color darkOnError = Color(0xFF5C120C);
+  static const Color darkError = Color(0xFFFF7A73);
+  static const Color darkOnError = Color(0xFF3D0705);
   static const Color darkSurface = Color(0xFF0E1114);
   static const Color darkSurfaceDim = Color(0xFF0A0D10);
   static const Color darkSurfaceBright = Color(0xFF191E24);
@@ -52,7 +52,7 @@ abstract final class AppPalette {
   static const Color darkSurfaceContainerHighest = Color(0xFF222A32);
   static const Color darkOnSurface = Color(0xFFF3F5F7);
   static const Color darkOnSurfaceVariant = Color(0xFFA6B0BA);
-  static const Color darkOutline = Color(0xFF3B4550);
+  static const Color darkOutline = Color(0xFF7A8694);
   static const Color darkOutlineVariant = Color(0xFF2A323A);
 }
 
@@ -88,7 +88,7 @@ class AppSemanticColors extends ThemeExtension<AppSemanticColors> {
         onConnectIdle: AppPalette.lightOnPrimary,
         connected: AppPalette.lightTertiary,
         onConnected: AppPalette.lightOnTertiary,
-        connecting: const Color(0xFFB87503),
+        connecting: const Color(0xFF854F00),
         onConnecting: Colors.white,
         disconnect: AppPalette.lightError,
         onDisconnect: AppPalette.lightOnError,
@@ -108,6 +108,34 @@ class AppSemanticColors extends ThemeExtension<AppSemanticColors> {
         onDisconnect: AppPalette.darkOnError,
         info: AppPalette.darkSecondary,
         onInfo: AppPalette.darkOnSecondary,
+      );
+
+  const AppSemanticColors.highContrastLight()
+    : this(
+        connectIdle: Colors.black,
+        onConnectIdle: Colors.white,
+        connected: const Color(0xFF0B5D27),
+        onConnected: Colors.white,
+        connecting: const Color(0xFF6E4100),
+        onConnecting: Colors.white,
+        disconnect: const Color(0xFF9E1616),
+        onDisconnect: Colors.white,
+        info: const Color(0xFF144D33),
+        onInfo: Colors.white,
+      );
+
+  const AppSemanticColors.highContrastDark()
+    : this(
+        connectIdle: Colors.white,
+        onConnectIdle: Colors.black,
+        connected: const Color(0xFF7EE8A8),
+        onConnected: Colors.black,
+        connecting: const Color(0xFFFFD275),
+        onConnecting: Colors.black,
+        disconnect: const Color(0xFFFF8A80),
+        onDisconnect: Colors.black,
+        info: const Color(0xFFBDF2D0),
+        onInfo: Colors.black,
       );
 
   static AppSemanticColors fallback(Brightness brightness) =>
@@ -169,7 +197,11 @@ class AppSemanticColors extends ThemeExtension<AppSemanticColors> {
 const Color _kSeedColor = AppPalette.lightPrimary;
 
 /// Shared light/dark [ThemeData] for [MaterialApp] (Material 3, neutral base).
-ThemeData appTheme(Brightness brightness, {String fontFamily = 'Estedad'}) {
+ThemeData appTheme(
+  Brightness brightness, {
+  String fontFamily = 'Estedad',
+  bool highContrast = false,
+}) {
   final baseTheme = ThemeData(
     brightness: brightness,
     fontFamily: fontFamily,
@@ -181,7 +213,7 @@ ThemeData appTheme(Brightness brightness, {String fontFamily = 'Estedad'}) {
     brightness: brightness,
     dynamicSchemeVariant: DynamicSchemeVariant.neutral,
   );
-  final scheme = brightness == Brightness.light
+  final baseScheme = brightness == Brightness.light
       ? seedScheme.copyWith(
           primary: AppPalette.lightPrimary,
           onPrimary: AppPalette.lightOnPrimary,
@@ -240,20 +272,85 @@ ThemeData appTheme(Brightness brightness, {String fontFamily = 'Estedad'}) {
           outlineVariant: AppPalette.darkOutlineVariant,
           shadow: Colors.black.withValues(alpha: 0.34),
         );
+  final scheme = !highContrast
+      ? baseScheme
+      : (brightness == Brightness.light
+            ? baseScheme.copyWith(
+                primary: Colors.black,
+                onPrimary: Colors.white,
+                primaryContainer: const Color(0xFFE3E7EC),
+                onPrimaryContainer: Colors.black,
+                secondary: const Color(0xFF144D33),
+                onSecondary: Colors.white,
+                secondaryContainer: const Color(0xFFCDEBD9),
+                onSecondaryContainer: Colors.black,
+                tertiary: const Color(0xFF0B5D27),
+                onTertiary: Colors.white,
+                tertiaryContainer: const Color(0xFFC9EED7),
+                onTertiaryContainer: Colors.black,
+                error: const Color(0xFF9E1616),
+                onError: Colors.white,
+                surface: Colors.white,
+                surfaceDim: const Color(0xFFF3F5F7),
+                surfaceBright: Colors.white,
+                surfaceContainerLowest: Colors.white,
+                surfaceContainerLow: const Color(0xFFFAFBFD),
+                surfaceContainer: Colors.white,
+                surfaceContainerHigh: const Color(0xFFF1F3F6),
+                surfaceContainerHighest: const Color(0xFFE3E7EC),
+                onSurface: Colors.black,
+                onSurfaceVariant: const Color(0xFF2B333C),
+                outline: const Color(0xFF1B1F24),
+                outlineVariant: const Color(0xFF4A535E),
+              )
+            : baseScheme.copyWith(
+                primary: Colors.white,
+                onPrimary: Colors.black,
+                primaryContainer: const Color(0xFF1F262E),
+                onPrimaryContainer: Colors.white,
+                secondary: const Color(0xFFBDF2D0),
+                onSecondary: Colors.black,
+                secondaryContainer: const Color(0xFF173828),
+                onSecondaryContainer: Colors.white,
+                tertiary: const Color(0xFF7EE8A8),
+                onTertiary: Colors.black,
+                tertiaryContainer: const Color(0xFF133824),
+                onTertiaryContainer: Colors.white,
+                error: const Color(0xFFFF8A80),
+                onError: Colors.black,
+                surface: Colors.black,
+                surfaceDim: Colors.black,
+                surfaceBright: const Color(0xFF191F26),
+                surfaceContainerLowest: Colors.black,
+                surfaceContainerLow: const Color(0xFF0A0D10),
+                surfaceContainer: const Color(0xFF0E1216),
+                surfaceContainerHigh: const Color(0xFF161C22),
+                surfaceContainerHighest: const Color(0xFF1F2730),
+                onSurface: Colors.white,
+                onSurfaceVariant: const Color(0xFFD6DCE2),
+                outline: const Color(0xFFC8D0D8),
+                outlineVariant: const Color(0xFF7A8694),
+              ));
+  final semanticColors = highContrast
+      ? (brightness == Brightness.light
+            ? const AppSemanticColors.highContrastLight()
+            : const AppSemanticColors.highContrastDark())
+      : (brightness == Brightness.light
+            ? const AppSemanticColors.light()
+            : const AppSemanticColors.dark());
+  final inputBorderWidth = highContrast ? 1.5 : 1.0;
+  final focusedBorderWidth = highContrast ? 2.2 : 1.6;
   final inputBorder = OutlineInputBorder(
     borderRadius: BorderRadius.circular(12),
-    borderSide: BorderSide(color: scheme.outlineVariant),
+    borderSide: BorderSide(color: scheme.outline, width: inputBorderWidth),
   );
   return ThemeData(
     colorScheme: scheme,
     fontFamily: fontFamily,
     useMaterial3: true,
     visualDensity: VisualDensity.standard,
-    extensions: <ThemeExtension<dynamic>>[
-      brightness == Brightness.light
-          ? const AppSemanticColors.light()
-          : const AppSemanticColors.dark(),
-    ],
+    materialTapTargetSize: MaterialTapTargetSize.padded,
+    extensions: <ThemeExtension<dynamic>>[semanticColors],
     scaffoldBackgroundColor: scheme.surface,
     canvasColor: scheme.surface,
     textTheme: baseText.copyWith(
@@ -282,8 +379,8 @@ ThemeData appTheme(Brightness brightness, {String fontFamily = 'Estedad'}) {
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: brightness == Brightness.light
-          ? AppPalette.lightSurfaceContainerLow
-          : AppPalette.darkSurfaceContainer,
+          ? scheme.surfaceContainerLow
+          : scheme.surfaceContainer,
       surfaceTintColor: Colors.transparent,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
@@ -291,34 +388,59 @@ ThemeData appTheme(Brightness brightness, {String fontFamily = 'Estedad'}) {
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: brightness == Brightness.light
-          ? AppPalette.lightSurfaceContainer
-          : AppPalette.darkSurfaceContainer,
+      fillColor: scheme.surfaceContainer,
       isDense: true,
+      constraints: const BoxConstraints(minHeight: 48),
       border: inputBorder,
       enabledBorder: inputBorder,
       focusedBorder: inputBorder.copyWith(
-        borderSide: BorderSide(color: scheme.primary, width: 1.4),
+        borderSide: BorderSide(
+          color: scheme.primary,
+          width: focusedBorderWidth,
+        ),
       ),
       errorBorder: inputBorder.copyWith(
-        borderSide: BorderSide(color: scheme.error),
+        borderSide: BorderSide(color: scheme.error, width: inputBorderWidth),
       ),
       focusedErrorBorder: inputBorder.copyWith(
-        borderSide: BorderSide(color: scheme.error, width: 1.4),
+        borderSide: BorderSide(color: scheme.error, width: focusedBorderWidth),
       ),
     ),
     filledButtonTheme: FilledButtonThemeData(
       style: FilledButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
         shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
       ),
     ),
+    outlinedButtonTheme: OutlinedButtonThemeData(
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ),
+    textButtonTheme: TextButtonThemeData(
+      style: TextButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ),
+    iconButtonTheme: IconButtonThemeData(
+      style: IconButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        tapTargetSize: MaterialTapTargetSize.padded,
+      ),
+    ),
     cardTheme: CardThemeData(
-      color: brightness == Brightness.light
-          ? AppPalette.lightSurfaceContainer
-          : AppPalette.darkSurfaceContainer,
+      color: scheme.surfaceContainer,
       surfaceTintColor: Colors.transparent,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: highContrast
+            ? BorderSide(color: scheme.outline, width: 1.2)
+            : BorderSide.none,
+      ),
       margin: EdgeInsets.zero,
     ),
     snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),

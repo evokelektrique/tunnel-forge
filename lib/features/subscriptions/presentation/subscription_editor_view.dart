@@ -1,5 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
@@ -87,7 +88,10 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
   InputDecoration _deco(BuildContext context, {String? label, String? hint}) {
     final cs = Theme.of(context).colorScheme;
     final radius = BorderRadius.circular(8);
-    final border = OutlineInputBorder(borderRadius: radius);
+    final border = OutlineInputBorder(
+      borderRadius: radius,
+      borderSide: BorderSide(color: cs.outline),
+    );
     return InputDecoration(
       labelText: label,
       hintText: hint,
@@ -179,11 +183,16 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final tt = theme.textTheme;
+    final semanticColors =
+        theme.extension<AppSemanticColors>() ??
+        AppSemanticColors.fallback(theme.brightness);
     final sheetColor =
         theme.bottomSheetTheme.backgroundColor ?? cs.surfaceContainerLow;
     final maxH = MediaQuery.sizeOf(context).height * 0.9;
     final keyboard = MediaQuery.viewInsetsOf(context).bottom;
     final safeBottom = MediaQuery.paddingOf(context).bottom;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final stackCustomInterval = MediaQuery.textScalerOf(context).scale(14) > 20;
     final t = AppL10n.of(context);
 
     final nameError = _attemptedSubmit
@@ -205,7 +214,9 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
         : null;
 
     return AnimatedPadding(
-      duration: const Duration(milliseconds: 180),
+      duration: disableAnimations
+          ? Duration.zero
+          : const Duration(milliseconds: 180),
       curve: Curves.easeOutCubic,
       padding: EdgeInsets.only(bottom: keyboard),
       child: SizedBox(
@@ -221,6 +232,7 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
               _isEditing ? t.editSubscription : t.subscriptionDetails,
             ),
             leading: IconButton(
+              tooltip: t.close,
               icon: const Icon(Icons.close),
               onPressed: widget.submitting ? null : widget.onClose,
             ),
@@ -241,13 +253,25 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 if (widget.submitting) ...[
-                  const LinearProgressIndicator(
-                    key: Key('subscription_fetching_progress'),
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    t.fetchingSubscription,
-                    style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                  Semantics(
+                    liveRegion: true,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const ExcludeSemantics(
+                          child: LinearProgressIndicator(
+                            key: Key('subscription_fetching_progress'),
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Text(
+                          t.fetchingSubscription,
+                          style: tt.bodySmall?.copyWith(
+                            color: cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 12),
                 ],
@@ -286,7 +310,9 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
                             : null,
                         helperMaxLines: 2,
                         helperStyle: showHttpWarning
-                            ? tt.bodySmall?.copyWith(color: cs.tertiary)
+                            ? tt.bodySmall?.copyWith(
+                                color: semanticColors.connecting,
+                              )
                             : null,
                       ),
                 ),
@@ -349,44 +375,40 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
                   ),
                   if (isCustom) ...[
                     const SizedBox(height: 12),
-                    Row(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Expanded(
-                          child: TextField(
-                            key: const Key(
-                              'subscription_custom_interval_field',
-                            ),
-                            controller: _customValueController,
-                            enabled: !widget.submitting,
-                            keyboardType: TextInputType.number,
-                            inputFormatters: <TextInputFormatter>[
-                              FilteringTextInputFormatter.digitsOnly,
-                            ],
-                            onChanged: (_) {
-                              if (_attemptedSubmit) setState(() {});
-                            },
-                            decoration: _deco(context, label: t.intervalValue)
-                                .copyWith(
-                                  errorText: customError,
-                                  errorMaxLines: 2,
-                                  helperText: t.intervalHelperMinMinutes(
-                                    Subscription.minIntervalMinutes,
-                                  ),
-                                  helperMaxLines: 2,
+                    Builder(
+                      builder: (context) {
+                        final valueField = TextField(
+                          key: const Key('subscription_custom_interval_field'),
+                          controller: _customValueController,
+                          enabled: !widget.submitting,
+                          keyboardType: TextInputType.number,
+                          inputFormatters: <TextInputFormatter>[
+                            FilteringTextInputFormatter.digitsOnly,
+                          ],
+                          onChanged: (_) {
+                            if (_attemptedSubmit) setState(() {});
+                          },
+                          decoration: _deco(context, label: t.intervalValue)
+                              .copyWith(
+                                errorText: customError,
+                                errorMaxLines: 2,
+                                helperText: t.intervalHelperMinMinutes(
+                                  Subscription.minIntervalMinutes,
                                 ),
+                                helperMaxLines: 2,
+                              ),
+                        );
+                        final unitDropdown = ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minHeight: _kIntervalControlHeight,
                           ),
-                        ),
-                        const SizedBox(width: 12),
-                        SizedBox(
-                          width: 132,
-                          height: _kIntervalControlHeight,
                           child: InputDecorator(
                             isEmpty: false,
                             decoration: _deco(context, label: t.intervalUnit)
                                 .copyWith(
                                   contentPadding: const EdgeInsets.symmetric(
                                     horizontal: 12,
+                                    vertical: 4,
                                   ),
                                 ),
                             child: DropdownButtonHideUnderline(
@@ -414,8 +436,32 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
                               ),
                             ),
                           ),
-                        ),
-                      ],
+                        );
+                        if (stackCustomInterval) {
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              valueField,
+                              const SizedBox(height: 12),
+                              unitDropdown,
+                            ],
+                          );
+                        }
+                        return Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Expanded(child: valueField),
+                            const SizedBox(width: 12),
+                            ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 132,
+                                maxWidth: 164,
+                              ),
+                              child: IntrinsicWidth(child: unitDropdown),
+                            ),
+                          ],
+                        );
+                      },
                     ),
                   ],
                 ],

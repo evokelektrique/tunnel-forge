@@ -12,6 +12,7 @@ class QuickSettingsTileControllerTest {
         QuickSettingsStrings(
             defaultLabel = "TunnelForge",
             noProfile = "No profile selected",
+            disconnected = "Disconnected",
             connected = "Connected",
             connecting = "Connecting...",
             waitingForNetwork = "Waiting for network",
@@ -63,6 +64,7 @@ class QuickSettingsTileControllerTest {
             )
         assertEquals(Tile.STATE_INACTIVE, presentation.state)
         assertEquals("Tokyo", presentation.subtitle)
+        assertEquals("Disconnected · Tokyo", presentation.stateDescription)
     }
 
     @Test

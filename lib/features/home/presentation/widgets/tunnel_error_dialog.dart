@@ -86,9 +86,11 @@ class _TunnelErrorDialogState extends State<TunnelErrorDialog> {
               tooltip: t.exportLogs,
               onPressed: _exporting ? null : _export,
               icon: _exporting
-                  ? const SizedBox.square(
-                      dimension: 20,
-                      child: CircularProgressIndicator(strokeWidth: 2),
+                  ? const ExcludeSemantics(
+                      child: SizedBox.square(
+                        dimension: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
                     )
                   : const Icon(Icons.ios_share_rounded),
             ),

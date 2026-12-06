@@ -10,6 +10,7 @@ import java.util.concurrent.atomic.AtomicReference
 internal data class QuickSettingsStrings(
     val defaultLabel: String,
     val noProfile: String,
+    val disconnected: String,
     val connected: String,
     val connecting: String,
     val waitingForNetwork: String,
@@ -21,6 +22,7 @@ internal data class QuickSettingsStrings(
             return QuickSettingsStrings(
                 defaultLabel = resContext.getString(R.string.qs_tile_label),
                 noProfile = resContext.getString(R.string.qs_tile_no_profile),
+                disconnected = resContext.getString(R.string.qs_tile_disconnected),
                 connected = resContext.getString(R.string.qs_tile_connected),
                 connecting = resContext.getString(R.string.qs_tile_connecting),
                 waitingForNetwork = resContext.getString(R.string.qs_tile_waiting_network),
@@ -120,7 +122,7 @@ internal object QuickSettingsTileController {
             state = Tile.STATE_INACTIVE,
             label = strings.defaultLabel,
             subtitle = profileLabel,
-            stateDescription = profileLabel,
+            stateDescription = "${strings.disconnected} · $profileLabel",
         )
     }
 

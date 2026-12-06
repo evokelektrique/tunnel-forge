@@ -589,5 +589,19 @@
   "tunnelFailureEngine22Title": "MTU برای IPv6 بیش‌ازحد کوچک است",
   "tunnelFailureEngine22Explanation": "IPv6 به MTU تونل حداقل ۱۲۸۰ بایت نیاز دارد و این سرور IPv4 را هم نپذیرفت. MTU را افزایش دهید یا IPv6 را در پروفایل غیرفعال کنید.",
   "importedProfileWithL2tpv3UdpFallback": "{importMessage}. به دلیل نبود روت، این پروفایل اکنون از L2TPv3 روی UDP استفاده خواهد کرد.",
-  "importedProfilesWithL2tpv3UdpFallback": "{importMessage}. به دلیل نبود روت، {affectedCount, plural, =1{۱ پروفایل} other{{affectedCount} پروفایل}} اکنون از L2TPv3 روی UDP استفاده خواهد کرد."
+  "importedProfilesWithL2tpv3UdpFallback": "{importMessage}. به دلیل نبود روت، {affectedCount, plural, =1{۱ پروفایل} other{{affectedCount} پروفایل}} اکنون از L2TPv3 روی UDP استفاده خواهد کرد.",
+  "connectVpn": "اتصال به VPN",
+  "disconnectVpn": "قطع اتصال VPN",
+  "cancelConnection": "لغو اتصال",
+  "startLocalProxy": "شروع پروکسی محلی",
+  "stopLocalProxy": "توقف پروکسی محلی",
+  "onboardingStepOf": "مرحله {current} از {total}",
+  "tabHasErrors": "{label}، دارای خطا",
+  "dnsProtocolLabel": "پروتکل {dnsLabel}",
+  "subscriptionActions": "عملیات اشتراک",
+  "moreActions": "عملیات بیشتر",
+  "checkConnectivityAction": "بررسی اتصال",
+  "checkIpAction": "بررسی نشانی IP",
+  "dismissNotification": "بستن اعلان",
+  "loading": "در حال بارگذاری"
 }

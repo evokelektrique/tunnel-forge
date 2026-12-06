@@ -33,47 +33,54 @@ class _OnboardingPageState extends State<OnboardingPage> {
                     builder: (context, constraints) {
                       final compact = constraints.maxHeight < 760;
                       final maxContentWidth = isLanguage ? 720.0 : 480.0;
-                      return CustomScrollView(
+                      final topPad = compact ? 16.0 : 22.0;
+                      final bottomPad = compact ? 18.0 : 24.0;
+                      final minContentHeight =
+                          (constraints.maxHeight - topPad - bottomPad).clamp(
+                            0.0,
+                            double.infinity,
+                          );
+                      return SingleChildScrollView(
                         key: const Key('onboarding_scroll_view'),
                         physics: const ClampingScrollPhysics(),
-                        slivers: [
-                          SliverFillRemaining(
-                            hasScrollBody: false,
-                            child: Center(
+                        child: Center(
+                          child: ConstrainedBox(
+                            constraints: BoxConstraints(
+                              maxWidth: maxContentWidth,
+                            ),
+                            child: Padding(
+                              padding: EdgeInsets.fromLTRB(
+                                24,
+                                topPad,
+                                24,
+                                bottomPad,
+                              ),
                               child: ConstrainedBox(
                                 constraints: BoxConstraints(
-                                  maxWidth: maxContentWidth,
+                                  minHeight: minContentHeight,
                                 ),
-                                child: Padding(
-                                  padding: EdgeInsets.fromLTRB(
-                                    24,
-                                    compact ? 16 : 22,
-                                    24,
-                                    compact ? 18 : 24,
-                                  ),
-                                  child: _OnboardingContent(
-                                    state: state,
-                                    isLanguage: isLanguage,
-                                    isIntro: isIntro,
-                                    compact: compact,
-                                    onContinue: () => context
-                                        .read<OnboardingBloc>()
-                                        .add(const OnboardingContinuePressed()),
-                                    onCheckboxChanged: (value) =>
-                                        context.read<OnboardingBloc>().add(
-                                          OnboardingCheckboxChanged(
-                                            value ?? false,
-                                          ),
+                                child: _OnboardingContent(
+                                  state: state,
+                                  isLanguage: isLanguage,
+                                  isIntro: isIntro,
+                                  compact: compact,
+                                  onContinue: () => context
+                                      .read<OnboardingBloc>()
+                                      .add(const OnboardingContinuePressed()),
+                                  onCheckboxChanged: (value) =>
+                                      context.read<OnboardingBloc>().add(
+                                        OnboardingCheckboxChanged(
+                                          value ?? false,
                                         ),
-                                    onAgree: () => context
-                                        .read<OnboardingBloc>()
-                                        .add(const OnboardingAgreePressed()),
-                                  ),
+                                      ),
+                                  onAgree: () => context
+                                      .read<OnboardingBloc>()
+                                      .add(const OnboardingAgreePressed()),
                                 ),
                               ),
                             ),
                           ),
-                        ],
+                        ),
                       );
                     },
                   ),
@@ -131,26 +138,30 @@ class _OnboardingContent extends StatelessWidget {
         : textTheme.displayMedium;
 
     return Column(
+      mainAxisAlignment: MainAxisAlignment.spaceBetween,
       children: [
-        if (!state.skipDisclosureSteps) ...[
-          _StepIndicatorRow(
-            key: const Key('onboarding_step_indicator'),
-            state: state,
-          ),
-          SizedBox(height: compact ? 14 : 18),
-        ],
-        _HeroSection(
-          isLanguage: isLanguage,
-          isIntro: isIntro,
-          compact: compact,
-          titleStyle: titleStyle,
-          headline: _headline(t),
-          subtitle: _subtitle(t),
+        Column(
+          children: [
+            if (!state.skipDisclosureSteps) ...[
+              _StepIndicatorRow(
+                key: const Key('onboarding_step_indicator'),
+                state: state,
+              ),
+              SizedBox(height: compact ? 14 : 18),
+            ],
+            _HeroSection(
+              isLanguage: isLanguage,
+              isIntro: isIntro,
+              compact: compact,
+              titleStyle: titleStyle,
+              headline: _headline(t),
+              subtitle: _subtitle(t),
+            ),
+            SizedBox(height: compact ? 16 : 20),
+          ],
         ),
-        SizedBox(height: compact ? 16 : 20),
-        const Spacer(),
         Align(
-          alignment: Alignment.bottomLeft,
+          alignment: AlignmentDirectional.bottomStart,
           child: _NoticePanel(
             state: state,
             isLanguage: isLanguage,
@@ -176,10 +187,18 @@ class _StepIndicatorRow extends StatelessWidget {
     final colorScheme = Theme.of(context).colorScheme;
     final activeColor = colorScheme.onSurface;
     final inactiveColor = colorScheme.onSurface.withValues(alpha: 0.28);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final stepNumber = switch (state.step) {
+      OnboardingStep.language => 1,
+      OnboardingStep.intro => 2,
+      OnboardingStep.acknowledgement => 3,
+    };
 
     Widget dot(bool active) {
       return AnimatedContainer(
-        duration: const Duration(milliseconds: 220),
+        duration: disableAnimations
+            ? Duration.zero
+            : const Duration(milliseconds: 220),
         width: active ? 18 : 6,
         height: 6,
         decoration: BoxDecoration(
@@ -189,15 +208,19 @@ class _StepIndicatorRow extends StatelessWidget {
       );
     }
 
-    return Row(
-      children: [
-        const Spacer(),
-        dot(state.step == OnboardingStep.language),
-        const SizedBox(width: 6),
-        dot(state.step == OnboardingStep.intro),
-        const SizedBox(width: 6),
-        dot(state.step == OnboardingStep.acknowledgement),
-      ],
+    return Semantics(
+      label: AppL10n.of(context).onboardingStepOf(stepNumber, 3),
+      excludeSemantics: true,
+      child: Row(
+        children: [
+          const Spacer(),
+          dot(state.step == OnboardingStep.language),
+          const SizedBox(width: 6),
+          dot(state.step == OnboardingStep.intro),
+          const SizedBox(width: 6),
+          dot(state.step == OnboardingStep.acknowledgement),
+        ],
+      ),
     );
   }
 }
@@ -270,15 +293,18 @@ class _HeroSection extends StatelessWidget {
           Row(
             children: [
               Expanded(
-                child: Directionality(
-                  textDirection: isBrandHeadline
-                      ? TextDirection.ltr
-                      : Directionality.of(context),
-                  child: Text(
-                    headline,
-                    key: const Key('onboarding_title'),
-                    textAlign: isBrandHeadline ? TextAlign.left : null,
-                    style: brandLineStyle,
+                child: Semantics(
+                  header: true,
+                  child: Directionality(
+                    textDirection: isBrandHeadline
+                        ? TextDirection.ltr
+                        : Directionality.of(context),
+                    child: Text(
+                      headline,
+                      key: const Key('onboarding_title'),
+                      textAlign: isBrandHeadline ? TextAlign.left : null,
+                      style: brandLineStyle,
+                    ),
                   ),
                 ),
               ),
@@ -339,41 +365,53 @@ class _NoticePanel extends StatelessWidget {
           ),
         ],
         if (!isIntro && !isLanguage) ...[
-          Material(
-            color: Colors.transparent,
-            child: InkWell(
-              borderRadius: BorderRadius.circular(14),
-              onTap: () => onCheckboxChanged(!state.checkboxChecked),
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    SizedBox(
-                      width: 24,
-                      height: 24,
-                      child: Checkbox(
-                        key: const Key('onboarding_checkbox'),
-                        value: state.checkboxChecked,
-                        onChanged: onCheckboxChanged,
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(5),
+          Semantics(
+            checked: state.checkboxChecked,
+            label: checkboxLabel,
+            child: Material(
+              color: Colors.transparent,
+              child: InkWell(
+                borderRadius: BorderRadius.circular(14),
+                onTap: () => onCheckboxChanged(!state.checkboxChecked),
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 48),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        ExcludeSemantics(
+                          child: SizedBox(
+                            width: 24,
+                            height: 24,
+                            child: Checkbox(
+                              key: const Key('onboarding_checkbox'),
+                              value: state.checkboxChecked,
+                              onChanged: onCheckboxChanged,
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(5),
+                              ),
+                              visualDensity: VisualDensity.compact,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.shrinkWrap,
+                            ),
+                          ),
                         ),
-                        visualDensity: VisualDensity.compact,
-                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                    ),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Text(
-                        checkboxLabel,
-                        style: textTheme.bodyMedium?.copyWith(
-                          height: 1.0,
-                          fontWeight: FontWeight.w500,
+                        const SizedBox(width: 12),
+                        Expanded(
+                          child: ExcludeSemantics(
+                            child: Text(
+                              checkboxLabel,
+                              style: textTheme.bodyMedium?.copyWith(
+                                height: 1.35,
+                                fontWeight: FontWeight.w500,
+                              ),
+                            ),
+                          ),
                         ),
-                      ),
+                      ],
                     ),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -486,7 +524,7 @@ class _ActionSection extends StatelessWidget {
         ? const Color(0xFFE1E6EB)
         : const Color(0xFF2B333B);
     final disabledLabelColor = brightness == Brightness.light
-        ? const Color(0xFF5F6B77)
+        ? const Color(0xFF55606C)
         : const Color(0xFFB4BEC8);
     final isVisuallyEnabled = isLanguage || isIntro || state.canAgree;
     void primaryAction() {
@@ -513,26 +551,32 @@ class _ActionSection extends StatelessWidget {
                     ? 'onboarding_continue_button'
                     : 'onboarding_agree_button',
               ),
-              onTap: primaryAction,
+              onTap: isVisuallyEnabled ? primaryAction : null,
               borderRadius: BorderRadius.circular(18),
-              splashColor: Colors.transparent,
-              highlightColor: Colors.transparent,
-              overlayColor: const WidgetStatePropertyAll(Colors.transparent),
               child: Ink(
-                height: 56,
                 decoration: BoxDecoration(
                   color: isVisuallyEnabled
                       ? semanticColors.connected
                       : disabledButtonColor,
                   borderRadius: BorderRadius.circular(18),
                 ),
-                child: Center(
-                  child: Text(
-                    _primaryLabel(t),
-                    style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                      color: isVisuallyEnabled
-                          ? semanticColors.onConnected
-                          : disabledLabelColor,
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 56),
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 16,
+                      vertical: 12,
+                    ),
+                    child: Center(
+                      child: Text(
+                        _primaryLabel(t),
+                        textAlign: TextAlign.center,
+                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                          color: isVisuallyEnabled
+                              ? semanticColors.onConnected
+                              : disabledLabelColor,
+                        ),
+                      ),
                     ),
                   ),
                 ),

@@ -177,13 +177,18 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
 
   void _jumpLogsToBottom() {
     setState(() => _logsStickToBottom = true);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_logsScroll.hasClients) return;
-      _logsScroll.animateTo(
-        _logsScroll.position.maxScrollExtent,
-        duration: const Duration(milliseconds: 220),
-        curve: Curves.easeOutCubic,
-      );
+      if (disableAnimations) {
+        _logsScroll.position.jumpTo(_logsScroll.position.maxScrollExtent);
+      } else {
+        _logsScroll.animateTo(
+          _logsScroll.position.maxScrollExtent,
+          duration: const Duration(milliseconds: 220),
+          curve: Curves.easeOutCubic,
+        );
+      }
     });
   }
 
@@ -890,6 +895,10 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     final appThemeState = context.watch<AppThemeBloc>().state;
     final t = AppL10n.of(context);
     final languageController = AppLanguageController.of(context);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final navBarHeight =
+        (72 * MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.5))
+            .roundToDouble();
 
     final effectiveProfileId = profilesState.hasActiveProfile
         ? profilesState.activeProfileId
@@ -990,10 +999,13 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         child: Scaffold(
           appBar: AppBar(
             title: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 360),
+              duration: disableAnimations
+                  ? Duration.zero
+                  : const Duration(milliseconds: 360),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
               transitionBuilder: (child, animation) {
+                if (disableAnimations) return child;
                 final curved = CurvedAnimation(
                   parent: animation,
                   curve: Curves.easeOutCubic,
@@ -1048,31 +1060,37 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                                 child: Text('DEBUG'),
                               ),
                             ],
-                            child: Padding(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 8,
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(
+                                minWidth: 48,
+                                minHeight: 48,
                               ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  const Icon(
-                                    Icons.filter_list_rounded,
-                                    size: 20,
-                                  ),
-                                  const SizedBox(width: 6),
-                                  Text(
-                                    logsState.levelLabel,
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .labelMedium
-                                        ?.copyWith(
-                                          color: Theme.of(
-                                            context,
-                                          ).colorScheme.onSurfaceVariant,
-                                        ),
-                                  ),
-                                ],
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 8,
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      Icons.filter_list_rounded,
+                                      size: 20,
+                                    ),
+                                    const SizedBox(width: 6),
+                                    Text(
+                                      logsState.levelLabel,
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .labelMedium
+                                          ?.copyWith(
+                                            color: Theme.of(
+                                              context,
+                                            ).colorScheme.onSurfaceVariant,
+                                          ),
+                                    ),
+                                  ],
+                                ),
                               ),
                             ),
                           ),
@@ -1113,7 +1131,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
           body: Padding(
             padding: const EdgeInsets.only(top: 12),
             child: AnimatedSwitcher(
-              duration: const Duration(milliseconds: 420),
+              duration: disableAnimations
+                  ? Duration.zero
+                  : const Duration(milliseconds: 420),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
               layoutBuilder: (currentChild, previousChildren) => Stack(
@@ -1122,6 +1142,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                 children: <Widget>[?currentChild, ...previousChildren],
               ),
               transitionBuilder: (child, animation) {
+                if (disableAnimations) return child;
                 final curved = CurvedAnimation(
                   parent: animation,
                   curve: Curves.easeOutCubic,
@@ -1147,6 +1168,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                         profileSummarySubtitle: profileSummarySubtitle,
                         activeProfileProtocol: activeProfile?.protocol,
                         onOpenProfilePicker: _openProfilePicker,
+                        connectionMode: settingsState.connectionMode,
                         busy: tunnelState.busy,
                         tunnelUp: tunnelState.tunnelUp,
                         awaitingTunnel: tunnelState.awaitingTunnel,
@@ -1356,9 +1378,11 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
             backgroundColor: Theme.of(context).colorScheme.surface,
             surfaceTintColor: Colors.transparent,
             indicatorColor: Theme.of(context).colorScheme.secondaryContainer,
-            height: 72,
+            height: navBarHeight,
             labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-            animationDuration: const Duration(milliseconds: 360),
+            animationDuration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 360),
             destinations: [
               NavigationDestination(
                 icon: const Icon(Icons.vpn_key_outlined),

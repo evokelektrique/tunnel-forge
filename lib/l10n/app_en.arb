@@ -1133,5 +1133,43 @@
         "type": "int"
       }
     }
-  }
+  },
+  "connectVpn": "Connect VPN",
+  "disconnectVpn": "Disconnect VPN",
+  "cancelConnection": "Cancel connection",
+  "startLocalProxy": "Start local proxy",
+  "stopLocalProxy": "Stop local proxy",
+  "onboardingStepOf": "Step {current} of {total}",
+  "@onboardingStepOf": {
+    "placeholders": {
+      "current": {
+        "type": "int"
+      },
+      "total": {
+        "type": "int"
+      }
+    }
+  },
+  "tabHasErrors": "{label}, has errors",
+  "@tabHasErrors": {
+    "placeholders": {
+      "label": {
+        "type": "String"
+      }
+    }
+  },
+  "dnsProtocolLabel": "{dnsLabel} protocol",
+  "@dnsProtocolLabel": {
+    "placeholders": {
+      "dnsLabel": {
+        "type": "String"
+      }
+    }
+  },
+  "subscriptionActions": "Subscription actions",
+  "moreActions": "More actions",
+  "checkConnectivityAction": "Check connectivity",
+  "checkIpAction": "Check IP address",
+  "dismissNotification": "Dismiss notification",
+  "loading": "Loading"
 }

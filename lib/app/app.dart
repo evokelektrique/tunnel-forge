@@ -149,6 +149,14 @@ class _TunnelForgeAppState extends State<TunnelForgeApp>
                   },
                   theme: appTheme(Brightness.light),
                   darkTheme: appTheme(Brightness.dark),
+                  highContrastTheme: appTheme(
+                    Brightness.light,
+                    highContrast: true,
+                  ),
+                  highContrastDarkTheme: appTheme(
+                    Brightness.dark,
+                    highContrast: true,
+                  ),
                   themeMode: state.themeMode,
                   home: BlocProvider<OnboardingBloc>(
                     create: (_) =>
@@ -173,10 +181,13 @@ class _AppBootstrap extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
     return BlocBuilder<OnboardingBloc, OnboardingState>(
       builder: (context, state) {
         return AnimatedSwitcher(
-          duration: const Duration(milliseconds: 360),
+          duration: disableAnimations
+              ? Duration.zero
+              : const Duration(milliseconds: 360),
           switchInCurve: Curves.easeOutCubic,
           switchOutCurve: Curves.easeInCubic,
           child: switch (state.status) {
@@ -216,7 +227,12 @@ class _AppLoadingView extends StatelessWidget {
             ],
           ),
         ),
-        child: const Center(child: CircularProgressIndicator()),
+        child: Center(
+          child: Semantics(
+            label: AppL10n.of(context).loading,
+            child: const CircularProgressIndicator(),
+          ),
+        ),
       ),
     );
   }

@@ -105,10 +105,11 @@ class _AppSelectorViewState extends State<_AppSelectorView> {
                 child: Text(t.done),
               ),
             ],
-            bottom: PreferredSize(
-              preferredSize: const Size.fromHeight(52),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(16, 0, 16, 10),
+          ),
+          body: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 4, 16, 10),
                 child: TextField(
                   controller: _searchController,
                   onChanged: (value) => context.read<AppSelectorBloc>().add(
@@ -117,6 +118,18 @@ class _AppSelectorViewState extends State<_AppSelectorView> {
                   decoration: InputDecoration(
                     hintText: t.searchApps,
                     prefixIcon: const Icon(Icons.search, size: 22),
+                    suffixIcon: state.query.isEmpty
+                        ? null
+                        : IconButton(
+                            tooltip: t.clear,
+                            onPressed: () {
+                              _searchController.clear();
+                              context.read<AppSelectorBloc>().add(
+                                const AppSelectorQueryChanged(''),
+                              );
+                            },
+                            icon: const Icon(Icons.close),
+                          ),
                     isDense: true,
                     filled: true,
                     border: OutlineInputBorder(
@@ -125,82 +138,100 @@ class _AppSelectorViewState extends State<_AppSelectorView> {
                   ),
                 ),
               ),
-            ),
-          ),
-          body: Builder(
-            builder: (context) {
-              if (state.loading) {
-                return const Center(child: CircularProgressIndicator());
-              }
-              if (state.apps.isEmpty) {
-                return Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                      t.noLaunchableApps,
-                      textAlign: TextAlign.center,
-                      style: Theme.of(context).textTheme.bodyLarge?.copyWith(
-                        color: cs.onSurfaceVariant,
-                      ),
-                    ),
-                  ),
-                );
-              }
-              if (filtered.isEmpty) {
-                return Center(
-                  child: Text(
-                    t.noMatches,
-                    style: Theme.of(context).textTheme.bodyLarge,
-                  ),
-                );
-              }
-              return ListView.builder(
-                padding: const EdgeInsets.only(bottom: 16),
-                itemCount:
-                    filtered.length + (widget.description == null ? 0 : 1),
-                itemBuilder: (_, index) {
-                  if (widget.description != null && index == 0) {
-                    return Padding(
-                      padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
-                      child: Text(
-                        widget.description!,
-                        style: Theme.of(context).textTheme.bodyMedium?.copyWith(
-                          color: cs.onSurfaceVariant,
+              Expanded(
+                child: Builder(
+                  builder: (context) {
+                    if (state.loading) {
+                      return Center(
+                        child: Semantics(
+                          label: t.loading,
+                          child: const CircularProgressIndicator(),
                         ),
-                      ),
+                      );
+                    }
+                    if (state.apps.isEmpty) {
+                      return Center(
+                        child: SingleChildScrollView(
+                          padding: const EdgeInsets.all(24),
+                          child: Semantics(
+                            liveRegion: true,
+                            child: Text(
+                              t.noLaunchableApps,
+                              textAlign: TextAlign.center,
+                              style: Theme.of(context).textTheme.bodyLarge
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            ),
+                          ),
+                        ),
+                      );
+                    }
+                    if (filtered.isEmpty) {
+                      return Center(
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            t.noMatches,
+                            style: Theme.of(context).textTheme.bodyLarge,
+                          ),
+                        ),
+                      );
+                    }
+                    return ListView.builder(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      itemCount:
+                          filtered.length +
+                          (widget.description == null ? 0 : 1),
+                      itemBuilder: (_, index) {
+                        if (widget.description != null && index == 0) {
+                          return Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+                            child: Text(
+                              widget.description!,
+                              style: Theme.of(context).textTheme.bodyMedium
+                                  ?.copyWith(color: cs.onSurfaceVariant),
+                            ),
+                          );
+                        }
+                        final app =
+                            filtered[index -
+                                (widget.description == null ? 0 : 1)];
+                        final selected = state.selected.contains(
+                          app.packageName,
+                        );
+                        return SwitchListTile(
+                          secondary: ExcludeSemantics(
+                            child: _SelectorAppIcon(
+                              key: ValueKey<String>(app.packageName),
+                              packageName: app.packageName,
+                              loadIcon: widget.loadIcon,
+                            ),
+                          ),
+                          title: Text(
+                            app.label,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                          subtitle: Text(
+                            app.packageName,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                          value: selected,
+                          onChanged: (next) =>
+                              context.read<AppSelectorBloc>().add(
+                                AppSelectorToggled(
+                                  packageName: app.packageName,
+                                  selected: next,
+                                ),
+                              ),
+                        );
+                      },
                     );
-                  }
-                  final app =
-                      filtered[index - (widget.description == null ? 0 : 1)];
-                  final selected = state.selected.contains(app.packageName);
-                  return SwitchListTile(
-                    secondary: _SelectorAppIcon(
-                      key: ValueKey<String>(app.packageName),
-                      packageName: app.packageName,
-                      loadIcon: widget.loadIcon,
-                    ),
-                    title: Text(
-                      app.label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    subtitle: Text(
-                      app.packageName,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                    value: selected,
-                    onChanged: (next) => context.read<AppSelectorBloc>().add(
-                      AppSelectorToggled(
-                        packageName: app.packageName,
-                        selected: next,
-                      ),
-                    ),
-                  );
-                },
-              );
-            },
+                  },
+                ),
+              ),
+            ],
           ),
         );
       },

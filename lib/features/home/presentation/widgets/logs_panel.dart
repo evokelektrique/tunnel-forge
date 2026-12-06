@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 
@@ -49,19 +50,22 @@ class _LogsPanelState extends State<LogsPanel> {
           ? t.differentLogLevel
           : t.logsWillAppear;
       return Center(
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.all(24),
           child: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                Icons.terminal_rounded,
-                size: 36,
-                color: widget.colorScheme.outline,
+              ExcludeSemantics(
+                child: Icon(
+                  Icons.terminal_rounded,
+                  size: 36,
+                  color: widget.colorScheme.outline,
+                ),
               ),
               const SizedBox(height: 12),
               Text(
                 title,
+                textAlign: TextAlign.center,
                 style: widget.textTheme.bodyLarge?.copyWith(
                   color: widget.colorScheme.onSurfaceVariant,
                 ),
@@ -82,6 +86,10 @@ class _LogsPanelState extends State<LogsPanel> {
 
     final cs = widget.colorScheme;
     final tt = widget.textTheme;
+    final theme = Theme.of(context);
+    final semanticColors =
+        theme.extension<AppSemanticColors>() ??
+        AppSemanticColors.fallback(theme.brightness);
     final baseSize = (tt.bodySmall?.fontSize ?? 12) * 0.9;
     final mono = tt.bodySmall?.copyWith(
       fontFamily: 'monospace',
@@ -115,7 +123,7 @@ class _LogsPanelState extends State<LogsPanel> {
             color: switch (entry.level) {
               LogLevel.debug => cs.tertiary,
               LogLevel.info => cs.primary,
-              LogLevel.warning => Colors.orange,
+              LogLevel.warning => semanticColors.connecting,
               LogLevel.error => cs.error,
             },
             fontWeight: FontWeight.w700,
@@ -187,19 +195,20 @@ class _LogsPanelState extends State<LogsPanel> {
           child: Directionality(textDirection: TextDirection.ltr, child: body),
         ),
         if (!widget.stickToBottom)
-          Positioned(
-            right: 8,
+          PositionedDirectional(
+            end: 8,
             bottom: 8,
             child: FilledButton.tonalIcon(
               onPressed: widget.onJumpToLatest,
               icon: const Icon(Icons.vertical_align_bottom_rounded, size: 18),
               label: Text(t.latest),
               style: FilledButton.styleFrom(
-                visualDensity: VisualDensity.compact,
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
                 textStyle: widget.textTheme.labelMedium,
                 padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 8,
+                  horizontal: 14,
+                  vertical: 12,
                 ),
               ),
             ),

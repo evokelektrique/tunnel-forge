@@ -37,6 +37,9 @@ Future<void> showAppearancePickerSheet(
     showDragHandle: true,
     useRootNavigator: true,
     useSafeArea: true,
+    sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
     backgroundColor: sheetColor,
     builder: (_) => _AppearancePickerSheet(
       selectedMode: selectedMode,
@@ -82,10 +85,13 @@ class _AppearancePickerSheet extends StatelessWidget {
             children: [
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: Text(
-                  t.appearance,
-                  style: textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    t.appearance,
+                    style: textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
@@ -150,17 +156,22 @@ class _AppearanceChoiceTile extends StatelessWidget {
       fontWeight: FontWeight.w800,
     );
     final foregroundColor = titleStyle?.color ?? colorScheme.onSurface;
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
 
     return Semantics(
       button: true,
       selected: selected,
+      inMutuallyExclusiveGroup: true,
       child: Material(
         color: Colors.transparent,
         child: InkWell(
           onTap: onTap,
           borderRadius: BorderRadius.circular(18),
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            constraints: const BoxConstraints(minHeight: 48),
             width: double.infinity,
             alignment: Alignment.center,
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
@@ -178,13 +189,21 @@ class _AppearanceChoiceTile extends StatelessWidget {
                 Flexible(
                   child: Text(
                     title,
-                    maxLines: 1,
-                    softWrap: false,
+                    maxLines: 2,
+                    softWrap: true,
                     overflow: TextOverflow.ellipsis,
                     textAlign: TextAlign.center,
                     style: titleStyle,
                   ),
                 ),
+                if (selected) ...[
+                  const SizedBox(width: 8),
+                  Icon(
+                    Icons.check_rounded,
+                    size: 20,
+                    color: semanticColors.connected,
+                  ),
+                ],
               ],
             ),
           ),

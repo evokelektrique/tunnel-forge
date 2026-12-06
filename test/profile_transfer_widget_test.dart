@@ -269,6 +269,8 @@ void main() {
       expect(find.text('2 selected'), findsOneWidget);
 
       // Copy share links writes one tf:// link per line.
+      await tester.tap(find.byKey(const Key('multi_select_more')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('multi_select_copy')));
       await tester.pumpAndSettle();
       expect(clipboardText, isNotNull);

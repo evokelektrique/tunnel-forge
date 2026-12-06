@@ -34,17 +34,22 @@ class LanguageChoiceTile extends StatelessWidget {
     final direction = locale == null
         ? Directionality.of(context)
         : AppLanguageController.textDirectionFor(locale!);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
 
     return Semantics(
       button: true,
       selected: selected,
+      inMutuallyExclusiveGroup: true,
       child: Material(
         color: Colors.transparent,
         child: InkWell(
           onTap: onTap,
           borderRadius: BorderRadius.circular(18),
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 180),
+            duration: disableAnimations
+                ? Duration.zero
+                : const Duration(milliseconds: 180),
+            constraints: const BoxConstraints(minHeight: 48),
             width: double.infinity,
             alignment: Alignment.center,
             padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
@@ -55,12 +60,28 @@ class LanguageChoiceTile extends StatelessWidget {
             ),
             child: Directionality(
               textDirection: direction,
-              child: Text(
-                title,
-                textAlign: TextAlign.center,
-                style: textTheme.titleMedium?.copyWith(
-                  fontWeight: FontWeight.w800,
-                ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                mainAxisAlignment: MainAxisAlignment.center,
+                children: [
+                  Flexible(
+                    child: Text(
+                      title,
+                      textAlign: TextAlign.center,
+                      style: textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                  if (selected) ...[
+                    const SizedBox(width: 8),
+                    Icon(
+                      Icons.check_rounded,
+                      size: 20,
+                      color: semanticColors.connected,
+                    ),
+                  ],
+                ],
               ),
             ),
           ),
@@ -88,6 +109,9 @@ Future<void> showLanguagePickerSheet(
     showDragHandle: true,
     useRootNavigator: true,
     useSafeArea: true,
+    sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+        ? AnimationStyle.noAnimation
+        : null,
     backgroundColor: sheetColor,
     builder: (_) => _LanguagePickerSheet(
       selectedLocale: selectedLocale,
@@ -167,10 +191,13 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
             children: [
               Padding(
                 padding: const EdgeInsets.only(bottom: 12),
-                child: Text(
-                  t.chooseLanguage,
-                  style: textTheme.titleLarge?.copyWith(
-                    fontWeight: FontWeight.w700,
+                child: Semantics(
+                  header: true,
+                  child: Text(
+                    t.chooseLanguage,
+                    style: textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
@@ -185,6 +212,7 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                     suffixIcon: _query.isEmpty
                         ? null
                         : IconButton(
+                            tooltip: t.clear,
                             onPressed: () {
                               _searchController.clear();
                               setState(() => _query = '');
@@ -199,11 +227,14 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                 child: !showSystemDefault && filteredLocales.isEmpty
                     ? Padding(
                         padding: const EdgeInsets.symmetric(vertical: 24),
-                        child: Text(
-                          t.noLanguagesMatch,
-                          textAlign: TextAlign.center,
-                          style: textTheme.bodyMedium?.copyWith(
-                            color: colorScheme.onSurfaceVariant,
+                        child: Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            t.noLanguagesMatch,
+                            textAlign: TextAlign.center,
+                            style: textTheme.bodyMedium?.copyWith(
+                              color: colorScheme.onSurfaceVariant,
+                            ),
                           ),
                         ),
                       )

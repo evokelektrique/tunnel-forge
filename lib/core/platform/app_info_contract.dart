@@ -7,7 +7,11 @@ abstract final class AppInfoContract {
   static const String setThemeMode = 'setThemeMode';
   static const String setAppLocale = 'setAppLocale';
   static const String isRootDetected = 'isRootDetected';
+  static const String getRecommendedTimeoutMillis =
+      'getRecommendedTimeoutMillis';
 
   static const String argVersionName = 'versionName';
   static const String argBuildNumber = 'buildNumber';
+  static const String argOriginalTimeoutMs = 'originalTimeoutMs';
+  static const String argHasControls = 'hasControls';
 }

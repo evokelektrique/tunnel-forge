@@ -87,49 +87,54 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
             title: Text(
               downloadState.isDebugTest ? t.updateTestTitle : t.updateAvailable,
             ),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (latestLabel.isNotEmpty)
-                  Text(
-                    t.updateVersionTransition(installedLabel, latestLabel),
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
+            content: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  if (latestLabel.isNotEmpty)
+                    Text(
+                      t.updateVersionTransition(installedLabel, latestLabel),
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
-                  ),
-                if (downloadState.assetName != null) ...[
-                  const SizedBox(height: 6),
-                  Text(
-                    downloadState.totalBytes > 0
-                        ? '${downloadState.assetName} (${_formatBytes(downloadState.totalBytes)})'
-                        : downloadState.assetName!,
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: colorScheme.onSurfaceVariant,
+                  if (downloadState.assetName != null) ...[
+                    const SizedBox(height: 6),
+                    Text(
+                      downloadState.totalBytes > 0
+                          ? '${downloadState.assetName} (${_formatBytes(downloadState.totalBytes)})'
+                          : downloadState.assetName!,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
-                  ),
-                ],
-                if (showProgressBar) ...[
-                  const SizedBox(height: 16),
-                  LinearProgressIndicator(
-                    key: const Key('app_update_progress_bar'),
-                    value: progressValue,
-                    color: phase == AppUpdateDialogPhase.failed
-                        ? colorScheme.error
-                        : null,
-                  ),
-                  const SizedBox(height: 8),
-                  Text(
-                    _statusText(t, downloadState),
-                    key: const Key('app_update_status_text'),
-                    style: theme.textTheme.bodySmall?.copyWith(
+                  ],
+                  if (showProgressBar) ...[
+                    const SizedBox(height: 16),
+                    LinearProgressIndicator(
+                      key: const Key('app_update_progress_bar'),
+                      value: progressValue,
                       color: phase == AppUpdateDialogPhase.failed
                           ? colorScheme.error
-                          : colorScheme.onSurfaceVariant,
+                          : null,
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        _statusText(t, downloadState),
+                        key: const Key('app_update_status_text'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: phase == AppUpdateDialogPhase.failed
+                              ? colorScheme.error
+                              : colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
             actions: [
               TextButton(

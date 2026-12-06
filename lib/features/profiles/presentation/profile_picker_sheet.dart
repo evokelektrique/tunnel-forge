@@ -69,7 +69,9 @@ class ProfilePickerSheet extends StatefulWidget {
       showDragHandle: true,
       useRootNavigator: true,
       useSafeArea: true,
-      sheetAnimationStyle: _kSheetAnimationStyle,
+      sheetAnimationStyle: MediaQuery.disableAnimationsOf(context)
+          ? AnimationStyle.noAnimation
+          : _kSheetAnimationStyle,
       backgroundColor: sheetColor,
       builder: (sheetContext) => BlocProvider.value(
         value: profilesBloc,
@@ -89,13 +91,13 @@ class ProfilePickerSheet extends StatefulWidget {
 
 class _ProfilePickerSheetState extends State<ProfilePickerSheet>
     with TickerProviderStateMixin {
-  static const Color _kFavoriteStarLight = Color(0xFFD48806);
+  static const Color _kFavoriteStarLight = Color(0xFF9A5B00);
   static const Color _kFavoriteStarDark = Color(0xFFF5C249);
   static const BoxConstraints _kCompactButtonConstraints = BoxConstraints(
-    minWidth: 40,
-    minHeight: 40,
+    minWidth: 48,
+    minHeight: 48,
   );
-  static const EdgeInsets _kCompactButtonPadding = EdgeInsets.all(8);
+  static const EdgeInsets _kCompactButtonPadding = EdgeInsets.all(12);
 
   _ProfileSheetMode _mode = _ProfileSheetMode.list;
   String? _editingProfileId;
@@ -703,7 +705,12 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
         child: Row(
           children: [
-            Expanded(child: Text(t.profiles, style: tt.titleLarge)),
+            Expanded(
+              child: Semantics(
+                header: true,
+                child: Text(t.profiles, style: tt.titleLarge),
+              ),
+            ),
             addButton,
           ],
         ),
@@ -723,11 +730,14 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
             onPressed: _exitMultiSelect,
           ),
           Expanded(
-            child: Text(
-              t.selectedCount(selectedIds.length),
-              style: tt.titleMedium,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                t.selectedCount(selectedIds.length),
+                style: tt.titleMedium,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
           ),
           IconButton(
@@ -741,26 +751,6 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
             onPressed: state.loading
                 ? null
                 : () => _toggleSelectAll(visibleProfiles, allSelected),
-          ),
-          IconButton(
-            key: const Key('multi_select_copy'),
-            tooltip: t.copyShareLinks,
-            constraints: compactConstraints,
-            padding: compactPadding,
-            icon: const Icon(Icons.copy_all_outlined),
-            onPressed: state.loading || !hasSelection
-                ? null
-                : () => _copySelectedLinks(visibleProfiles),
-          ),
-          IconButton(
-            key: const Key('multi_select_export'),
-            tooltip: t.exportTfp,
-            constraints: compactConstraints,
-            padding: compactPadding,
-            icon: const Icon(Icons.file_download_outlined),
-            onPressed: state.loading || !hasSelection
-                ? null
-                : () => _exportSelectedFiles(visibleProfiles),
           ),
           IconButton(
             key: const Key('multi_select_delete'),
@@ -777,7 +767,40 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                     _orderedSelectedIds(visibleProfiles),
                   ),
           ),
-          addButton,
+          PopupMenuButton<_MultiSelectOverflowAction>(
+            key: const Key('multi_select_more'),
+            tooltip: t.moreActions,
+            enabled: !state.loading && hasSelection,
+            icon: const Icon(Icons.more_vert),
+            onSelected: (action) async {
+              switch (action) {
+                case _MultiSelectOverflowAction.copyShareLinks:
+                  _copySelectedLinks(visibleProfiles);
+                  break;
+                case _MultiSelectOverflowAction.exportFile:
+                  await _exportSelectedFiles(visibleProfiles);
+                  break;
+              }
+            },
+            itemBuilder: (context) => [
+              PopupMenuItem<_MultiSelectOverflowAction>(
+                key: const Key('multi_select_copy'),
+                value: _MultiSelectOverflowAction.copyShareLinks,
+                child: _PopupMenuIconLabel(
+                  icon: Icons.copy_all_outlined,
+                  label: t.copyShareLinks,
+                ),
+              ),
+              PopupMenuItem<_MultiSelectOverflowAction>(
+                key: const Key('multi_select_export'),
+                value: _MultiSelectOverflowAction.exportFile,
+                child: _PopupMenuIconLabel(
+                  icon: Icons.file_download_outlined,
+                  label: t.exportTfp,
+                ),
+              ),
+            ],
+          ),
         ],
       ),
     );
@@ -1039,14 +1062,14 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                     'subscription_last_updated_${subscription.id}',
                   ),
                   style: tt.bodySmall?.copyWith(color: cs.onSurface),
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 const SizedBox(height: 2),
                 Text(
                   scheduleLabel,
                   style: tt.labelSmall?.copyWith(color: cs.onSurfaceVariant),
-                  maxLines: 1,
+                  maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
                 if (errorText != null) ...[
@@ -1054,7 +1077,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                   Text(
                     errorText,
                     style: tt.labelSmall?.copyWith(color: cs.error),
-                    maxLines: 2,
+                    maxLines: 3,
                     overflow: TextOverflow.ellipsis,
                   ),
                 ],
@@ -1075,16 +1098,18 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                     ),
                   ),
             icon: updating
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2),
+                ? const ExcludeSemantics(
+                    child: SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
                   )
                 : const Icon(Icons.refresh),
           ),
           PopupMenuButton<_SubscriptionHeaderAction>(
             key: ValueKey<String>('subscription_actions_${subscription.id}'),
-            tooltip: t.profileActions,
+            tooltip: t.subscriptionActions,
             enabled: !updating && !state.loading,
             onSelected: (action) async {
               switch (action) {
@@ -1169,9 +1194,12 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
             visibleProfiles.length,
           ),
         if (state.loading)
-          const Padding(
-            padding: EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-            child: LinearProgressIndicator(),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+            child: Semantics(
+              label: t.loading,
+              child: const LinearProgressIndicator(),
+            ),
           ),
         Expanded(
           child: visibleProfiles.isEmpty
@@ -1328,6 +1356,11 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         ? listHeight
         : editorHeight;
 
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final modeTransitionDuration = disableAnimations
+        ? Duration.zero
+        : const Duration(milliseconds: 260);
+
     return SafeArea(
       child: Material(
         color: sheetColor,
@@ -1372,17 +1405,15 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                   _exitMultiSelect();
                 }
               },
-              child: AnimatedSize(
-                duration: const Duration(milliseconds: 260),
-                curve: Curves.easeOutCubic,
-                alignment: Alignment.topCenter,
-                child: SizedBox(
+              child: () {
+                final content = SizedBox(
                   height: targetHeight,
                   child: AnimatedSwitcher(
-                    duration: const Duration(milliseconds: 260),
+                    duration: modeTransitionDuration,
                     switchInCurve: Curves.easeOutCubic,
                     switchOutCurve: Curves.easeInCubic,
                     transitionBuilder: (child, animation) {
+                      if (disableAnimations) return child;
                       final offset = Tween<Offset>(
                         begin: const Offset(0.08, 0),
                         end: Offset.zero,
@@ -1407,8 +1438,15 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                       ),
                     },
                   ),
-                ),
-              ),
+                );
+                if (disableAnimations) return content;
+                return AnimatedSize(
+                  duration: modeTransitionDuration,
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: content,
+                );
+              }(),
             );
           },
         ),
@@ -1625,61 +1663,66 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
               ),
             ),
           ),
-          ListTile(
-            selected: widget.multiSelect ? widget.checked : widget.active,
-            leading: widget.multiSelect
-                ? Checkbox(
-                    value: widget.checked,
-                    onChanged: widget.enabled ? (_) => _handleTap() : null,
-                  )
-                : null,
-            title: Row(
-              children: [
-                Flexible(
-                  child: Text(
+          Semantics(
+            checked: widget.multiSelect ? widget.checked : null,
+            child: ListTile(
+              selected: widget.multiSelect ? widget.checked : widget.active,
+              leading: widget.multiSelect
+                  ? ExcludeSemantics(
+                      child: Checkbox(
+                        value: widget.checked,
+                        onChanged: widget.enabled ? (_) => _handleTap() : null,
+                      ),
+                    )
+                  : null,
+              title: Wrap(
+                crossAxisAlignment: WrapCrossAlignment.center,
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  Text(
                     widget.title,
-                    maxLines: 1,
+                    maxLines: 2,
                     overflow: TextOverflow.ellipsis,
                     style: tt.titleSmall?.copyWith(
                       color: highlightTitle ? cs.primary : null,
                       fontWeight: highlightTitle ? FontWeight.w600 : null,
                     ),
                   ),
-                ),
-                const SizedBox(width: 8),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 6,
-                    vertical: 2,
-                  ),
-                  decoration: BoxDecoration(
-                    color: cs.secondaryContainer,
-                    borderRadius: BorderRadius.circular(6),
-                  ),
-                  child: Text(
-                    widget.protocol.shortLabel,
-                    style: tt.labelSmall?.copyWith(
-                      color: cs.onSecondaryContainer,
-                      fontWeight: FontWeight.w600,
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 6,
+                      vertical: 2,
+                    ),
+                    decoration: BoxDecoration(
+                      color: cs.secondaryContainer,
+                      borderRadius: BorderRadius.circular(6),
+                    ),
+                    child: Text(
+                      widget.protocol.shortLabel,
+                      style: tt.labelSmall?.copyWith(
+                        color: cs.onSecondaryContainer,
+                        fontWeight: FontWeight.w600,
+                      ),
                     ),
                   ),
-                ),
-              ],
+                ],
+              ),
+              subtitle: Text(
+                widget.subtitle,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+              ),
+              trailing: widget.trailing == null
+                  ? null
+                  : Listener(
+                      behavior: HitTestBehavior.translucent,
+                      onPointerDown: _handleTrailingPointerDown,
+                      child: widget.trailing,
+                    ),
+              onTap: widget.enabled ? _handleTap : null,
             ),
-            subtitle: Text(
-              widget.subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-            ),
-            trailing: widget.trailing == null
-                ? null
-                : Listener(
-                    behavior: HitTestBehavior.translucent,
-                    onPointerDown: _handleTrailingPointerDown,
-                    child: widget.trailing,
-                  ),
-            onTap: widget.enabled ? _handleTap : null,
           ),
         ],
       ),
@@ -1828,6 +1871,8 @@ class _PopupMenuIconLabel extends StatelessWidget {
 }
 
 enum _AddProfileAction { create, addSubscription, importFile, importClipboard }
+
+enum _MultiSelectOverflowAction { copyShareLinks, exportFile }
 
 enum _ProfileTileAction { edit, copyShareLink, exportFile, delete }
 
