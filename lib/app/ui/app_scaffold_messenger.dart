@@ -2,6 +2,9 @@ import 'dart:async';
 
 import 'package:material_ui/material_ui.dart';
 
+const Color _kErrorToastLight = Color(0xFFC84B45);
+const Color _kErrorToastDark = Color(0xFFB8443E);
+
 OverlayEntry? _activeToastEntry;
 Timer? _activeToastTimer;
 
@@ -12,7 +15,11 @@ void showAppSnackBar(
 }) {
   final overlay = Navigator.of(context, rootNavigator: true).overlay;
   if (overlay == null) return;
-  final cs = Theme.of(context).colorScheme;
+  final theme = Theme.of(context);
+  final cs = theme.colorScheme;
+  final errorBackground = theme.brightness == Brightness.light
+      ? _kErrorToastLight
+      : _kErrorToastDark;
 
   _dismissActiveToast();
 
@@ -25,8 +32,8 @@ void showAppSnackBar(
     builder: (overlayContext) => _AppToastOverlay(
       message: message,
       onDismiss: dismiss,
-      backgroundColor: error ? cs.error : cs.inverseSurface,
-      foregroundColor: error ? cs.onError : cs.onInverseSurface,
+      backgroundColor: error ? errorBackground : cs.inverseSurface,
+      foregroundColor: error ? Colors.white : cs.onInverseSurface,
     ),
   );
   _activeToastEntry = entry;
