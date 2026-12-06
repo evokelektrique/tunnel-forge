@@ -111,27 +111,13 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
                               vertical: 2,
                             ),
                             decoration: BoxDecoration(
-                              color: switch (widget.protocol!) {
-                                TunnelProtocol.pptp =>
-                                  colorScheme.secondaryContainer,
-                                TunnelProtocol.l2tpv3 =>
-                                  colorScheme.tertiaryContainer,
-                                TunnelProtocol.l2tp =>
-                                  colorScheme.surfaceContainerHigh,
-                              },
+                              color: colorScheme.secondaryContainer,
                               borderRadius: BorderRadius.circular(6),
                             ),
                             child: Text(
                               widget.protocol!.shortLabel,
                               style: textTheme.labelSmall?.copyWith(
-                                color: switch (widget.protocol!) {
-                                  TunnelProtocol.pptp =>
-                                    colorScheme.onSecondaryContainer,
-                                  TunnelProtocol.l2tpv3 =>
-                                    colorScheme.onTertiaryContainer,
-                                  TunnelProtocol.l2tp =>
-                                    colorScheme.onSurfaceVariant,
-                                },
+                                color: colorScheme.onSecondaryContainer,
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
