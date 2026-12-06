@@ -35,134 +35,11 @@ body:
       required: true
 
   - type: input
-    id: other_install_source
+    id: install_details
     attributes:
-      label: Other install source
-      description: If you selected Other, say where you installed TunnelForge from.
-
-  - type: input
-    id: self_built_commit
-    attributes:
-      label: Commit SHA (if Self-built / Debug)
-      description: Which commit did you build up to?
-      placeholder: e.g. a1b2c3d or git rev-parse --short HEAD
-
-  - type: input
-    id: app_version
-    attributes:
-      label: App version
-      placeholder: e.g. 1.0.0
-    validations:
-      required: true
-
-  - type: input
-    id: device_android
-    attributes:
-      label: Device model and Android version
-      placeholder: e.g. Pixel 7, Android 14
-    validations:
-      required: true
-
-  - type: dropdown
-    id: protocol
-    attributes:
-      label: Protocol
-      options:
-        - L2TP
-        - PPTP
-    validations:
-      required: true
-
-  - type: dropdown
-    id: root
-    attributes:
-      label: Root
-      options:
-        - "No"
-        - "Yes"
-    validations:
-      required: true
-
-  - type: dropdown
-    id: force_userspace_vpn
-    attributes:
-      label: Force userspace VPN instead of Root
-      options:
-        - "No"
-        - "Yes"
-        - N/A (PPTP)
-    validations:
-      required: true
-
-  - type: dropdown
-    id: ppp_auth
-    attributes:
-      label: PPP authentication
-      options:
-        - Auto
-        - MS-CHAPv2
-        - CHAP-MD5
-        - PAP
-    validations:
-      required: true
-
-  - type: dropdown
-    id: mppe
-    attributes:
-      label: MPPE
-      options:
-        - Auto
-        - "Yes"
-        - "No"
-        - N/A (L2TP)
-    validations:
-      required: true
-
-  - type: dropdown
-    id: mode
-    attributes:
-      label: Tunnel mode
-      options:
-        - Full-device VPN
-        - Proxy-only (HTTP / SOCKS5)
-    validations:
-      required: true
-
-  - type: dropdown
-    id: ipsec
-    attributes:
-      label: IPsec (IKEv1)
-      options:
-        - Enabled (IKEv1)
-        - Disabled
-        - N/A (PPTP)
-    validations:
-      required: true
-
-  - type: dropdown
-    id: routing
-    attributes:
-      label: Per-app routing
-      default: 0
-      options:
-        - "Off"
-        - Inclusive
-        - Exclusive
-    validations:
-      required: true
-
-  - type: textarea
-    id: routing_apps
-    attributes:
-      label: Apps selected for per-app routing
-      description: If you selected Inclusive or Exclusive, list each selected app and its Android package name, one per line.
-      placeholder: Firefox (org.mozilla.firefox)
-
-  - type: input
-    id: dns_mtu
-    attributes:
-      label: Custom DNS and MTU
-      placeholder: "e.g. DNS: TLS 1.1.1.1 | MTU: 1400"
+      label: Other install source or commit SHA
+      description: If you selected Other, say where you installed TunnelForge from. If Self-built / Debug, include the commit SHA (e.g. git rev-parse --short HEAD).
+      placeholder: e.g. a1b2c3d or third-party store name
 
   - type: input
     id: server_type
@@ -174,4 +51,6 @@ body:
     id: logs
     attributes:
       label: App debug logs
-      description: Export the .txt file from the Logs tab and attach it here.
+      description: Export the .txt file from the Logs tab and attach it here (also attach the .pb crash dump if prompted). If the app crashes before you can export logs, note that here and attach `adb logcat` if available.
+    validations:
+      required: true
