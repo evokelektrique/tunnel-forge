@@ -10,6 +10,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <mbedtls/platform_util.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
@@ -46,6 +47,37 @@ static char g_pptp_helper_path[512];
 static char g_pptp_bind_iface[24];
 static pthread_mutex_t g_l2tp_cfg_lock = PTHREAD_MUTEX_INITIALIZER;
 static l2tp_root_config_t g_l2tp_cfg;
+static pthread_mutex_t g_ipsec_cert_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct {
+  int configured;
+  int auth_mode;
+  char *client_cert_pem;
+  char *client_key_pem;
+  char *ca_cert_pem;
+  int has_custom_ca;
+  int verify_server_cert;
+} g_ipsec_cert_cfg;
+
+static void zeroize_and_free_pem(char **ptr) {
+  if (ptr != NULL && *ptr != NULL) {
+    mbedtls_platform_zeroize(*ptr, strlen(*ptr) + 1u);
+    free(*ptr);
+    *ptr = NULL;
+  }
+}
+
+static char *dup_pem_bounded(const char *src, size_t max_bytes) {
+  if (src == NULL || src[0] == '\0')
+    return NULL;
+  size_t len = strlen(src);
+  if (len > max_bytes)
+    return NULL;
+  char *copy = (char *)malloc(len + 1u);
+  if (copy == NULL)
+    return NULL;
+  memcpy(copy, src, len + 1u);
+  return copy;
+}
 
 static struct {
   int protocol;
@@ -96,6 +128,24 @@ void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_if
     g_l2tp_cfg.bind_iface_v6[0] = '\0';
   }
   pthread_mutex_unlock(&g_l2tp_cfg_lock);
+}
+
+void engine_set_ipsec_cert_config(int auth_mode, const char *client_cert_pem, const char *client_key_pem,
+                                  const char *ca_cert_pem, int has_custom_ca, int verify_server_cert) {
+  pthread_mutex_lock(&g_ipsec_cert_lock);
+  zeroize_and_free_pem(&g_ipsec_cert_cfg.client_cert_pem);
+  zeroize_and_free_pem(&g_ipsec_cert_cfg.client_key_pem);
+  zeroize_and_free_pem(&g_ipsec_cert_cfg.ca_cert_pem);
+  g_ipsec_cert_cfg.configured = 1;
+  g_ipsec_cert_cfg.auth_mode = auth_mode;
+  g_ipsec_cert_cfg.has_custom_ca = has_custom_ca ? 1 : 0;
+  g_ipsec_cert_cfg.verify_server_cert = verify_server_cert ? 1 : 0;
+  if (auth_mode == TUNNEL_IPSEC_AUTH_CERT) {
+    g_ipsec_cert_cfg.client_cert_pem = dup_pem_bounded(client_cert_pem, 65536u);
+    g_ipsec_cert_cfg.client_key_pem = dup_pem_bounded(client_key_pem, 65536u);
+    g_ipsec_cert_cfg.ca_cert_pem = dup_pem_bounded(ca_cert_pem, 2u * 1024u * 1024u);
+  }
+  pthread_mutex_unlock(&g_ipsec_cert_lock);
 }
 
 static proxy_packet_queue_ctx_t g_proxy_queue;
@@ -669,7 +719,39 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
     l2tp_cfg.v3_ip_encap = 0;
   }
 
-  int ike_rc = ikev1_connect_ex(server, psk, &g_state.ike, &g_state.esp, &l2tp_cfg, disable_ipv6);
+  /* Take ownership of cert/key PEM snapshot so private key material is never retained after IKE finishes. */
+  ike_auth_config_t auth_cfg;
+  memset(&auth_cfg, 0, sizeof(auth_cfg));
+  char *snap_client_cert = NULL;
+  char *snap_client_key = NULL;
+  char *snap_ca_cert = NULL;
+  pthread_mutex_lock(&g_ipsec_cert_lock);
+  if (g_ipsec_cert_cfg.configured) {
+    auth_cfg.auth_mode = g_ipsec_cert_cfg.auth_mode;
+    auth_cfg.has_custom_ca = g_ipsec_cert_cfg.has_custom_ca;
+    auth_cfg.verify_server_cert = g_ipsec_cert_cfg.verify_server_cert;
+    snap_client_cert = g_ipsec_cert_cfg.client_cert_pem;
+    snap_client_key = g_ipsec_cert_cfg.client_key_pem;
+    snap_ca_cert = g_ipsec_cert_cfg.ca_cert_pem;
+    g_ipsec_cert_cfg.client_cert_pem = NULL;
+    g_ipsec_cert_cfg.client_key_pem = NULL;
+    g_ipsec_cert_cfg.ca_cert_pem = NULL;
+  } else {
+    auth_cfg.auth_mode = (psk != NULL && psk[0] != '\0') ? TUNNEL_IPSEC_AUTH_PSK : TUNNEL_IPSEC_AUTH_NONE;
+    auth_cfg.verify_server_cert = 1;
+  }
+  pthread_mutex_unlock(&g_ipsec_cert_lock);
+
+  auth_cfg.psk = psk;
+  auth_cfg.client_cert_pem = snap_client_cert;
+  auth_cfg.client_key_pem = snap_client_key;
+  auth_cfg.ca_cert_pem = snap_ca_cert;
+
+  int ike_rc = ikev1_connect_auth(server, &auth_cfg, &g_state.ike, &g_state.esp, &l2tp_cfg, disable_ipv6);
+  zeroize_and_free_pem(&snap_client_cert);
+  zeroize_and_free_pem(&snap_client_key);
+  zeroize_and_free_pem(&snap_ca_cert);
+
   if (ike_rc != 0) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during IKE");
@@ -678,6 +760,14 @@ int tunnel_negotiate(const char *server, const char *user, const char *password,
     if (ike_rc == IKE_CONNECT_ERR_IPV6_NATT_REQUIRED) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ikev1_connect failed: IPv6 peer requires IPsec NAT-T");
       return TUNNEL_EXIT_IPV6_NATT_REQUIRED;
+    }
+    if (ike_rc == IKE_CONNECT_ERR_CERT_VERIFY_FAILED) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ikev1_connect failed: server certificate verification failed");
+      return TUNNEL_EXIT_CERT_VERIFY_FAILED;
+    }
+    if (ike_rc == IKE_CONNECT_ERR_CERT_INVALID) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ikev1_connect failed: invalid client certificate, key, or CA");
+      return TUNNEL_EXIT_CERT_INVALID;
     }
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                       "ikev1_connect failed (IPsec/IKE). Filter logcat: adb logcat -s tunnel_engine:V");

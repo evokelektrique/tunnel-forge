@@ -1,3 +1,4 @@
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
@@ -6,6 +7,7 @@ import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
 import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
 import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
 import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
@@ -116,6 +118,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   bool _anyTextInputFocused = false;
   bool _passwordVisible = false;
   bool _pskVisible = false;
+  bool _importingCert = false;
   int _lastMessageId = 0;
   String? _hydratedProfileId;
 
@@ -480,7 +483,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         state.serverErrorText != null) {
       return 0;
     }
-    if (state.userErrorText != null || state.passwordErrorText != null) {
+    if (state.userErrorText != null ||
+        state.passwordErrorText != null ||
+        state.pskErrorText != null ||
+        state.certErrorText != null) {
       return 1;
     }
     if (state.mtuErrorText != null) {
@@ -636,6 +642,562 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     );
   }
 
+  String _localizedCertParseError(
+    AppLocalizations t,
+    CertificateParseException error,
+  ) {
+    return switch (error.code) {
+      CertificateParseException.wrongPassword => t.certImportWrongPassword,
+      CertificateParseException.noRsaKey => t.certImportNoRsaKey,
+      CertificateParseException.keyMismatch => t.certImportKeyMismatch,
+      _ => t.certImportInvalidFormat,
+    };
+  }
+
+  Future<String?> _promptCertPassphrase(
+    BuildContext context, {
+    String? errorText,
+  }) async {
+    final controller = TextEditingController();
+    var obscure = true;
+    try {
+      return await showDialog<String>(
+        context: context,
+        builder: (ctx) {
+          final t = AppL10n.of(ctx);
+          return StatefulBuilder(
+            builder: (ctx, setDialogState) {
+              return AlertDialog(
+                title: Text(t.certPassphraseTitle),
+                content: SingleChildScrollView(
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Text(t.certPassphraseBody),
+                      const SizedBox(height: 12),
+                      TextField(
+                        key: const Key('cert_passphrase_field'),
+                        controller: controller,
+                        autofocus: true,
+                        obscureText: obscure,
+                        enableSuggestions: false,
+                        autocorrect: false,
+                        onSubmitted: (_) =>
+                            Navigator.of(ctx).pop(controller.text),
+                        decoration: InputDecoration(
+                          labelText: t.certPassphraseLabel,
+                          errorText: errorText,
+                          errorMaxLines: 2,
+                          suffixIcon: IconButton(
+                            tooltip: obscure ? t.showPassword : t.hidePassword,
+                            icon: Icon(
+                              obscure
+                                  ? Icons.visibility_outlined
+                                  : Icons.visibility_off_outlined,
+                            ),
+                            onPressed: () =>
+                                setDialogState(() => obscure = !obscure),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    onPressed: () => Navigator.of(ctx).pop(null),
+                    child: Text(t.cancel),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    onPressed: () => Navigator.of(ctx).pop(controller.text),
+                    child: Text(t.certImportUnlock),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      controller.dispose();
+    }
+  }
+
+  Future<Uint8List?> _pickCertFileBytes(BuildContext context) async {
+    final file = await FilePicker.pickFile(type: FileType.any);
+    if (!mounted || file == null) return null;
+    final bytes = await file.readAsBytes();
+    if (!mounted) return null;
+    if (bytes.isEmpty) {
+      showAppSnackBar(
+        this.context,
+        AppL10n.of(this.context).couldNotReadSelectedFile,
+        error: true,
+      );
+      return null;
+    }
+    return bytes;
+  }
+
+  Future<void> _importPkcs12(BuildContext context) async {
+    if (_importingCert) return;
+    final bloc = context.read<ProfileFormBloc>();
+    setState(() => _importingCert = true);
+    try {
+      final bytes = await _pickCertFileBytes(context);
+      if (bytes == null || !mounted) return;
+      String? password = '';
+      String? dialogError;
+      while (mounted) {
+        try {
+          final parsed = await VpnClient.parsePkcs12(bytes, password: password);
+          if (!mounted) return;
+          bloc.add(
+            ProfileFormPkcs12Imported(
+              clientCert: parsed.clientCertPem,
+              clientKey: parsed.clientKeyPem,
+              caCert: parsed.caCertPem,
+              clientCertSummary: parsed.clientCertSummary,
+              caCertSummary: parsed.caCertSummary,
+            ),
+          );
+          showAppSnackBar(
+            this.context,
+            AppL10n.of(this.context).certImportSuccess,
+          );
+          return;
+        } on CertificateParseException catch (error) {
+          if (!mounted) return;
+          final t = AppL10n.of(this.context);
+          if (error.code == CertificateParseException.wrongPassword) {
+            final nextPassword = await _promptCertPassphrase(
+              this.context,
+              errorText: dialogError,
+            );
+            if (nextPassword == null) return;
+            password = nextPassword;
+            dialogError = t.certImportWrongPassword;
+            continue;
+          }
+          showAppSnackBar(
+            this.context,
+            _localizedCertParseError(t, error),
+            error: true,
+          );
+          return;
+        }
+      }
+    } catch (_) {
+      if (!mounted) return;
+      showAppSnackBar(
+        this.context,
+        AppL10n.of(this.context).certImportInvalidFormat,
+        error: true,
+      );
+    } finally {
+      if (mounted) setState(() => _importingCert = false);
+    }
+  }
+
+  Future<void> _importX509Cert(
+    BuildContext context, {
+    required bool isCa,
+  }) async {
+    if (_importingCert) return;
+    final bloc = context.read<ProfileFormBloc>();
+    setState(() => _importingCert = true);
+    try {
+      final bytes = await _pickCertFileBytes(context);
+      if (bytes == null || !mounted) return;
+      final parsed = await VpnClient.parseX509Cert(bytes);
+      if (!mounted) return;
+      if (isCa) {
+        bloc.add(
+          ProfileFormCaCertImported(
+            caCert: parsed.certPem,
+            summary: parsed.summary,
+          ),
+        );
+        showAppSnackBar(
+          this.context,
+          AppL10n.of(this.context).caCertImportSuccess,
+        );
+      } else {
+        bloc.add(
+          ProfileFormClientCertImported(
+            clientCert: parsed.certPem,
+            summary: parsed.summary,
+          ),
+        );
+        showAppSnackBar(
+          this.context,
+          AppL10n.of(this.context).certImportSuccess,
+        );
+      }
+    } on CertificateParseException catch (error) {
+      if (!mounted) return;
+      final t = AppL10n.of(this.context);
+      showAppSnackBar(
+        this.context,
+        _localizedCertParseError(t, error),
+        error: true,
+      );
+    } catch (_) {
+      if (!mounted) return;
+      showAppSnackBar(
+        this.context,
+        AppL10n.of(this.context).certImportInvalidFormat,
+        error: true,
+      );
+    } finally {
+      if (mounted) setState(() => _importingCert = false);
+    }
+  }
+
+  Future<void> _importPrivateKey(BuildContext context) async {
+    if (_importingCert) return;
+    final bloc = context.read<ProfileFormBloc>();
+    setState(() => _importingCert = true);
+    try {
+      final bytes = await _pickCertFileBytes(context);
+      if (bytes == null || !mounted) return;
+      final expectedCertPem = bloc.state.clientCert;
+      String? password;
+      String? dialogError;
+      while (mounted) {
+        try {
+          final keyPem = await VpnClient.parsePrivateKey(
+            bytes,
+            password: password,
+            expectedCertPem: expectedCertPem.isEmpty ? null : expectedCertPem,
+          );
+          if (!mounted) return;
+          bloc.add(ProfileFormClientKeyImported(keyPem));
+          showAppSnackBar(
+            this.context,
+            AppL10n.of(this.context).certKeyImportSuccess,
+          );
+          return;
+        } on CertificateParseException catch (error) {
+          if (!mounted) return;
+          final t = AppL10n.of(this.context);
+          if (error.code == CertificateParseException.wrongPassword) {
+            final nextPassword = await _promptCertPassphrase(
+              this.context,
+              errorText: dialogError,
+            );
+            if (nextPassword == null) return;
+            password = nextPassword;
+            dialogError = t.certImportWrongPassword;
+            continue;
+          }
+          showAppSnackBar(
+            this.context,
+            _localizedCertParseError(t, error),
+            error: true,
+          );
+          return;
+        }
+      }
+    } catch (_) {
+      if (!mounted) return;
+      showAppSnackBar(
+        this.context,
+        AppL10n.of(this.context).certImportInvalidFormat,
+        error: true,
+      );
+    } finally {
+      if (mounted) setState(() => _importingCert = false);
+    }
+  }
+
+  Widget _buildCertificateCard(
+    BuildContext context, {
+    required Key cardKey,
+    required String title,
+    required List<Widget> statusRows,
+    String? errorText,
+    required List<Widget> actions,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final hasError = errorText != null && errorText.isNotEmpty;
+    return Container(
+      key: cardKey,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: hasError ? cs.error : cs.outlineVariant,
+          width: hasError ? 1.5 : 1,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _sectionTitle(context, title),
+          const SizedBox(height: 8),
+          ...statusRows,
+          if (hasError) ...[
+            const SizedBox(height: 8),
+            Semantics(
+              liveRegion: true,
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ExcludeSemantics(
+                    child: Icon(Icons.error_outline, size: 18, color: cs.error),
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      errorText,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.error,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(spacing: 8, runSpacing: 8, children: actions),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildCertStatusRow(
+    BuildContext context, {
+    required IconData icon,
+    required Color iconColor,
+    required String text,
+    TextStyle? textStyle,
+  }) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 1),
+          child: ExcludeSemantics(
+            child: Icon(icon, size: 18, color: iconColor),
+          ),
+        ),
+        const SizedBox(width: 8),
+        Expanded(child: Text(text, style: textStyle)),
+      ],
+    );
+  }
+
+  Widget _buildIpsecSection(
+    BuildContext context,
+    ProfileFormState state,
+    AppLocalizations t, {
+    required bool enabled,
+  }) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final hasClientCert = state.clientCert.trim().isNotEmpty;
+    final hasClientKey = state.clientKey.trim().isNotEmpty;
+    final hasCaCert = state.caCert.trim().isNotEmpty;
+    final buttonsEnabled = enabled && !_importingCert;
+
+    return Padding(
+      padding: _kSectionPadding,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          _sectionHeader(context, 'IPsec'),
+          const SizedBox(height: 12),
+          _settingDropdown<IpsecAuthMethod>(
+            dropdownKey: const Key('ipsec_auth_dropdown'),
+            label: t.ipsecAuthentication,
+            helperText: state.ipsecAuth.localizedHelperText(t),
+            value: state.ipsecAuth,
+            items: IpsecAuthMethod.orderedValues,
+            labelOf: (value) => value.localizedDropdownLabel(t),
+            enabled: enabled,
+            onChanged: (value) => context.read<ProfileFormBloc>().add(
+              ProfileFormIpsecAuthChanged(value),
+            ),
+          ),
+          if (state.ipsecAuth == IpsecAuthMethod.psk) ...[
+            const SizedBox(height: 14),
+            _secretField(
+              fieldKey: const Key('ipsec_psk_field'),
+              controller: _pskController,
+              focusNode: _pskFocusNode,
+              label: t.ipsecPsk,
+              hint: t.ipsecPskHint,
+              errorText: state.pskErrorText,
+              visible: _pskVisible,
+              showTooltip: t.showIpsecPsk,
+              hideTooltip: t.hideIpsecPsk,
+              onToggle: () => setState(() => _pskVisible = !_pskVisible),
+              onChanged: (value) => context.read<ProfileFormBloc>().add(
+                ProfileFormPskChanged(value),
+              ),
+            ),
+          ] else if (state.ipsecAuth == IpsecAuthMethod.certificate) ...[
+            const SizedBox(height: 14),
+            FilledButton.tonalIcon(
+              key: const Key('import_pkcs12_button'),
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: buttonsEnabled ? () => _importPkcs12(context) : null,
+              icon: const Icon(Icons.file_open_outlined),
+              label: Text(t.importPkcs12Bundle),
+            ),
+            _sectionSubtitle(context, t.importPkcs12BundleHelp),
+            const SizedBox(height: 14),
+            _buildCertificateCard(
+              context,
+              cardKey: const Key('client_cert_card'),
+              title: t.clientCertificateTitle,
+              errorText: state.certErrorText,
+              statusRows: [
+                _buildCertStatusRow(
+                  context,
+                  icon: hasClientCert
+                      ? Icons.verified_user_outlined
+                      : Icons.badge_outlined,
+                  iconColor: hasClientCert ? cs.primary : cs.onSurfaceVariant,
+                  text: hasClientCert
+                      ? (state.clientCertSummary.isNotEmpty
+                            ? state.clientCertSummary
+                            : t.clientCertificateImportedFallback)
+                      : t.clientCertificateNotImported,
+                  textStyle: theme.textTheme.bodyMedium?.copyWith(
+                    color: hasClientCert ? cs.onSurface : cs.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                _buildCertStatusRow(
+                  context,
+                  icon: hasClientKey
+                      ? Icons.key_outlined
+                      : Icons.key_off_outlined,
+                  iconColor: hasClientKey ? cs.primary : cs.onSurfaceVariant,
+                  text: hasClientKey ? t.clientKeyPresent : t.clientKeyMissing,
+                  textStyle: theme.textTheme.bodySmall?.copyWith(
+                    color: hasClientKey ? cs.onSurface : cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              actions: [
+                OutlinedButton.icon(
+                  key: const Key('import_client_cert_button'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed: buttonsEnabled
+                      ? () => _importX509Cert(context, isCa: false)
+                      : null,
+                  icon: const Icon(Icons.description_outlined, size: 18),
+                  label: Text(t.importClientCert),
+                ),
+                OutlinedButton.icon(
+                  key: const Key('import_client_key_button'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed: buttonsEnabled
+                      ? () => _importPrivateKey(context)
+                      : null,
+                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                  label: Text(t.importPrivateKey),
+                ),
+                if (hasClientCert || hasClientKey)
+                  TextButton(
+                    key: const Key('clear_client_cert_button'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    onPressed: buttonsEnabled
+                        ? () => context.read<ProfileFormBloc>().add(
+                            const ProfileFormClientCertCleared(),
+                          )
+                        : null,
+                    child: Text(t.clearAction),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            _buildCertificateCard(
+              context,
+              cardKey: const Key('ca_cert_card'),
+              title: t.caCertificateTitle,
+              statusRows: [
+                _buildCertStatusRow(
+                  context,
+                  icon: hasCaCert
+                      ? Icons.account_balance_outlined
+                      : Icons.shield_outlined,
+                  iconColor: hasCaCert ? cs.primary : cs.onSurfaceVariant,
+                  text: hasCaCert
+                      ? (state.caCertSummary.isNotEmpty
+                            ? state.caCertSummary
+                            : t.caCertificateImportedFallback)
+                      : t.caCertificateSystemFallback,
+                  textStyle: theme.textTheme.bodyMedium?.copyWith(
+                    color: hasCaCert ? cs.onSurface : cs.onSurfaceVariant,
+                  ),
+                ),
+              ],
+              actions: [
+                OutlinedButton.icon(
+                  key: const Key('import_ca_cert_button'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                  ),
+                  onPressed: buttonsEnabled
+                      ? () => _importX509Cert(context, isCa: true)
+                      : null,
+                  icon: const Icon(Icons.verified_outlined, size: 18),
+                  label: Text(t.importCaCert),
+                ),
+                if (hasCaCert)
+                  TextButton(
+                    key: const Key('clear_ca_cert_button'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                    ),
+                    onPressed: buttonsEnabled
+                        ? () => context.read<ProfileFormBloc>().add(
+                            const ProfileFormCaCertCleared(),
+                          )
+                        : null,
+                    child: Text(t.clearAction),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              key: const Key('verify_server_cert_switch'),
+              value: state.verifyServerCert,
+              contentPadding: EdgeInsets.zero,
+              title: _sectionTitle(context, t.verifyServerCertTitle),
+              subtitle: _sectionSubtitle(context, t.verifyServerCertHelp),
+              onChanged: !enabled
+                  ? null
+                  : (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormVerifyServerCertChanged(value),
+                    ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
   Widget _buildSecurityTab(
     BuildContext context,
     ProfileFormState state,
@@ -704,29 +1266,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           ),
         ),
         if (!state.protocol.isPptp)
-          Padding(
-            padding: _kSectionPadding,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _sectionHeader(context, 'IPsec'),
-                const SizedBox(height: 12),
-                _secretField(
-                  controller: _pskController,
-                  focusNode: _pskFocusNode,
-                  label: t.ipsecPsk,
-                  hint: t.ipsecPskHint,
-                  visible: _pskVisible,
-                  showTooltip: t.showIpsecPsk,
-                  hideTooltip: t.hideIpsecPsk,
-                  onToggle: () => setState(() => _pskVisible = !_pskVisible),
-                  onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormPskChanged(value),
-                  ),
-                ),
-              ],
-            ),
-          )
+          _buildIpsecSection(context, state, t, enabled: enabled)
         else
           Padding(
             padding: _kSectionPadding,
@@ -1006,6 +1546,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         final securityHasError =
             state.userErrorText != null ||
             state.passwordErrorText != null ||
+            state.pskErrorText != null ||
+            state.certErrorText != null ||
             state.mppeErrorText != null;
         final networkHasError =
             state.dns1ErrorText != null ||

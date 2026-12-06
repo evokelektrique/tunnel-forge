@@ -408,6 +408,13 @@ void main() {
         'gamma.example',
       );
       await tester.pump();
+      await tester.tap(find.byKey(const Key('profile_editor_tab_security')));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('ipsec_psk_field')),
+        'gamma-psk',
+      );
+      await tester.pump();
       await tester.tap(find.text('Save'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 500));

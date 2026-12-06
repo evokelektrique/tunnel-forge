@@ -17,6 +17,7 @@ import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dar
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 import 'support/fake_diagnostics_bridge.dart';
 
@@ -284,6 +285,32 @@ void main() {
       expect(logsRepository.entries.last.message, 'Copied share links count=1');
       expect(logsRepository.entries.last.message, isNot(contains('tf://')));
 
+      // Copying a certificate profile link notifies that certificates are omitted.
+      await store.upsertProfile(
+        const Profile(
+          id: 'p-cert',
+          displayName: 'Cert VPN',
+          server: 'cert.example.com',
+          user: 'alice',
+          ipsecAuth: IpsecAuthMethod.certificate,
+          verifyServerCert: false,
+        ),
+        password: 'pw',
+        psk: '',
+        clientCert: '-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----',
+        clientKey: '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
+      );
+      bloc.add(const ProfilesCopyShareLinkRequested('p-cert'));
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        bloc.state.message?.text,
+        AppL10n.current.shareLinkCopiedCertOmitted,
+      );
+      expect(
+        logsRepository.entries.last.message,
+        'Copied share links count=1 omittedCertificates=true',
+      );
+
       bloc.add(const ProfilesDeleteRequested('p6'));
       await Future<void>.delayed(Duration.zero);
       expect(
@@ -307,6 +334,7 @@ void main() {
       expect(firstBloc.state.displayName, 'Profile #1');
 
       firstBloc.add(const ProfileFormServerChanged('one.example.com'));
+      firstBloc.add(const ProfileFormPskChanged('psk-one'));
       firstBloc.add(const ProfileFormDisplayNameChanged('   '));
       firstBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
@@ -327,6 +355,7 @@ void main() {
       expect(secondBloc.state.displayName, 'Profile #2');
 
       secondBloc.add(const ProfileFormServerChanged('two.example.com'));
+      secondBloc.add(const ProfileFormPskChanged('psk-two'));
       secondBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(secondBloc.state.saved, isTrue);
@@ -459,6 +488,7 @@ void main() {
     bloc.add(const ProfileFormStarted(null));
     await Future<void>.delayed(Duration.zero);
     bloc.add(const ProfileFormServerChanged('other.example'));
+    bloc.add(const ProfileFormPskChanged('other-psk'));
     bloc.add(const ProfileFormSaveRequested());
     await Future<void>.delayed(Duration.zero);
 
@@ -564,6 +594,7 @@ void main() {
       bloc.add(const ProfileFormL2tpv3ModeChanged(L2tpv3Mode.ip115));
       bloc.add(const ProfileFormServerChanged('v3.secret.example'));
       bloc.add(const ProfileFormPasswordChanged('pw1'));
+      bloc.add(const ProfileFormPskChanged('v3-psk'));
       bloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
 

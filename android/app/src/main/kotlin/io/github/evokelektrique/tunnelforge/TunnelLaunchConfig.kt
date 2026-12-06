@@ -8,6 +8,11 @@ internal data class TunnelLaunchConfig(
     val user: String,
     val password: String,
     val psk: String,
+    val ipsecAuth: String = VpnContract.IPSEC_AUTH_NONE,
+    val verifyServerCert: Boolean = true,
+    val clientCertPem: String = "",
+    val clientKeyPem: String = "",
+    val caCertPem: String = "",
     val secretsMissing: Boolean,
     val dnsAutomatic: Boolean,
     val dnsServers: List<DnsServerConfig>,
@@ -82,6 +87,36 @@ internal data class TunnelLaunchConfig(
             val inclusivePackages = parsePackageList(args[VpnContract.ARG_SPLIT_TUNNEL_INCLUSIVE_PACKAGES])
             val exclusivePackages = parsePackageList(args[VpnContract.ARG_SPLIT_TUNNEL_EXCLUSIVE_PACKAGES])
             val protocol = VpnContract.normalizeProtocol(args[VpnContract.ARG_PROTOCOL] as? String)
+            val ipsecAuth =
+                if (protocol == VpnContract.PROTOCOL_PPTP) {
+                    VpnContract.IPSEC_AUTH_NONE
+                } else {
+                    VpnContract.normalizeIpsecAuth(args[VpnContract.ARG_IPSEC_AUTH] as? String, fallbackPsk = psk)
+                }
+            val verifyServerCert =
+                if (protocol == VpnContract.PROTOCOL_PPTP) {
+                    true
+                } else {
+                    args[VpnContract.ARG_VERIFY_SERVER_CERT] as? Boolean ?: true
+                }
+            val clientCertPem =
+                if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                    args[VpnContract.ARG_CLIENT_CERT_PEM] as? String ?: ""
+                } else {
+                    ""
+                }
+            val clientKeyPem =
+                if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                    args[VpnContract.ARG_CLIENT_KEY_PEM] as? String ?: ""
+                } else {
+                    ""
+                }
+            val caCertPem =
+                if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                    args[VpnContract.ARG_CA_CERT_PEM] as? String ?: ""
+                } else {
+                    ""
+                }
             val pppAuth = normalizePppAuth(args[VpnContract.ARG_PPP_AUTH] as? String)
             val mppe =
                 if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -115,6 +150,11 @@ internal data class TunnelLaunchConfig(
                 user = user,
                 password = password,
                 psk = psk,
+                ipsecAuth = ipsecAuth,
+                verifyServerCert = verifyServerCert,
+                clientCertPem = clientCertPem,
+                clientKeyPem = clientKeyPem,
+                caCertPem = caCertPem,
                 secretsMissing = secretsMissing,
                 dnsAutomatic = dnsAutomatic,
                 dnsServers = dnsServers,

@@ -331,6 +331,28 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       );
       return false;
     }
+    final effectiveIpsecAuth = request.effectiveIpsecAuth;
+    if (!request.protocol.isPptp &&
+        effectiveIpsecAuth == IpsecAuthMethod.psk &&
+        request.psk.isEmpty) {
+      _toast(emit, t.connectBlockedMissingPsk, error: true);
+      _logWarning(
+        'Connect blocked: IPsec PSK auth selected without a pre-shared key',
+        tag: 'tunnel',
+      );
+      return false;
+    }
+    if (!request.protocol.isPptp &&
+        effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+        (request.clientCert.trim().isEmpty ||
+            request.clientKey.trim().isEmpty)) {
+      _toast(emit, t.connectBlockedMissingCert, error: true);
+      _logWarning(
+        'Connect blocked: IPsec certificate auth selected without client certificate or key',
+        tag: 'tunnel',
+      );
+      return false;
+    }
     final splitTunnelSettings = request.splitTunnelSettings;
     if (!proxyMode &&
         splitTunnelSettings.enabled &&
@@ -428,11 +450,15 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           : request.dnsServers
                 .map((entry) => '${entry.host}[${entry.protocol.shortLabel}]')
                 .join(', ');
+      final effectiveIpsecAuth = request.effectiveIpsecAuth;
       final pskSummary = request.protocol.isPptp
           ? 'n/a (PPTP)'
-          : (request.psk.isEmpty
-                ? 'off (cleartext L2TP if server allows)'
-                : 'on');
+          : switch (effectiveIpsecAuth) {
+              IpsecAuthMethod.none => 'off (cleartext L2TP if server allows)',
+              IpsecAuthMethod.psk => 'on',
+              IpsecAuthMethod.certificate =>
+                'cert (verifyServer=${request.verifyServerCert} customCa=${request.caCert.isNotEmpty})',
+            };
       _logDebug(
         'Profile: protocol=${request.protocol.jsonValue} pppAuth=${request.pppAuth.jsonValue} mppe=${request.mppeMode.jsonValue} lcpExt=${request.lcpExtensions.jsonValue} swComp=${request.swCompression.jsonValue} multilink=${request.multilink.jsonValue} server=$host user=${request.user.isEmpty ? '(empty)' : request.user} dns=$dnsLog mtu=${request.mtu?.toString() ?? 'auto'} '
         'psk=$pskSummary '
@@ -461,7 +487,18 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           server: request.server,
           user: request.user,
           password: request.password,
-          psk: request.protocol.isPptp ? '' : request.psk,
+          psk: effectiveIpsecAuth == IpsecAuthMethod.psk ? request.psk : '',
+          ipsecAuth: effectiveIpsecAuth,
+          verifyServerCert: request.protocol.isPptp || request.verifyServerCert,
+          clientCert: effectiveIpsecAuth == IpsecAuthMethod.certificate
+              ? request.clientCert
+              : '',
+          clientKey: effectiveIpsecAuth == IpsecAuthMethod.certificate
+              ? request.clientKey
+              : '',
+          caCert: effectiveIpsecAuth == IpsecAuthMethod.certificate
+              ? request.caCert
+              : '',
           protocol: request.protocol,
           pppAuth: request.pppAuth,
           mppeMode: request.protocol.isPptp ? request.mppeMode : MppeMode.auto,

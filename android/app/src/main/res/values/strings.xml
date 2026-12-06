@@ -93,6 +93,8 @@
     <string name="tunnel_reason_engine_20">IPsec over IPv6 without root requires the server to accept NAT-T (UDP 4500).</string>
     <string name="tunnel_reason_engine_21">PPTP outer transport does not support IPv6-only servers. Use an IPv4 server address.</string>
     <string name="tunnel_reason_engine_22">IPv6-only tunnels require an MTU of at least 1280 bytes.</string>
+    <string name="tunnel_reason_engine_23">Server certificate verification failed.</string>
+    <string name="tunnel_reason_engine_24">Client certificate or private key is invalid.</string>
 
     <string name="tunnel_reason_android_1">VPN was revoked by Android.</string>
     <string name="tunnel_reason_android_2">Tunnel was stopped by Android system.</string>

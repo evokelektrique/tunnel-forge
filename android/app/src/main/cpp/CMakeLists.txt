@@ -30,6 +30,7 @@ add_library(
   util.c
   util_endian.c
   modp2048_data.c
+  ike_cert.c
   ikev1.c
   esp_udp.c
   l2tp_avps.c
@@ -85,7 +86,7 @@ target_include_directories(
 
 target_link_libraries(
   tunnel_engine
-  PRIVATE mbedcrypto log dl
+  PRIVATE mbedx509 mbedcrypto log dl
 )
 
 # Inner L2TP-in-UDP checksum: RFC 768 allows 0 = unused. Some kernels drop wrong computed checksums after ESP decap.

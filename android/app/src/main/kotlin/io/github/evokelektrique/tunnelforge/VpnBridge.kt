@@ -22,6 +22,17 @@ object VpnBridge {
     const val PPP_POLICY_ON = 1
     const val PPP_POLICY_OFF = 2
 
+    const val IPSEC_AUTH_NONE = 0
+    const val IPSEC_AUTH_PSK = 1
+    const val IPSEC_AUTH_CERT = 2
+
+    const val CERT_ERR_OK = 0
+    const val CERT_ERR_INVALID = -1
+    const val CERT_ERR_VERIFY = -2
+    const val CERT_ERR_WRONG_PASSWORD = -3
+    const val CERT_ERR_UNSUPPORTED_KEY = -4
+    const val CERT_ERR_BUFFER = -5
+
     const val EXIT_OK = 0
     const val EXIT_IKE_FAILED = 1
     const val EXIT_L2TP_FAILED = 2
@@ -45,6 +56,8 @@ object VpnBridge {
     const val EXIT_IPV6_NATT_REQUIRED = 20
     const val EXIT_PPTP_IPV6_UNSUPPORTED = 21
     const val EXIT_IPV6_MTU_TOO_SMALL = 22
+    const val EXIT_CERT_VERIFY_FAILED = 23
+    const val EXIT_CERT_INVALID = 24
 
     init {
         System.loadLibrary("tunnel_engine")
@@ -93,6 +106,23 @@ object VpnBridge {
         useRoot: Boolean,
         v3IpEncap: Boolean,
     )
+
+    @JvmStatic
+    external fun nativeSetIpsecCertConfig(
+        authMode: Int,
+        clientCertPem: String,
+        clientKeyPem: String,
+        caCertPem: String,
+        hasCustomCa: Boolean,
+        verifyServerCert: Boolean,
+    )
+
+    @JvmStatic
+    external fun nativeNormalizePrivateKeyPem(
+        rawBytes: ByteArray,
+        passphrase: String?,
+        outStatus: IntArray,
+    ): String?
 
     @JvmStatic
     external fun nativeFailure(): IntArray

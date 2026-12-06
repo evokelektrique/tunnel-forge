@@ -513,4 +513,78 @@ class QuickSettingsConfigStoreTest {
         assertNotNull(migrated)
         assertFalse(migrated!!.disableIpv6)
     }
+
+    @Test
+    fun roundTripsCertificateAuthSecretsAndMigratesLegacyV2Payload() {
+        val backing = InMemoryKeyValueStore()
+        val cipher = XorTestCipher()
+        val store = QuickSettingsConfigStore(backing, cipher)
+
+        val certPem = "-----BEGIN CERTIFICATE-----\nCLIENTCERTDATA\n-----END CERTIFICATE-----"
+        val keyPem = "-----BEGIN PRIVATE KEY-----\nCLIENTKEYSECRET\n-----END PRIVATE KEY-----"
+        val caPem = "-----BEGIN CERTIFICATE-----\nCACERTDATA\n-----END CERTIFICATE-----"
+        val parsed =
+            TunnelLaunchConfig.fromMap(
+                mapOf(
+                    VpnContract.ARG_SERVER to "vpn.cert.example",
+                    VpnContract.ARG_PROTOCOL to VpnContract.PROTOCOL_L2TP,
+                    VpnContract.ARG_USER to "alice",
+                    VpnContract.ARG_PASSWORD to "pw-cert",
+                    VpnContract.ARG_IPSEC_AUTH to VpnContract.IPSEC_AUTH_CERT,
+                    VpnContract.ARG_VERIFY_SERVER_CERT to false,
+                    VpnContract.ARG_CLIENT_CERT_PEM to certPem,
+                    VpnContract.ARG_CLIENT_KEY_PEM to keyPem,
+                    VpnContract.ARG_CA_CERT_PEM to caPem,
+                ),
+            )
+        assertNotNull(parsed)
+        assertEquals(VpnContract.IPSEC_AUTH_CERT, parsed!!.ipsecAuth)
+        assertFalse(parsed.verifyServerCert)
+        assertEquals(certPem, parsed.clientCertPem)
+        assertEquals(keyPem, parsed.clientKeyPem)
+        assertEquals(caPem, parsed.caCertPem)
+
+        store.save(parsed)
+        val rawStored = backing.values.values.joinToString("|")
+        assertFalse(rawStored.contains("CLIENTKEYSECRET"))
+        assertFalse(rawStored.contains("CLIENTCERTDATA"))
+        assertFalse(rawStored.contains("CACERTDATA"))
+
+        val loaded = store.load()
+        assertNotNull(loaded)
+        assertEquals(parsed, loaded)
+
+        // PPTP clamps ipsecAuth to none and drops cert secrets.
+        store.save(parsed.copy(protocol = VpnContract.PROTOCOL_PPTP))
+        val pptpLoaded = store.load()
+        assertNotNull(pptpLoaded)
+        assertEquals(VpnContract.IPSEC_AUTH_NONE, pptpLoaded!!.ipsecAuth)
+        assertEquals("", pptpLoaded.clientCertPem)
+        assertEquals("", pptpLoaded.clientKeyPem)
+        assertEquals("", pptpLoaded.caCertPem)
+
+        // Simulate legacy schema v2 with 2-field secret payload (password + psk) and no ipsec_auth key.
+        val legacyOut = java.io.ByteArrayOutputStream()
+        java.io.DataOutputStream(legacyOut).use { data ->
+            val pw = "legacy-pw".toByteArray(Charsets.UTF_8)
+            val psk = "legacy-psk".toByteArray(Charsets.UTF_8)
+            data.writeInt(pw.size)
+            data.write(pw)
+            data.writeInt(psk.size)
+            data.write(psk)
+        }
+        backing.values["schema_version"] = 2
+        backing.values["protocol"] = VpnContract.PROTOCOL_L2TP
+        backing.values["secrets"] = cipher.encrypt(legacyOut.toByteArray())
+        backing.values.remove("ipsec_auth")
+        backing.values.remove("verify_server_cert")
+
+        val migrated = store.load()
+        assertNotNull(migrated)
+        assertEquals(VpnContract.IPSEC_AUTH_PSK, migrated!!.ipsecAuth)
+        assertTrue(migrated.verifyServerCert)
+        assertEquals("legacy-pw", migrated.password)
+        assertEquals("legacy-psk", migrated.psk)
+        assertEquals("", migrated.clientCertPem)
+    }
 }

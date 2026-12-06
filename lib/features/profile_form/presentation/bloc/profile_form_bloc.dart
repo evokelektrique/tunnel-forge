@@ -81,6 +81,92 @@ final class ProfileFormPskChanged extends ProfileFormEvent {
   List<Object?> get props => [value];
 }
 
+final class ProfileFormIpsecAuthChanged extends ProfileFormEvent {
+  const ProfileFormIpsecAuthChanged(this.value);
+
+  final IpsecAuthMethod value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
+final class ProfileFormVerifyServerCertChanged extends ProfileFormEvent {
+  const ProfileFormVerifyServerCertChanged(this.value);
+
+  final bool value;
+
+  @override
+  List<Object?> get props => [value];
+}
+
+final class ProfileFormPkcs12Imported extends ProfileFormEvent {
+  const ProfileFormPkcs12Imported({
+    required this.clientCert,
+    required this.clientKey,
+    required this.caCert,
+    required this.clientCertSummary,
+    required this.caCertSummary,
+  });
+
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
+  final String clientCertSummary;
+  final String caCertSummary;
+
+  @override
+  List<Object?> get props => [
+    clientCert,
+    clientKey,
+    caCert,
+    clientCertSummary,
+    caCertSummary,
+  ];
+}
+
+final class ProfileFormClientCertImported extends ProfileFormEvent {
+  const ProfileFormClientCertImported({
+    required this.clientCert,
+    required this.summary,
+  });
+
+  final String clientCert;
+  final String summary;
+
+  @override
+  List<Object?> get props => [clientCert, summary];
+}
+
+final class ProfileFormClientKeyImported extends ProfileFormEvent {
+  const ProfileFormClientKeyImported(this.clientKey);
+
+  final String clientKey;
+
+  @override
+  List<Object?> get props => [clientKey];
+}
+
+final class ProfileFormClientCertCleared extends ProfileFormEvent {
+  const ProfileFormClientCertCleared();
+}
+
+final class ProfileFormCaCertImported extends ProfileFormEvent {
+  const ProfileFormCaCertImported({
+    required this.caCert,
+    required this.summary,
+  });
+
+  final String caCert;
+  final String summary;
+
+  @override
+  List<Object?> get props => [caCert, summary];
+}
+
+final class ProfileFormCaCertCleared extends ProfileFormEvent {
+  const ProfileFormCaCertCleared();
+}
+
 final class ProfileFormDnsAutomaticChanged extends ProfileFormEvent {
   const ProfileFormDnsAutomaticChanged(this.value);
 
@@ -236,6 +322,14 @@ class ProfileFormState extends Equatable {
     this.user = '',
     this.password = '',
     this.psk = '',
+    this.ipsecAuth = IpsecAuthMethod.psk,
+    this.verifyServerCert = true,
+    this.clientCert = '',
+    this.clientKey = '',
+    this.caCert = '',
+    this.clientCertSummary = '',
+    this.caCertSummary = '',
+    this.validationAttempted = false,
     this.dnsAutomatic = true,
     this.dns1 = '',
     this.dns1Protocol = DnsProtocol.dnsOverUdp,
@@ -269,6 +363,14 @@ class ProfileFormState extends Equatable {
   final String user;
   final String password;
   final String psk;
+  final IpsecAuthMethod ipsecAuth;
+  final bool verifyServerCert;
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
+  final String clientCertSummary;
+  final String caCertSummary;
+  final bool validationAttempted;
   final bool dnsAutomatic;
   final String dns1;
   final DnsProtocol dns1Protocol;
@@ -316,6 +418,27 @@ class ProfileFormState extends Equatable {
       Profile.isIncompatiblePppAuthAndMppe(protocol, pppAuth, mppeMode)
       ? AppL10n.current.mppeRequiresMschapV2
       : null;
+  String? get pskErrorText =>
+      !protocol.isPptp &&
+          ipsecAuth == IpsecAuthMethod.psk &&
+          validationAttempted &&
+          psk.isEmpty
+      ? AppL10n.current.ipsecPskRequired
+      : null;
+  String? get certErrorText {
+    if (protocol.isPptp ||
+        ipsecAuth != IpsecAuthMethod.certificate ||
+        !validationAttempted) {
+      return null;
+    }
+    if (clientCert.trim().isEmpty) {
+      return AppL10n.current.ipsecClientCertRequired;
+    }
+    if (clientKey.trim().isEmpty) {
+      return AppL10n.current.ipsecClientKeyRequired;
+    }
+    return null;
+  }
 
   ProfileFormState copyWith({
     String? profileId,
@@ -329,6 +452,14 @@ class ProfileFormState extends Equatable {
     String? user,
     String? password,
     String? psk,
+    IpsecAuthMethod? ipsecAuth,
+    bool? verifyServerCert,
+    String? clientCert,
+    String? clientKey,
+    String? caCert,
+    String? clientCertSummary,
+    String? caCertSummary,
+    bool? validationAttempted,
     bool? dnsAutomatic,
     String? dns1,
     DnsProtocol? dns1Protocol,
@@ -364,6 +495,14 @@ class ProfileFormState extends Equatable {
       user: user ?? this.user,
       password: password ?? this.password,
       psk: psk ?? this.psk,
+      ipsecAuth: ipsecAuth ?? this.ipsecAuth,
+      verifyServerCert: verifyServerCert ?? this.verifyServerCert,
+      clientCert: clientCert ?? this.clientCert,
+      clientKey: clientKey ?? this.clientKey,
+      caCert: caCert ?? this.caCert,
+      clientCertSummary: clientCertSummary ?? this.clientCertSummary,
+      caCertSummary: caCertSummary ?? this.caCertSummary,
+      validationAttempted: validationAttempted ?? this.validationAttempted,
       dnsAutomatic: dnsAutomatic ?? this.dnsAutomatic,
       dns1: dns1 ?? this.dns1,
       dns1Protocol: dns1Protocol ?? this.dns1Protocol,
@@ -403,6 +542,14 @@ class ProfileFormState extends Equatable {
     user,
     password,
     psk,
+    ipsecAuth,
+    verifyServerCert,
+    clientCert,
+    clientKey,
+    caCert,
+    clientCertSummary,
+    caCertSummary,
+    validationAttempted,
     dnsAutomatic,
     dns1,
     dns1Protocol,
@@ -508,6 +655,69 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     on<ProfileFormPskChanged>(
       (event, emit) => emit(state.copyWith(psk: event.value, saved: false)),
     );
+    on<ProfileFormIpsecAuthChanged>(
+      (event, emit) => emit(
+        state.copyWith(
+          ipsecAuth: event.value,
+          validationAttempted: false,
+          saved: false,
+        ),
+      ),
+    );
+    on<ProfileFormVerifyServerCertChanged>(
+      (event, emit) =>
+          emit(state.copyWith(verifyServerCert: event.value, saved: false)),
+    );
+    on<ProfileFormPkcs12Imported>(
+      (event, emit) => emit(
+        state.copyWith(
+          clientCert: event.clientCert,
+          clientKey: event.clientKey,
+          caCert: event.caCert.isNotEmpty ? event.caCert : state.caCert,
+          clientCertSummary: event.clientCertSummary,
+          caCertSummary: event.caCert.isNotEmpty
+              ? event.caCertSummary
+              : state.caCertSummary,
+          saved: false,
+        ),
+      ),
+    );
+    on<ProfileFormClientCertImported>(
+      (event, emit) => emit(
+        state.copyWith(
+          clientCert: event.clientCert,
+          clientCertSummary: event.summary,
+          saved: false,
+        ),
+      ),
+    );
+    on<ProfileFormClientKeyImported>(
+      (event, emit) =>
+          emit(state.copyWith(clientKey: event.clientKey, saved: false)),
+    );
+    on<ProfileFormClientCertCleared>(
+      (event, emit) => emit(
+        state.copyWith(
+          clientCert: '',
+          clientKey: '',
+          clientCertSummary: '',
+          saved: false,
+        ),
+      ),
+    );
+    on<ProfileFormCaCertImported>(
+      (event, emit) => emit(
+        state.copyWith(
+          caCert: event.caCert,
+          caCertSummary: event.summary,
+          saved: false,
+        ),
+      ),
+    );
+    on<ProfileFormCaCertCleared>(
+      (event, emit) =>
+          emit(state.copyWith(caCert: '', caCertSummary: '', saved: false)),
+    );
     on<ProfileFormDnsAutomaticChanged>(
       (event, emit) =>
           emit(state.copyWith(dnsAutomatic: event.value, saved: false)),
@@ -576,6 +786,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
   Profile? _initialProfile;
   String _initialPassword = '';
   String _initialPsk = '';
+  String _initialClientCert = '';
+  String _initialClientKey = '';
+  String _initialCaCert = '';
 
   static Future<bool> _defaultRootDetector() =>
       AppInfoBridge().isRootDetected();
@@ -601,13 +814,26 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         ? <String>[
             ...Profile.changedFieldNames(_initialProfile!, profile),
             if (_initialPassword != state.password) 'password',
-            if (!profile.protocol.isPptp && _initialPsk != state.psk) 'psk',
+            if (profile.effectiveIpsecAuth == IpsecAuthMethod.psk &&
+                _initialPsk != state.psk)
+              'psk',
+            if (profile.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+                _initialClientCert != state.clientCert)
+              'clientCert',
+            if (profile.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+                _initialClientKey != state.clientKey)
+              'clientKey',
+            if (profile.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+                _initialCaCert != state.caCert)
+              'caCert',
           ]
         : null;
     _log(
       LogLevel.debug,
       'Profile $action$suffix profile=${profile.id} '
       'protocol=${profile.protocol.jsonValue} '
+      'ipsecAuth=${profile.effectiveIpsecAuth.jsonValue} '
+      '${profile.effectiveIpsecAuth == IpsecAuthMethod.certificate ? 'verifyServerCert=${profile.effectiveVerifyServerCert} customCa=${state.caCert.isNotEmpty} ' : ''}'
       '${profile.protocol == TunnelProtocol.l2tpv3 ? 'l2tpv3Mode=${profile.l2tpv3Mode.jsonValue} ' : ''}'
       'pppAuth=${profile.pppAuth.jsonValue} '
       'mppe=${profile.mppeMode.jsonValue} '
@@ -623,7 +849,20 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     _isNewProfile = false;
     _initialProfile = profile;
     _initialPassword = state.password;
-    _initialPsk = profile.protocol.isPptp ? '' : state.psk;
+    _initialPsk = profile.effectiveIpsecAuth == IpsecAuthMethod.psk
+        ? state.psk
+        : '';
+    _initialClientCert =
+        profile.effectiveIpsecAuth == IpsecAuthMethod.certificate
+        ? state.clientCert
+        : '';
+    _initialClientKey =
+        profile.effectiveIpsecAuth == IpsecAuthMethod.certificate
+        ? state.clientKey
+        : '';
+    _initialCaCert = profile.effectiveIpsecAuth == IpsecAuthMethod.certificate
+        ? state.caCert
+        : '';
   }
 
   Future<void> _refreshRootDetection() async {
@@ -643,6 +882,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       _initialProfile = null;
       _initialPassword = '';
       _initialPsk = '';
+      _initialClientCert = '';
+      _initialClientKey = '';
+      _initialCaCert = '';
       final existing = await _profilesRepository.loadProfiles();
       final defaultName = ProfileStore.nextDefaultProfileName(
         existing.map((p) => p.displayName),
@@ -654,6 +896,14 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           clearLoadError: true,
           displayName: defaultName,
           protocol: TunnelProtocol.l2tp,
+          ipsecAuth: IpsecAuthMethod.psk,
+          verifyServerCert: true,
+          clientCert: '',
+          clientKey: '',
+          caCert: '',
+          clientCertSummary: '',
+          caCertSummary: '',
+          validationAttempted: false,
           server: 'vpn.example.com',
           user: '',
           password: '',
@@ -693,9 +943,19 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       return;
     }
     final profile = row.profile;
+    final effectiveAuth = profile.effectiveIpsecAuth;
     _initialProfile = profile;
     _initialPassword = row.password;
-    _initialPsk = profile.protocol.isPptp ? '' : row.psk;
+    _initialPsk = effectiveAuth == IpsecAuthMethod.psk ? row.psk : '';
+    _initialClientCert = effectiveAuth == IpsecAuthMethod.certificate
+        ? row.clientCert
+        : '';
+    _initialClientKey = effectiveAuth == IpsecAuthMethod.certificate
+        ? row.clientKey
+        : '';
+    _initialCaCert = effectiveAuth == IpsecAuthMethod.certificate
+        ? row.caCert
+        : '';
     emit(
       state.copyWith(
         profileId: profile.id,
@@ -703,6 +963,14 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         clearLoadError: true,
         displayName: profile.displayName,
         protocol: profile.protocol,
+        ipsecAuth: effectiveAuth,
+        verifyServerCert: profile.effectiveVerifyServerCert,
+        clientCert: row.clientCert,
+        clientKey: row.clientKey,
+        caCert: row.caCert,
+        clientCertSummary: profile.effectiveClientCertSummary,
+        caCertSummary: profile.effectiveCaCertSummary,
+        validationAttempted: false,
         server: profile.server,
         user: profile.user,
         password: row.password,
@@ -780,6 +1048,41 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       emit(_messageState(mppeErrorText));
       return null;
     }
+    if (!state.protocol.isPptp &&
+        state.ipsecAuth == IpsecAuthMethod.psk &&
+        state.psk.isEmpty) {
+      _log(LogLevel.debug, 'Profile save blocked: empty ipsec psk');
+      emit(
+        _messageState(
+          AppL10n.current.ipsecPskRequired,
+          validationAttempted: true,
+        ),
+      );
+      return null;
+    }
+    if (!state.protocol.isPptp &&
+        state.ipsecAuth == IpsecAuthMethod.certificate) {
+      if (state.clientCert.trim().isEmpty) {
+        _log(LogLevel.debug, 'Profile save blocked: missing client cert');
+        emit(
+          _messageState(
+            AppL10n.current.ipsecClientCertRequired,
+            validationAttempted: true,
+          ),
+        );
+        return null;
+      }
+      if (state.clientKey.trim().isEmpty) {
+        _log(LogLevel.debug, 'Profile save blocked: missing client key');
+        emit(
+          _messageState(
+            AppL10n.current.ipsecClientKeyRequired,
+            validationAttempted: true,
+          ),
+        );
+        return null;
+      }
+    }
     if (!state.dnsAutomatic) {
       final dns1ErrorText = state.dns1ErrorText;
       if (dns1ErrorText != null) {
@@ -811,12 +1114,23 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         ? trimmedDisplayName
         : (trimmedFallback.isNotEmpty ? trimmedFallback : serverTrim);
 
+    final effectiveIpsecAuth = state.protocol.isPptp
+        ? IpsecAuthMethod.none
+        : state.ipsecAuth;
     return Profile(
       id: state.profileId,
       displayName: resolvedDisplayName,
       server: serverTrim,
       user: state.user,
       protocol: state.protocol,
+      ipsecAuth: effectiveIpsecAuth,
+      verifyServerCert: state.protocol.isPptp || state.verifyServerCert,
+      clientCertSummary: effectiveIpsecAuth == IpsecAuthMethod.certificate
+          ? state.clientCertSummary.trim()
+          : '',
+      caCertSummary: effectiveIpsecAuth == IpsecAuthMethod.certificate
+          ? state.caCertSummary.trim()
+          : '',
       pppAuth: state.pppAuth,
       mppeMode: state.protocol.isPptp ? state.mppeMode : MppeMode.auto,
       lcpExtensions: state.lcpExtensions,
@@ -872,10 +1186,20 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       ),
     );
     try {
+      final effectiveAuth = profile.effectiveIpsecAuth;
       await _profilesRepository.upsertProfile(
         profile,
         password: state.password,
-        psk: state.protocol.isPptp ? '' : state.psk,
+        psk: effectiveAuth == IpsecAuthMethod.psk ? state.psk : '',
+        clientCert: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.clientCert
+            : '',
+        clientKey: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.clientKey
+            : '',
+        caCert: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.caCert
+            : '',
         selectAsLastProfile: _canSelectAsLastProfile?.call() ?? true,
       );
       _logSaved(profile);
@@ -920,10 +1244,20 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     );
     try {
       await _profilesRepository.resetSecureStorage();
+      final effectiveAuth = profile.effectiveIpsecAuth;
       await _profilesRepository.upsertProfile(
         profile,
         password: state.password,
-        psk: state.protocol.isPptp ? '' : state.psk,
+        psk: effectiveAuth == IpsecAuthMethod.psk ? state.psk : '',
+        clientCert: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.clientCert
+            : '',
+        clientKey: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.clientKey
+            : '',
+        caCert: effectiveAuth == IpsecAuthMethod.certificate
+            ? state.caCert
+            : '',
         selectAsLastProfile: _canSelectAsLastProfile?.call() ?? true,
       );
       _logSaved(profile, afterReset: true);
@@ -947,6 +1281,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     String message, {
     bool? saving,
     bool? secureStorageWriteFailed,
+    bool? validationAttempted,
   }) {
     return state.copyWith(
       saving: saving ?? false,
@@ -954,6 +1289,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       message: message,
       saved: false,
       secureStorageWriteFailed: secureStorageWriteFailed,
+      validationAttempted: validationAttempted,
     );
   }
 }

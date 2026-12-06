@@ -56,4 +56,20 @@ void main() {
       expect(redacted, contains('loopBracket=[::1]:8080'));
     },
   );
+
+  test('redacts PEM certificate/key blocks and certificate field keys', () {
+    const sample =
+        'clientCert=abc clientKey=def caCert=ghi passphrase=secretpw '
+        '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw\n-----END PRIVATE KEY----- '
+        '-----BEGIN CERTIFICATE-----\nMIIDXTCCAkWgAwIBAgIJALa\n-----END CERTIFICATE-----';
+    final redacted = redactLogMessage(sample);
+    expect(redacted, isNot(contains('MIIEvQIBADAN')));
+    expect(redacted, isNot(contains('MIIDXTCCAkWg')));
+    expect(redacted, isNot(contains('secretpw')));
+    expect(redacted, contains('[REDACTED_PEM]'));
+    expect(redacted, contains('clientCert=[REDACTED]'));
+    expect(redacted, contains('clientKey=[REDACTED]'));
+    expect(redacted, contains('caCert=[REDACTED]'));
+    expect(redacted, contains('passphrase=[REDACTED]'));
+  });
 }

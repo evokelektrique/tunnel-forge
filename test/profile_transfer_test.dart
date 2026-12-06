@@ -1375,5 +1375,113 @@ void main() {
         }
       },
     );
+
+    test(
+      'round-trips certificate profiles via .tfp and omits certs in tf:// links',
+      () {
+        const certEnvelope = ProfileTransferEnvelope(
+          protocol: TunnelProtocol.l2tp,
+          ipsecAuth: IpsecAuthMethod.certificate,
+          verifyServerCert: false,
+          clientCert:
+              '-----BEGIN CERTIFICATE-----\nLEAF\n-----END CERTIFICATE-----',
+          clientKey:
+              '-----BEGIN PRIVATE KEY-----\nPRIV\n-----END PRIVATE KEY-----',
+          caCert:
+              '-----BEGIN CERTIFICATE-----\nROOT\n-----END CERTIFICATE-----',
+          clientCertSummary: 'alice • 2030-01-01',
+          caCertSummary: 'Root CA • 2035-01-01',
+          displayName: 'Cert Office',
+          server: 'vpn.cert.example',
+          user: 'alice',
+          password: 'pw',
+          psk: '',
+          dnsAutomatic: true,
+          dns1Host: '',
+          dns1Protocol: DnsProtocol.dnsOverUdp,
+          dns2Host: '',
+          dns2Protocol: DnsProtocol.dnsOverUdp,
+        );
+
+        final decodedJson = ProfileTransferEnvelope.fromFileJson(
+          certEnvelope.toFileJson(),
+        );
+        expect(decodedJson.effectiveIpsecAuth, IpsecAuthMethod.certificate);
+        expect(decodedJson.verifyServerCert, isFalse);
+        expect(decodedJson.clientCert, certEnvelope.clientCert);
+        expect(decodedJson.clientKey, certEnvelope.clientKey);
+        expect(decodedJson.caCert, certEnvelope.caCert);
+        expect(decodedJson.clientCertSummary, 'alice • 2030-01-01');
+        expect(decodedJson.caCertSummary, 'Root CA • 2035-01-01');
+        expect(decodedJson.psk, isEmpty);
+
+        // tf:// omits cert/key/CA while preserving ipsecAuth=cert & verifyServerCert=0.
+        final uri = certEnvelope.toTfUri();
+        expect(uri, contains('ipsecAuth=cert'));
+        expect(uri, contains('verifyServerCert=0'));
+        expect(uri, isNot(contains('BEGIN CERTIFICATE')));
+        expect(uri, isNot(contains('BEGIN PRIVATE KEY')));
+
+        final decodedUri = ProfileTransferEnvelope.fromTfUri(uri);
+        expect(decodedUri.effectiveIpsecAuth, IpsecAuthMethod.certificate);
+        expect(decodedUri.verifyServerCert, isFalse);
+        expect(decodedUri.clientCert, isEmpty);
+        expect(decodedUri.clientKey, isEmpty);
+        expect(decodedUri.caCert, isEmpty);
+
+        // Rejects missing cert/key in .tfp when ipsecAuth=cert.
+        expect(
+          () => ProfileTransferEnvelope.fromJsonMap({
+            'v': ProfileTransferEnvelope.currentVersion,
+            'protocol': 'l2tp',
+            'ipsecAuth': 'cert',
+            'displayName': 'Incomplete Cert',
+            'server': 'vpn.cert.example',
+            'user': 'alice',
+            'password': 'pw',
+            'dnsAutomatic': true,
+            'dns1Host': '',
+            'dns1Protocol': 'dnsOverUdp',
+            'dns2Host': '',
+            'dns2Protocol': 'dnsOverUdp',
+          }),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.clientCertRequired,
+            ),
+          ),
+        );
+
+        // Rejects explicit ipsecAuth=psk with blank psk in .tfp and tf://.
+        expect(
+          () => ProfileTransferEnvelope.fromTfUri(
+            'tf://vpn.example.com?protocol=l2tp&ipsecAuth=psk',
+          ),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.pskRequired,
+            ),
+          ),
+        );
+
+        // Rejects invalid ipsecAuth value.
+        expect(
+          () => ProfileTransferEnvelope.fromTfUri(
+            'tf://vpn.example.com?protocol=l2tp&ipsecAuth=invalid',
+          ),
+          throwsA(
+            isA<ProfileTransferFormatException>().having(
+              (e) => e.code,
+              'code',
+              ProfileTransferErrorCode.unsupportedIpsecAuth,
+            ),
+          ),
+        );
+      },
+    );
   });
 }

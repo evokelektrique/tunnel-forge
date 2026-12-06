@@ -51,6 +51,8 @@ internal object TunnelReconnectPolicy {
             exitCode == VpnBridge.EXIT_IPV6_NATT_REQUIRED ||
             exitCode == VpnBridge.EXIT_PPTP_IPV6_UNSUPPORTED ||
             exitCode == VpnBridge.EXIT_IPV6_MTU_TOO_SMALL ||
+            exitCode == VpnBridge.EXIT_CERT_VERIFY_FAILED ||
+            exitCode == VpnBridge.EXIT_CERT_INVALID ||
             exitCode == VpnBridge.EXIT_BAD_ARGS ||
             exitCode == VpnBridge.EXIT_PROXY_NOT_IMPLEMENTED ||
             exitCode == VpnBridge.EXIT_STOPPED ||

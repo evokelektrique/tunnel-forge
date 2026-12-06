@@ -43,6 +43,10 @@ void main() {
       (state) => !state.loading && state.profileId.isNotEmpty,
     );
     await dispatch(
+      const ProfileFormPskChanged('test-psk'),
+      (state) => state.psk == 'test-psk',
+    );
+    await dispatch(
       const ProfileFormDnsAutomaticChanged(false),
       (state) => !state.dnsAutomatic,
     );
@@ -162,6 +166,7 @@ void main() {
       final toggledFuture = rootedBloc.stream.firstWhere(
         (state) => state.forceUserspaceVpn,
       );
+      rootedBloc.add(const ProfileFormPskChanged('test-psk'));
       rootedBloc.add(const ProfileFormForceUserspaceVpnChanged(true));
       await toggledFuture;
 
@@ -201,6 +206,10 @@ void main() {
       expect(bloc.state.multilink, PppSettingMode.auto);
 
       await dispatch(
+        const ProfileFormPskChanged('test-psk'),
+        (state) => state.psk == 'test-psk',
+      );
+      await dispatch(
         const ProfileFormLcpExtensionsChanged(LcpExtensionsMode.off),
         (state) => state.lcpExtensions == LcpExtensionsMode.off,
       );
@@ -218,6 +227,91 @@ void main() {
       expect(stored.lcpExtensions, LcpExtensionsMode.off);
       expect(stored.swCompression, PppSettingMode.on);
       expect(stored.multilink, PppSettingMode.off);
+    },
+  );
+
+  test(
+    'validates IPsec auth requirements and persists certificate auth settings',
+    () async {
+      await dispatch(
+        const ProfileFormStarted(null),
+        (state) => !state.loading && state.profileId.isNotEmpty,
+      );
+      expect(bloc.state.ipsecAuth, IpsecAuthMethod.psk);
+
+      // Saving PSK mode without a PSK is blocked.
+      var prevMsg = bloc.state.messageId;
+      var blocked = await dispatch(
+        const ProfileFormSaveRequested(),
+        (state) => state.messageId > prevMsg,
+      );
+      expect(blocked.saved, isFalse);
+      expect(blocked.message, AppL10n.current.ipsecPskRequired);
+      expect(blocked.pskErrorText, AppL10n.current.ipsecPskRequired);
+
+      // Switching to Certificate mode requires both client cert and RSA key.
+      await dispatch(
+        const ProfileFormIpsecAuthChanged(IpsecAuthMethod.certificate),
+        (state) => state.ipsecAuth == IpsecAuthMethod.certificate,
+      );
+      prevMsg = bloc.state.messageId;
+      blocked = await dispatch(
+        const ProfileFormSaveRequested(),
+        (state) => state.messageId > prevMsg,
+      );
+      expect(blocked.saved, isFalse);
+      expect(blocked.message, AppL10n.current.ipsecClientCertRequired);
+
+      await dispatch(
+        const ProfileFormClientCertImported(
+          clientCert:
+              '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+          summary: 'client.example • 2030-01-01',
+        ),
+        (state) => state.clientCert.isNotEmpty,
+      );
+      prevMsg = bloc.state.messageId;
+      blocked = await dispatch(
+        const ProfileFormSaveRequested(),
+        (state) => state.messageId > prevMsg,
+      );
+      expect(blocked.saved, isFalse);
+      expect(blocked.message, AppL10n.current.ipsecClientKeyRequired);
+
+      await dispatch(
+        const ProfileFormClientKeyImported(
+          '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+        ),
+        (state) => state.clientKey.isNotEmpty,
+      );
+      await dispatch(
+        const ProfileFormCaCertImported(
+          caCert: '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+          summary: 'Root CA • 2035-01-01',
+        ),
+        (state) => state.caCert.isNotEmpty,
+      );
+      await dispatch(
+        const ProfileFormVerifyServerCertChanged(false),
+        (state) => !state.verifyServerCert,
+      );
+
+      final saved = await dispatch(
+        const ProfileFormSaveRequested(),
+        (state) => state.saved,
+      );
+      expect(saved.saved, isTrue);
+
+      final loaded = await store.loadProfileWithSecrets(saved.profileId);
+      expect(loaded, isNotNull);
+      expect(loaded!.profile.ipsecAuth, IpsecAuthMethod.certificate);
+      expect(loaded.profile.verifyServerCert, isFalse);
+      expect(loaded.profile.clientCertSummary, 'client.example • 2030-01-01');
+      expect(loaded.profile.caCertSummary, 'Root CA • 2035-01-01');
+      expect(loaded.clientCert, contains('BEGIN CERTIFICATE'));
+      expect(loaded.clientKey, contains('BEGIN PRIVATE KEY'));
+      expect(loaded.caCert, contains('CA'));
+      expect(loaded.secretsMissing, isFalse);
     },
   );
 }

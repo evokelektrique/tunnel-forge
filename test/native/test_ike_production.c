@@ -133,28 +133,40 @@ void tunnel_engine_log(int prio, const char *tag, const char *fmt, ...) {
   (void)fmt;
 }
 int main(void) {
-  uint8_t sa[256];
+  uint8_t sa[512];
   size_t n = build_p1_sa(sa, sizeof(sa), 0);
-  assert(n == 120u && sa[15] == 4);
+  assert(n == 204u && sa[15] == 7);
   size_t off = 16;
-  const unsigned groups[] = {14, 14, 2, 2};
-  for (unsigned i = 0; i < 4; i++) {
+  const unsigned groups[] = {14, 14, 14, 14, 14, 2, 2};
+  for (unsigned i = 0; i < 7; i++) {
     size_t len = util_read_be16(sa + off + 2);
     assert(len >= 8 && off + len <= n);
     assert(util_read_be16(sa + off + len - 2) == groups[i]);
-    assert(sa[off] == (i == 3 ? IKE_PT_NONE : IKE_PT_T));
+    assert(sa[off] == (i == 6 ? IKE_PT_NONE : IKE_PT_T));
     off += len;
   }
   assert(off == n);
 
-  uint8_t sa_compat[256];
-  size_t n_compat = build_p1_sa(sa_compat, sizeof(sa_compat), 1);
-  assert(n_compat == 168u && sa_compat[15] == 4);
+  uint8_t sa_rsa[512];
+  size_t n_rsa = build_p1_sa_for_auth(sa_rsa, sizeof(sa_rsa), 0, IKE_AUTH_RSA_SIG);
+  assert(n_rsa == 204u && sa_rsa[15] == 7);
   off = 16u;
-  for (unsigned i = 0; i < 4; i++) {
+  for (unsigned i = 0; i < 7; i++) {
+    size_t len = util_read_be16(sa_rsa + off + 2);
+    assert(util_read_be16(sa_rsa + off + len - 8) == 0x8003u);
+    assert(util_read_be16(sa_rsa + off + len - 6) == IKE_AUTH_RSA_SIG);
+    off += len;
+  }
+  assert(off == n_rsa);
+
+  uint8_t sa_compat[512];
+  size_t n_compat = build_p1_sa(sa_compat, sizeof(sa_compat), 1);
+  assert(n_compat == 288u && sa_compat[15] == 7);
+  off = 16u;
+  for (unsigned i = 0; i < 7; i++) {
     size_t len = util_read_be16(sa_compat + off + 2);
     assert(len >= 20u && off + len <= n_compat);
-    assert(sa_compat[off] == (i == 3 ? IKE_PT_NONE : IKE_PT_T));
+    assert(sa_compat[off] == (i == 6 ? IKE_PT_NONE : IKE_PT_T));
     assert(util_read_be16(sa_compat + off + len - 12u) == 0x800bu);
     assert(util_read_be16(sa_compat + off + len - 10u) == 0x0001u);
     assert(util_read_be16(sa_compat + off + len - 8u) == 0x000cu);
@@ -165,13 +177,13 @@ int main(void) {
   assert(off == n_compat);
 
   uint8_t icookie[8] = {1, 2, 3, 4, 5, 6, 7, 8};
-  uint8_t mm1_pkt[512];
+  uint8_t mm1_pkt[1024];
   size_t mm1_primary_len = ike_build_mm1_packet(mm1_pkt, sizeof(mm1_pkt), icookie, sa, n, IKE_MM1_PRIMARY);
-  assert(mm1_primary_len == 172u);
-  assert(util_read_be32(mm1_pkt + 24) == 172u);
+  assert(mm1_primary_len == 280u);
+  assert(util_read_be32(mm1_pkt + 24) == 280u);
   size_t mm1_compat_len = ike_build_mm1_packet(mm1_pkt, sizeof(mm1_pkt), icookie, sa_compat, n_compat, IKE_MM1_COMPAT);
-  assert(mm1_compat_len == 300u);
-  assert(util_read_be32(mm1_pkt + 24) == 300u);
+  assert(mm1_compat_len == 444u);
+  assert(util_read_be32(mm1_pkt + 24) == 444u);
   size_t walk = 28u;
   uint8_t np = mm1_pkt[16];
   int vid_count = 0;
@@ -183,7 +195,7 @@ int main(void) {
     np = mm1_pkt[walk];
     walk += pl;
   }
-  assert(walk == mm1_compat_len && np == IKE_PT_NONE && vid_count == 5);
+  assert(walk == mm1_compat_len && np == IKE_PT_NONE && vid_count == 6);
   uint8_t dh[256] = {1};
   size_t size = 1;
   assert(normalize_dh_value(dh, &size, sizeof(dh), 128) == 0);
@@ -227,6 +239,99 @@ int main(void) {
 
   std_mm2[48] = 0x99;
   assert(extract_mm2_p1_selection(std_mm2, sizeof(std_mm2), sa2, sizeof(sa2), &sa2_len, &p1_aes, &dh_group) == -1);
+
+  /* MM2 with AES-256 + SHA-256 + RSA_SIG + MODP2048 + Cisco/MS fragmentation VID. */
+  {
+    uint8_t rsa_mm2[100] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
+                            0x18, 0x01, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64,
+                            /* SA payload (len=48, next=VID) */
+                            0x0d, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                            0x24, 0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x1c, 0x01, 0x01, 0x00, 0x00, 0x80, 0x01,
+                            0x00, 0x07, 0x80, 0x0e, 0x01, 0x00, 0x80, 0x02, 0x00, 0x04, 0x80, 0x03, 0x00, 0x03, 0x80,
+                            0x04, 0x00, 0x0e,
+                            /* VID payload (len=24, next=NONE): fragmentation VID */
+                            0x00, 0x00, 0x00, 0x18, 0x40, 0x48, 0xb7, 0xd5, 0x6e, 0xbc, 0xe8, 0x85, 0x25, 0xe7, 0xde,
+                            0x7f, 0x00, 0xd6, 0xc2, 0xd3, 0x80, 0x00, 0x00, 0x00};
+    int aes_bits = 0, sha256 = 0, frag = 0;
+    assert(extract_mm2_p1_selection_ex(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_RSA_SIG, sa2, sizeof(sa2), &sa2_len,
+                                       &aes_bits, &sha256, &dh_group, &frag) == 0);
+    assert(aes_bits == 256 && sha256 == 1 && dh_group == 14 && frag == 1);
+    /* Must reject when PSK auth was expected. */
+    assert(extract_mm2_p1_selection_ex(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len, &aes_bits,
+                                       &sha256, &dh_group, &frag) == -1);
+  }
+
+  /* AES-256 large (>2000B) encrypt/decrypt + RFC 2409 App B key expansion with SHA-1 SKEYID_e (20B -> 32B). */
+  {
+    uint8_t skeyid_e_sha1[20];
+    memset(skeyid_e_sha1, 0x42, sizeof(skeyid_e_sha1));
+    uint8_t aes256_key[32];
+    assert(derive_p1_key(0, skeyid_e_sha1, sizeof(skeyid_e_sha1), aes256_key, sizeof(aes256_key)) == 0);
+    uint8_t big_plain[2345];
+    for (size_t i = 0u; i < sizeof(big_plain); i++)
+      big_plain[i] = (uint8_t)(i * 13u + 7u);
+    uint8_t big_ct[2400], big_dec[2400];
+    uint8_t iv256[16] = {9}, iv256_copy[16] = {9}, iv256_out[16];
+    size_t ct_len = 0u, dec_len = 0u;
+    assert(isakmp_aes_encrypt(aes256_key, 256, iv256, big_plain, sizeof(big_plain), big_ct, sizeof(big_ct), &ct_len) ==
+           0);
+    assert(ct_len >= sizeof(big_plain) && (ct_len % 16u) == 0u);
+    assert(isakmp_aes_decrypt(aes256_key, 256, iv256_copy, big_ct, ct_len, big_dec, sizeof(big_dec), &dec_len,
+                              iv256_out) == 0);
+    assert(dec_len == ct_len && memcmp(big_dec, big_plain, sizeof(big_plain)) == 0);
+    assert(memcmp(iv256, iv256_out, 16u) == 0);
+  }
+
+  /* IKEv1 fragmentation split and reassembly: in-order, out-of-order + duplicate, and malformed rejection. */
+  {
+    uint8_t full[3200];
+    memset(full, 0xAB, sizeof(full));
+    memcpy(full, icookie, 8u);
+    for (size_t i = 0u; i < 8u; i++)
+      full[8u + i] = (uint8_t)(0x80u + i);
+    full[16] = IKE_PT_ID;
+    full[17] = 0x10u;
+    full[18] = IKE_EXCH_MAIN;
+    full[19] = IKE_FLAG_ENC;
+    util_write_be32(full + 20u, 0u);
+    util_write_be32(full + 24u, (uint32_t)sizeof(full));
+
+    uint8_t f1[1300], f2[1300], f3[1300];
+    size_t f1_len = 0u, f2_len = 0u, f3_len = 0u;
+    assert(ike_build_fragment(full, sizeof(full), 1u, 1u, 0, 0u, 1160u, f1, sizeof(f1), &f1_len) == 0);
+    assert(ike_build_fragment(full, sizeof(full), 1u, 2u, 0, 1160u, 1160u, f2, sizeof(f2), &f2_len) == 0);
+    assert(ike_build_fragment(full, sizeof(full), 1u, 3u, 1, 2320u, sizeof(full) - 2320u, f3, sizeof(f3), &f3_len) ==
+           0);
+
+    uint8_t reassembled[4096];
+    size_t reasm_len = 0u;
+    ike_frag_reasm_t reasm;
+    ike_frag_reasm_init(&reasm);
+    assert(ike_frag_reasm_feed(&reasm, f1, f1_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    assert(ike_frag_reasm_feed(&reasm, f2, f2_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    assert(ike_frag_reasm_feed(&reasm, f3, f3_len, reassembled, sizeof(reassembled), &reasm_len) == 1);
+    assert(reasm_len == sizeof(full) && memcmp(reassembled, full, sizeof(full)) == 0);
+
+    /* Out-of-order + identical duplicate tolerance. */
+    memset(reassembled, 0, sizeof(reassembled));
+    reasm_len = 0u;
+    assert(ike_frag_reasm_feed(&reasm, f3, f3_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    assert(ike_frag_reasm_feed(&reasm, f1, f1_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    assert(ike_frag_reasm_feed(&reasm, f1, f1_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    assert(ike_frag_reasm_feed(&reasm, f2, f2_len, reassembled, sizeof(reassembled), &reasm_len) == 1);
+    assert(reasm_len == sizeof(full) && memcmp(reassembled, full, sizeof(full)) == 0);
+
+    /* Reject frag_num == 0 and conflicting duplicate payload. */
+    uint8_t bad_frag[1300];
+    memcpy(bad_frag, f1, f1_len);
+    bad_frag[34] = 0u;
+    assert(ike_frag_reasm_feed(&reasm, bad_frag, f1_len, reassembled, sizeof(reassembled), &reasm_len) == -1);
+    memcpy(bad_frag, f1, f1_len);
+    assert(ike_frag_reasm_feed(&reasm, f1, f1_len, reassembled, sizeof(reassembled), &reasm_len) == 0);
+    bad_frag[40] ^= 0xFFu;
+    assert(ike_frag_reasm_feed(&reasm, bad_frag, f1_len, reassembled, sizeof(reassembled), &reasm_len) == -1);
+    ike_frag_reasm_free(&reasm);
+  }
 
   int fd1 = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
   assert(fd1 >= 0);

@@ -5,8 +5,10 @@
 #include "engine.h"
 #include "esp_udp.h"
 #include "gvisor_bridge.h"
+#include "ike_cert.h"
 
 #include <android/log.h>
+#include <mbedtls/platform_util.h>
 #include <signal.h>
 #include <stdlib.h>
 
@@ -164,6 +166,61 @@ static void native_set_l2tp_runtime_config(JNIEnv *env, jclass clazz, jstring jh
     (*env)->ReleaseStringUTFChars(env, jbind_iface, bind_iface);
   if (bind_iface_v6 != NULL)
     (*env)->ReleaseStringUTFChars(env, jbind_iface_v6, bind_iface_v6);
+}
+
+static void native_set_ipsec_cert_config(JNIEnv *env, jclass clazz, jint jauth_mode, jstring jclient_cert_pem,
+                                         jstring jclient_key_pem, jstring jca_cert_pem, jboolean jhas_custom_ca,
+                                         jboolean jverify_server_cert) {
+  (void)clazz;
+  const char *client_cert = jclient_cert_pem != NULL ? (*env)->GetStringUTFChars(env, jclient_cert_pem, NULL) : NULL;
+  const char *client_key = jclient_key_pem != NULL ? (*env)->GetStringUTFChars(env, jclient_key_pem, NULL) : NULL;
+  const char *ca_cert = jca_cert_pem != NULL ? (*env)->GetStringUTFChars(env, jca_cert_pem, NULL) : NULL;
+  engine_set_ipsec_cert_config((int)jauth_mode, client_cert, client_key, ca_cert, jhas_custom_ca == JNI_TRUE ? 1 : 0,
+                               jverify_server_cert == JNI_TRUE ? 1 : 0);
+  if (client_cert != NULL)
+    (*env)->ReleaseStringUTFChars(env, jclient_cert_pem, client_cert);
+  if (client_key != NULL)
+    (*env)->ReleaseStringUTFChars(env, jclient_key_pem, client_key);
+  if (ca_cert != NULL)
+    (*env)->ReleaseStringUTFChars(env, jca_cert_pem, ca_cert);
+}
+
+static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyteArray jraw_bytes, jstring jpassphrase,
+                                                jintArray jout_status) {
+  (void)clazz;
+  int status = IKE_CERT_ERR_INVALID;
+  jstring result = NULL;
+  if (jraw_bytes == NULL)
+    goto finish;
+  jsize raw_len = (*env)->GetArrayLength(env, jraw_bytes);
+  if (raw_len <= 0 || raw_len > 65536)
+    goto finish;
+
+  jbyte *raw = (*env)->GetByteArrayElements(env, jraw_bytes, NULL);
+  if (raw == NULL)
+    goto finish;
+  const char *passphrase = jpassphrase != NULL ? (*env)->GetStringUTFChars(env, jpassphrase, NULL) : NULL;
+
+  char *pem_out = (char *)malloc(16384u);
+  if (pem_out != NULL) {
+    status = ike_cert_normalize_private_key_pem((const uint8_t *)raw, (size_t)raw_len, passphrase, pem_out, 16384u);
+    if (status == IKE_CERT_OK) {
+      result = (*env)->NewStringUTF(env, pem_out);
+    }
+    mbedtls_platform_zeroize(pem_out, 16384u);
+    free(pem_out);
+  }
+
+  if (passphrase != NULL)
+    (*env)->ReleaseStringUTFChars(env, jpassphrase, passphrase);
+  (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
+
+finish:
+  if (jout_status != NULL && (*env)->GetArrayLength(env, jout_status) >= 1) {
+    jint s = (jint)status;
+    (*env)->SetIntArrayRegion(env, jout_status, 0, 1, &s);
+  }
+  return result;
 }
 
 static jint native_start_loop(JNIEnv *env, jclass clazz, jint tun_fd) {
@@ -461,6 +518,10 @@ static int register_vpn_bridge(JNIEnv *env) {
       {"nativeSetPptpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)native_set_pptp_runtime_config},
       {"nativeSetL2tpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
        (void *)native_set_l2tp_runtime_config},
+      {"nativeSetIpsecCertConfig", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
+       (void *)native_set_ipsec_cert_config},
+      {"nativeNormalizePrivateKeyPem", "([BLjava/lang/String;[I)Ljava/lang/String;",
+       (void *)native_normalize_private_key_pem},
       {"nativeStartLoop", "(I)I", (void *)native_start_loop},
       {"nativeStartProxyLoop", "()I", (void *)native_start_proxy_loop},
       {"nativeGvisorStart", "([IZ[BIZI)I", (void *)native_gvisor_start},

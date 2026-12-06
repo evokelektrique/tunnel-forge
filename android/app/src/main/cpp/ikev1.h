@@ -8,6 +8,18 @@
 #include <sys/socket.h>
 
 #define IKE_CONNECT_ERR_IPV6_NATT_REQUIRED (-3)
+#define IKE_CONNECT_ERR_CERT_VERIFY_FAILED (-4)
+#define IKE_CONNECT_ERR_CERT_INVALID (-5)
+
+typedef struct {
+  int auth_mode; /* TUNNEL_IPSEC_AUTH_NONE / PSK / CERT */
+  const char *psk;
+  const char *client_cert_pem;
+  const char *client_key_pem;
+  const char *ca_cert_pem; /* Custom CA PEM or AndroidCAStore PEM bundle */
+  int has_custom_ca;       /* 1 -> emit CERTREQ for custom CA Subject DN */
+  int verify_server_cert;  /* 1 -> enforce server Name, IDir, and KU/EKU checks */
+} ike_auth_config_t;
 
 typedef struct {
   uint8_t icookie[8];
@@ -23,8 +35,11 @@ typedef struct {
   size_t skeyid_d_len;
   uint8_t iv_phase1[16];
   int nat_t;
-  /** Phase 1 uses AES-128-CBC instead of 3DES (same MODP2048 DH). */
+  /** Phase 1 uses AES-CBC instead of 3DES (key width in p1_aes_bits; 0 defaults to 128 when p1_aes is set). */
   int p1_aes;
+  int p1_aes_bits;
+  /** Phase 1 uses SHA-256 instead of SHA-1 for PRF, hashes, and IV derivation. */
+  int p1_sha256;
   /** Connected UDP socket used for IKE/XFRM L2TP or ESP (-1 when Tier 2 uses root helper stream). */
   int esp_fd;
   /** Non-zero when Kernel XFRM caps TUN/PPP MTU to avoid inner UDP fragmentation past SP selectors. */
@@ -50,6 +65,12 @@ int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_k
  */
 int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
                      const l2tp_root_config_t *root_cfg, int disable_ipv6);
+
+/**
+ * Full IKEv1 connect supporting None, PSK, and X.509 RSA Signature authentication.
+ */
+int ikev1_connect_auth(const char *server, const ike_auth_config_t *auth_cfg, ike_session_t *ike, esp_keys_t *esp,
+                       const l2tp_root_config_t *root_cfg, int disable_ipv6);
 
 /**
  * Best-effort encrypted ISAKMP Informational Delete for active ESP and Phase-1 SAs.

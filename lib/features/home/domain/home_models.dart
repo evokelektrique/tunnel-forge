@@ -28,16 +28,30 @@ class ProfileSecretRow extends Equatable {
     required this.profile,
     required this.password,
     required this.psk,
+    this.clientCert = '',
+    this.clientKey = '',
+    this.caCert = '',
     this.secretsMissing = false,
   });
 
   final Profile profile;
   final String password;
   final String psk;
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
   final bool secretsMissing;
 
   @override
-  List<Object?> get props => [profile, password, psk, secretsMissing];
+  List<Object?> get props => [
+    profile,
+    password,
+    psk,
+    clientCert,
+    clientKey,
+    caCert,
+    secretsMissing,
+  ];
 }
 
 class TunnelHostUpdate extends Equatable {
@@ -97,6 +111,11 @@ class TunnelConnectRequest extends Equatable {
     required this.user,
     required this.password,
     required this.psk,
+    this.ipsecAuth,
+    this.verifyServerCert = true,
+    this.clientCert = '',
+    this.clientKey = '',
+    this.caCert = '',
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
@@ -121,6 +140,11 @@ class TunnelConnectRequest extends Equatable {
   final String user;
   final String password;
   final String psk;
+  final IpsecAuthMethod? ipsecAuth;
+  final bool verifyServerCert;
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
@@ -137,6 +161,15 @@ class TunnelConnectRequest extends Equatable {
   final SplitTunnelSettings splitTunnelSettings;
   final ProxySettings proxySettings;
 
+  IpsecAuthMethod get effectiveIpsecAuth {
+    if (protocol.isPptp) return IpsecAuthMethod.none;
+    if (ipsecAuth != null) return ipsecAuth!;
+    if (clientCert.isNotEmpty || clientKey.isNotEmpty) {
+      return IpsecAuthMethod.certificate;
+    }
+    return psk.isNotEmpty ? IpsecAuthMethod.psk : IpsecAuthMethod.none;
+  }
+
   @override
   List<Object?> get props => [
     attemptId,
@@ -146,6 +179,11 @@ class TunnelConnectRequest extends Equatable {
     user,
     password,
     psk,
+    effectiveIpsecAuth,
+    verifyServerCert,
+    clientCert,
+    clientKey,
+    caCert,
     protocol,
     pppAuth,
     mppeMode,
@@ -172,6 +210,11 @@ class QuickSettingsProfileConfig extends Equatable {
     required this.user,
     required this.password,
     required this.psk,
+    this.ipsecAuth,
+    this.verifyServerCert = true,
+    this.clientCert = '',
+    this.clientKey = '',
+    this.caCert = '',
     this.protocol = TunnelProtocol.l2tp,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
@@ -196,6 +239,11 @@ class QuickSettingsProfileConfig extends Equatable {
   final String user;
   final String password;
   final String psk;
+  final IpsecAuthMethod? ipsecAuth;
+  final bool verifyServerCert;
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
   final TunnelProtocol protocol;
   final PppAuthMethod pppAuth;
   final MppeMode mppeMode;
@@ -213,6 +261,15 @@ class QuickSettingsProfileConfig extends Equatable {
   final SplitTunnelSettings splitTunnelSettings;
   final ProxySettings proxySettings;
 
+  IpsecAuthMethod get effectiveIpsecAuth {
+    if (protocol.isPptp) return IpsecAuthMethod.none;
+    if (ipsecAuth != null) return ipsecAuth!;
+    if (clientCert.isNotEmpty || clientKey.isNotEmpty) {
+      return IpsecAuthMethod.certificate;
+    }
+    return psk.isNotEmpty ? IpsecAuthMethod.psk : IpsecAuthMethod.none;
+  }
+
   @override
   List<Object?> get props => [
     profileId,
@@ -221,6 +278,11 @@ class QuickSettingsProfileConfig extends Equatable {
     user,
     password,
     psk,
+    effectiveIpsecAuth,
+    verifyServerCert,
+    clientCert,
+    clientKey,
+    caCert,
     protocol,
     pppAuth,
     mppeMode,

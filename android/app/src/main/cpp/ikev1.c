@@ -7,7 +7,9 @@
 #include "ikev1_internal.h"
 
 #include "engine.h"
+#include "ike_cert.h"
 #include <mbedtls/constant_time.h>
+#include <mbedtls/platform_util.h>
 
 #include <android/log.h>
 #include <arpa/inet.h>
@@ -32,6 +34,10 @@
 
 #define LOG_TAG "tunnel_engine"
 #define IKE_ROOT_FALLBACK (-2)
+#define IKE_MAX_MSG_BYTES 16384u
+#define IKE_FRAG_MAX_COUNT 16u
+#define IKE_FRAG_THRESHOLD 1200u
+#define IKE_FRAG_CHUNK 1160u
 #if defined(TUNNEL_FORGE_DEBUG_ESP_KEYMAT) && TUNNEL_FORGE_DEBUG_ESP_KEYMAT
 static unsigned s_ike_keymap_log_once;
 static unsigned s_ike_keymat_variants_log_once;
@@ -146,6 +152,8 @@ extern const uint8_t rfc3526_modp2048_p[256];
 
 static const uint8_t k_vid_rfc3947[IKE_VID_RFC3947_LEN] = {0x4a, 0x13, 0x1c, 0x81, 0x07, 0x03, 0x58, 0x45,
                                                            0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f};
+static const uint8_t k_vid_frag[IKE_VID_FRAG_LEN] = {0x40, 0x48, 0xb7, 0xd5, 0x6e, 0xbc, 0xe8, 0x85, 0x25, 0xe7,
+                                                     0xde, 0x7f, 0x00, 0xd6, 0xc2, 0xd3, 0x80, 0x00, 0x00, 0x00};
 
 static int resolve_udp_candidates(const char *host, uint16_t port, int disable_ipv6, struct sockaddr_storage *outs,
                                   socklen_t *olens, size_t max_outs, size_t *out_count) {
@@ -487,6 +495,8 @@ static int cleartext_l2tp_ip115(const char *server, int disable_ipv6, ike_sessio
   return 0;
 }
 
+static size_t ike_hash_len(int use_sha256) { return use_sha256 ? 32u : 20u; }
+
 static int prf_hmac_sha1(const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen, uint8_t out[20]) {
   const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
   mbedtls_md_context_t ctx;
@@ -500,6 +510,32 @@ static int prf_hmac_sha1(const uint8_t *key, size_t keylen, const uint8_t *data,
   mbedtls_md_hmac_finish(&ctx, out);
   mbedtls_md_free(&ctx);
   return 0;
+}
+
+static int ike_prf(int use_sha256, const uint8_t *key, size_t keylen, const uint8_t *data, size_t datalen,
+                   uint8_t out[32]) {
+  if (!use_sha256)
+    return prf_hmac_sha1(key, keylen, data, datalen, out);
+  const mbedtls_md_info_t *md = mbedtls_md_info_from_type(MBEDTLS_MD_SHA256);
+  mbedtls_md_context_t ctx;
+  mbedtls_md_init(&ctx);
+  if (md == NULL || mbedtls_md_setup(&ctx, md, 1) != 0) {
+    mbedtls_md_free(&ctx);
+    return -1;
+  }
+  mbedtls_md_hmac_starts(&ctx, key, keylen);
+  mbedtls_md_hmac_update(&ctx, data, datalen);
+  mbedtls_md_hmac_finish(&ctx, out);
+  mbedtls_md_free(&ctx);
+  return 0;
+}
+
+static void ike_digest(int use_sha256, const uint8_t *data, size_t datalen, uint8_t out[32]) {
+  if (use_sha256) {
+    mbedtls_sha256_ret(data, datalen, out, 0);
+  } else {
+    mbedtls_sha1_ret(data, datalen, out);
+  }
 }
 
 /* IKEv1 represents MODP public values and the shared secret at the negotiated
@@ -529,14 +565,274 @@ static int normalize_dh_value(uint8_t *buf, size_t *len, size_t capacity, size_t
  */
 static long long ike_now_ms(void);
 
+typedef struct {
+  uint8_t icookie[8];
+  uint8_t rcookie[8];
+  uint16_t frag_id;
+  uint8_t active;
+  uint8_t last_num;
+  uint8_t *slots[IKE_FRAG_MAX_COUNT];
+  size_t slot_lens[IKE_FRAG_MAX_COUNT];
+  size_t total_bytes;
+} ike_frag_reasm_t;
+
+static void ike_frag_reasm_init(ike_frag_reasm_t *r) {
+  if (r != NULL)
+    memset(r, 0, sizeof(*r));
+}
+
+static void ike_frag_reasm_free(ike_frag_reasm_t *r) {
+  if (r == NULL)
+    return;
+  for (size_t i = 0u; i < IKE_FRAG_MAX_COUNT; i++) {
+    if (r->slots[i] != NULL) {
+      free(r->slots[i]);
+      r->slots[i] = NULL;
+    }
+    r->slot_lens[i] = 0u;
+  }
+  r->active = 0u;
+  r->last_num = 0u;
+  r->frag_id = 0u;
+  r->total_bytes = 0u;
+}
+
+static int ike_frag_is_fragment(const uint8_t *pkt, size_t len) {
+  return (pkt != NULL && len >= 36u && pkt[16] == IKE_PT_FRAG && (pkt[19] & IKE_FLAG_ENC) == 0u);
+}
+
+/*
+ * Feed one IKEv1 fragmentation datagram (Payload Type 132) into the reassembler.
+ * Returns: 1 = complete reassembled ISAKMP message written to out/out_len,
+ *          0 = valid fragment stored (waiting for remaining fragments),
+ *         -1 = malformed, conflicting, or oversized fragment.
+ */
+static int ike_frag_reasm_feed(ike_frag_reasm_t *r, const uint8_t *pkt, size_t len, uint8_t *out, size_t out_cap,
+                               size_t *out_len) {
+  if (r == NULL || !ike_frag_is_fragment(pkt, len) || out == NULL || out_len == NULL)
+    return -1;
+  uint32_t isakmp_len = util_read_be32(pkt + 24);
+  if (isakmp_len < 36u || isakmp_len > len)
+    return -1;
+  uint16_t plen = util_read_be16(pkt + 30);
+  if (plen < 8u || 28u + (size_t)plen > isakmp_len)
+    return -1;
+
+  uint16_t frag_id = util_read_be16(pkt + 32);
+  uint8_t frag_num = pkt[34];
+  uint8_t frag_flags = pkt[35];
+  if (frag_num < 1u || frag_num > IKE_FRAG_MAX_COUNT)
+    return -1;
+
+  const uint8_t *data = pkt + 36u;
+  size_t dlen = (size_t)plen - 8u;
+  if (dlen == 0u || dlen > IKE_MAX_MSG_BYTES)
+    return -1;
+
+  if (!r->active) {
+    memcpy(r->icookie, pkt, 8u);
+    memcpy(r->rcookie, pkt + 8u, 8u);
+    r->frag_id = frag_id;
+    r->active = 1u;
+  } else {
+    if (memcmp(r->icookie, pkt, 8u) != 0 || memcmp(r->rcookie, pkt + 8u, 8u) != 0)
+      return -1;
+    if (r->frag_id != frag_id) {
+      /* Peer started a new fragmented transmission (e.g. retransmit with new frag_id). */
+      ike_frag_reasm_free(r);
+      memcpy(r->icookie, pkt, 8u);
+      memcpy(r->rcookie, pkt + 8u, 8u);
+      r->frag_id = frag_id;
+      r->active = 1u;
+    }
+  }
+
+  size_t idx = (size_t)(frag_num - 1u);
+  if (r->last_num != 0u && frag_num > r->last_num)
+    return -1;
+
+  if ((frag_flags & 0x01u) != 0u) {
+    if (r->last_num != 0u && r->last_num != frag_num)
+      return -1;
+    for (size_t i = (size_t)frag_num; i < IKE_FRAG_MAX_COUNT; i++) {
+      if (r->slots[i] != NULL)
+        return -1;
+    }
+    r->last_num = frag_num;
+  }
+
+  if (r->slots[idx] != NULL) {
+    if (r->slot_lens[idx] == dlen && memcmp(r->slots[idx], data, dlen) == 0)
+      return 0; /* Identical duplicate fragment; keep waiting. */
+    return -1;
+  }
+
+  if (r->total_bytes + dlen > IKE_MAX_MSG_BYTES)
+    return -1;
+
+  uint8_t *copy = (uint8_t *)malloc(dlen);
+  if (copy == NULL)
+    return -1;
+  memcpy(copy, data, dlen);
+  r->slots[idx] = copy;
+  r->slot_lens[idx] = dlen;
+  r->total_bytes += dlen;
+
+  if (r->last_num == 0u)
+    return 0;
+  for (size_t i = 0u; i < (size_t)r->last_num; i++) {
+    if (r->slots[i] == NULL)
+      return 0;
+  }
+
+  if (r->total_bytes < 28u || r->total_bytes > out_cap) {
+    ike_frag_reasm_free(r);
+    return -1;
+  }
+  size_t pos = 0u;
+  for (size_t i = 0u; i < (size_t)r->last_num; i++) {
+    memcpy(out + pos, r->slots[i], r->slot_lens[i]);
+    pos += r->slot_lens[i];
+  }
+  ike_frag_reasm_free(r);
+
+  if (util_read_be32(out + 24) != (uint32_t)pos)
+    return -1;
+  *out_len = pos;
+  return 1;
+}
+
+static int ike_build_fragment(const uint8_t *full_pkt, size_t full_len, uint16_t frag_id, uint8_t frag_num, int is_last,
+                              size_t offset, size_t chunk_len, uint8_t *frag_out, size_t frag_cap,
+                              size_t *frag_len_out) {
+  if (full_pkt == NULL || full_len < 28u || chunk_len == 0u || offset > full_len || chunk_len > full_len - offset ||
+      frag_out == NULL || frag_len_out == NULL) {
+    return -1;
+  }
+  size_t total = 28u + 8u + chunk_len;
+  if (total > frag_cap || 8u + chunk_len > 65535u)
+    return -1;
+
+  memcpy(frag_out, full_pkt, 16u); /* ICOOKIE + RCOOKIE */
+  frag_out[16] = IKE_PT_FRAG;
+  frag_out[17] = 0x10u;
+  frag_out[18] = full_pkt[18];                /* Exchange type */
+  frag_out[19] = 0u;                          /* Fragment wrapper is unencrypted */
+  memcpy(frag_out + 20u, full_pkt + 20u, 4u); /* Message ID */
+  util_write_be32(frag_out + 24u, (uint32_t)total);
+
+  frag_out[28] = IKE_PT_NONE;
+  frag_out[29] = 0u;
+  util_write_be16(frag_out + 30u, (uint16_t)(8u + chunk_len));
+  util_write_be16(frag_out + 32u, frag_id);
+  frag_out[34] = frag_num;
+  frag_out[35] = is_last ? 0x01u : 0x00u;
+  memcpy(frag_out + 36u, full_pkt + offset, chunk_len);
+  *frag_len_out = total;
+  return 0;
+}
+
+static int ike_send_datagram(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
+                             const uint8_t *pkt, size_t pkt_len, int prefix4500, int *out_errno) {
+  uint8_t stack_wr[2048];
+  uint8_t *heap_wr = NULL;
+  const uint8_t *sendptr = pkt;
+  size_t sendlen = pkt_len;
+  if (prefix4500) {
+    if (pkt_len > IKE_MAX_MSG_BYTES) {
+      if (out_errno != NULL)
+        *out_errno = EMSGSIZE;
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_datagram: packet too large (%zu)", pkt_len);
+      return -1;
+    }
+    sendlen = pkt_len + 4u;
+    uint8_t *dst = stack_wr;
+    if (sendlen > sizeof(stack_wr)) {
+      heap_wr = (uint8_t *)malloc(sendlen);
+      if (heap_wr == NULL) {
+        if (out_errno != NULL)
+          *out_errno = ENOMEM;
+        return -1;
+      }
+      dst = heap_wr;
+    }
+    memset(dst, 0, 4u);
+    memcpy(dst + 4u, pkt, pkt_len);
+    sendptr = dst;
+  }
+
+  int rc = 0;
+  if (root != NULL) {
+    int send_err = 0;
+    if (l2tp_root_udp_send(root, sendptr, sendlen, &send_err) != 0) {
+      if (out_errno != NULL)
+        *out_errno = send_err;
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_datagram(root): send failed errno=%d (%s) nat_t=%d",
+                        send_err, strerror(send_err), prefix4500);
+      rc = -1;
+    }
+  } else {
+    ssize_t ns = sendto(fd, sendptr, sendlen, 0, peer, peer_len);
+    if (ns != (ssize_t)sendlen) {
+      int err = errno;
+      if (out_errno != NULL)
+        *out_errno = err;
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_datagram: sendto ret=%zd want=%zu errno=%d (%s) nat_t=%d",
+                        ns, sendlen, err, strerror(err), prefix4500);
+      rc = -1;
+    }
+  }
+  free(heap_wr);
+  return rc;
+}
+
+static int ike_send_packet_maybe_frag(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
+                                      const uint8_t *pkt, size_t pkt_len, int prefix4500, int allow_frag,
+                                      uint16_t frag_id, int *out_errno) {
+  if (!allow_frag || pkt_len <= IKE_FRAG_THRESHOLD) {
+    return ike_send_datagram(fd, root, peer, peer_len, pkt, pkt_len, prefix4500, out_errno);
+  }
+  size_t frag_count = (pkt_len + IKE_FRAG_CHUNK - 1u) / IKE_FRAG_CHUNK;
+  if (frag_count > IKE_FRAG_MAX_COUNT) {
+    if (out_errno != NULL)
+      *out_errno = EMSGSIZE;
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send: packet requires %zu fragments (max %u)", frag_count,
+                      (unsigned)IKE_FRAG_MAX_COUNT);
+    return -1;
+  }
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE: sending %zu-byte message as %zu fragments (frag_id=%u)", pkt_len,
+                    frag_count, (unsigned)frag_id);
+  uint8_t frag_buf[28u + 8u + IKE_FRAG_CHUNK];
+  size_t off = 0u;
+  for (size_t i = 0u; i < frag_count; i++) {
+    size_t chunk = pkt_len - off;
+    if (chunk > IKE_FRAG_CHUNK)
+      chunk = IKE_FRAG_CHUNK;
+    size_t frag_len = 0u;
+    if (ike_build_fragment(pkt, pkt_len, frag_id, (uint8_t)(i + 1u), (i + 1u == frag_count), off, chunk, frag_buf,
+                           sizeof(frag_buf), &frag_len) != 0) {
+      if (out_errno != NULL)
+        *out_errno = EINVAL;
+      return -1;
+    }
+    if (ike_send_datagram(fd, root, peer, peer_len, frag_buf, frag_len, prefix4500, out_errno) != 0)
+      return -1;
+    off += chunk;
+  }
+  return 0;
+}
+
 static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, int timeout_ms, int prefix4500) {
   if (root == NULL && fd < 0)
     return -1;
+  ike_frag_reasm_t reasm;
+  ike_frag_reasm_init(&reasm);
   int waited = 0;
   struct pollfd pfd = {.fd = fd, .events = POLLIN};
   while (waited < timeout_ms) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_recv_only: canceled while waiting");
+      ike_frag_reasm_free(&reasm);
       return -1;
     }
     int slice = timeout_ms - waited;
@@ -553,6 +849,7 @@ static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, 
         if (recv_err == ETIMEDOUT || recv_err == EAGAIN || recv_err == EWOULDBLOCK)
           continue;
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_recv_only(root): recv errno=%d", recv_err);
+        ike_frag_reasm_free(&reasm);
         return -1;
       }
       n = (ssize_t)rn;
@@ -561,6 +858,7 @@ static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, 
       waited += slice;
       if (pr < 0) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_recv_only: poll errno=%d", errno);
+        ike_frag_reasm_free(&reasm);
         return -1;
       }
       if (pr == 0)
@@ -568,6 +866,7 @@ static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, 
       n = recv(fd, in, in_cap, 0);
       if (n <= 0) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_recv_only: recv ret=%zd errno=%d", n, errno);
+        ike_frag_reasm_free(&reasm);
         return -1;
       }
     }
@@ -578,8 +877,24 @@ static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, 
       memmove(in, in + 4, (size_t)n - 4);
       n -= 4;
     }
+    if (ike_frag_is_fragment(in, (size_t)n)) {
+      size_t full_len = 0u;
+      int frc = ike_frag_reasm_feed(&reasm, in, (size_t)n, in, in_cap, &full_len);
+      if (frc == 1) {
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ike_recv_only: reassembled fragmented message (%zu bytes)",
+                          full_len);
+        return (int)full_len;
+      }
+      if (frc < 0) {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_recv_only: dropped invalid IKE fragment");
+        ike_frag_reasm_free(&reasm);
+      }
+      continue;
+    }
+    ike_frag_reasm_free(&reasm);
     return (int)n;
   }
+  ike_frag_reasm_free(&reasm);
   tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_recv_only: no datagram within %d ms", timeout_ms);
   return -1;
 }
@@ -590,9 +905,9 @@ static long long ike_now_ms(void) {
   return ((long long)now.tv_sec * 1000ll) + ((long long)now.tv_usec / 1000ll);
 }
 
-static int ike_send_recv_ex(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
-                            const uint8_t *out, size_t out_len, uint8_t *in, size_t in_cap, int timeout_ms,
-                            int prefix4500, int *out_errno) {
+static int ike_send_recv_frag_ex(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
+                                 const uint8_t *out, size_t out_len, uint8_t *in, size_t in_cap, int timeout_ms,
+                                 int prefix4500, int allow_frag, uint16_t frag_id, int *out_errno) {
   if (out_errno != NULL)
     *out_errno = 0;
   if (root == NULL && fd < 0) {
@@ -600,53 +915,25 @@ static int ike_send_recv_ex(int fd, l2tp_root_t *root, const struct sockaddr *pe
       *out_errno = EBADF;
     return -1;
   }
-  uint8_t wr[4096];
-  const uint8_t *sendptr = out;
-  size_t sendlen = out_len;
-  /* On UDP port 4500, the zero marker distinguishes IKE from ESP. */
-  if (prefix4500) {
-    if (out_len + 4 > sizeof(wr)) {
-      if (out_errno != NULL)
-        *out_errno = EMSGSIZE;
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: packet too large for NAT-T wrapper");
-      return -1;
-    }
-    memset(wr, 0, 4);
-    memcpy(wr + 4, out, out_len);
-    sendptr = wr;
-    sendlen = out_len + 4;
-  }
 
   static const int retry_ms[] = {2000, 4000, 5000, 5000};
   int attempts = (timeout_ms >= 16000) ? 4 : (timeout_ms >= 10000) ? 3 : (timeout_ms >= 4000) ? 2 : 1;
   int remaining = timeout_ms;
   int elapsed_total = 0;
+  ike_frag_reasm_t reasm;
+  ike_frag_reasm_init(&reasm);
 
-  /* Retry loop: re-send request each attempt until reply or timeout budget is exhausted. */
+  /* Retry loop: re-send request each attempt until full (or reassembled) reply arrives or budget expires. */
   for (int attempt = 0; attempt < attempts && remaining > 0; attempt++) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled before send");
+      ike_frag_reasm_free(&reasm);
       return -1;
     }
-    if (root != NULL) {
-      int send_err = 0;
-      if (l2tp_root_udp_send(root, sendptr, sendlen, &send_err) != 0) {
-        if (out_errno != NULL)
-          *out_errno = send_err;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv(root): send failed errno=%d (%s) nat_t=%d",
-                          send_err, strerror(send_err), prefix4500);
-        return -1;
-      }
-    } else {
-      ssize_t ns = sendto(fd, sendptr, sendlen, 0, peer, peer_len);
-      if (ns != (ssize_t)sendlen) {
-        int err = errno;
-        if (out_errno != NULL)
-          *out_errno = err;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: sendto ret=%zd want=%zu errno=%d (%s) nat_t=%d",
-                          ns, sendlen, err, strerror(err), prefix4500);
-        return -1;
-      }
+    if (ike_send_packet_maybe_frag(fd, root, peer, peer_len, out, out_len, prefix4500, allow_frag,
+                                   (uint16_t)(frag_id + (uint16_t)attempt), out_errno) != 0) {
+      ike_frag_reasm_free(&reasm);
+      return -1;
     }
     int wait = (attempt < 4) ? retry_ms[attempt] : 5000;
     if (wait > remaining)
@@ -654,111 +941,143 @@ static int ike_send_recv_ex(int fd, l2tp_root_t *root, const struct sockaddr *pe
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ike_send_recv: attempt %d/%d wait=%d ms remaining=%d ms",
                       attempt + 1, attempts, wait, remaining);
 
-    ssize_t n = -1;
-    if (root != NULL) {
-      int recv_err = 0;
-      /* Charge the actual helper wait to the retry budget, including IPC time. */
-      long long t0 = ike_now_ms();
-      int rn = l2tp_root_udp_recv(root, in, in_cap, wait, 0, &recv_err);
-      int spent = (int)(ike_now_ms() - t0);
-      if (spent < 0)
-        spent = 0;
-      elapsed_total += spent;
-      remaining -= spent;
-      if (rn < 0) {
-        if (tunnel_should_stop()) {
-          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv(root): canceled while waiting for reply");
+    int attempt_waited = 0;
+    while (attempt_waited < wait) {
+      int step_wait = wait - attempt_waited;
+      ssize_t n = -1;
+      if (root != NULL) {
+        int recv_err = 0;
+        long long t0 = ike_now_ms();
+        int rn = l2tp_root_udp_recv(root, in, in_cap, step_wait, 0, &recv_err);
+        int spent = (int)(ike_now_ms() - t0);
+        if (spent < 0)
+          spent = 0;
+        attempt_waited += (spent > 0) ? spent : step_wait;
+        elapsed_total += spent;
+        remaining -= spent;
+        if (rn < 0) {
+          if (tunnel_should_stop()) {
+            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv(root): canceled while waiting for reply");
+            ike_frag_reasm_free(&reasm);
+            return -1;
+          }
+          if (recv_err == ETIMEDOUT || recv_err == EAGAIN || recv_err == EWOULDBLOCK) {
+            tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_send_recv(root): no reply after %d ms (attempt %d)",
+                              attempt_waited, attempt + 1);
+            break;
+          }
+          if (out_errno != NULL)
+            *out_errno = recv_err;
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv(root): recv failed errno=%d (%s) nat_t=%d",
+                            recv_err, strerror(recv_err), prefix4500);
+          ike_frag_reasm_free(&reasm);
           return -1;
         }
-        if (recv_err == ETIMEDOUT || recv_err == EAGAIN || recv_err == EWOULDBLOCK) {
-          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_send_recv(root): no reply after %d ms (attempt %d)", spent,
-                            attempt + 1);
-          continue;
+        n = (ssize_t)rn;
+      } else {
+        int pr = 0;
+        struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
+        while (attempt_waited < wait) {
+          if (tunnel_should_stop()) {
+            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled while waiting for reply");
+            ike_frag_reasm_free(&reasm);
+            return -1;
+          }
+          int slice = wait - attempt_waited;
+          if (slice > 200)
+            slice = 200;
+          pr = poll(&pfd, 1, slice);
+          attempt_waited += slice;
+          elapsed_total += slice;
+          remaining -= slice;
+          if (pr != 0)
+            break;
         }
-        if (out_errno != NULL)
-          *out_errno = recv_err;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv(root): recv failed errno=%d (%s) nat_t=%d",
-                          recv_err, strerror(recv_err), prefix4500);
-        return -1;
-      }
-      n = (ssize_t)rn;
-    } else {
-      /* Poll in small slices so stop requests are honored promptly. */
-      int waited = 0;
-      int pr = 0;
-      struct pollfd pfd = {.fd = fd, .events = POLLIN, .revents = 0};
-      while (waited < wait) {
-        if (tunnel_should_stop()) {
-          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled while waiting for reply");
+        if (pr < 0) {
+          int err = errno;
+          if (tunnel_should_stop()) {
+            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled after poll interruption");
+            ike_frag_reasm_free(&reasm);
+            return -1;
+          }
+          if (out_errno != NULL)
+            *out_errno = err;
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: poll errno=%d (%s)", err, strerror(err));
+          ike_frag_reasm_free(&reasm);
           return -1;
         }
-        int slice = wait - waited;
-        if (slice > 200)
-          slice = 200;
-        pr = poll(&pfd, 1, slice);
-        waited += slice;
-        elapsed_total += slice;
-        if (pr != 0)
+        if (pr == 0) {
+          if (tunnel_should_stop()) {
+            tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled after wait budget expired");
+            ike_frag_reasm_free(&reasm);
+            return -1;
+          }
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_send_recv: no reply after %d ms (attempt %d, revents=0x%x)",
+                            attempt_waited, attempt + 1, (unsigned)pfd.revents);
           break;
-      }
-      remaining -= waited;
-      if (pr < 0) {
-        int err = errno;
-        if (tunnel_should_stop()) {
-          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled after poll interruption");
+        }
+        if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
+          int so_err = 0;
+          socklen_t so_len = (socklen_t)sizeof(so_err);
+          if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0)
+            so_err = errno;
+          if (out_errno != NULL)
+            *out_errno = so_err != 0 ? so_err : EIO;
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                            "ike_send_recv: socket error revents=0x%x so_error=%d (%s) nat_t=%d attempt=%d",
+                            (unsigned)pfd.revents, so_err, strerror(so_err), prefix4500, attempt + 1);
+          ike_frag_reasm_free(&reasm);
           return -1;
         }
-        if (out_errno != NULL)
-          *out_errno = err;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: poll errno=%d (%s)", err, strerror(err));
-        return -1;
-      }
-      if (pr == 0) {
-        if (tunnel_should_stop()) {
-          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ike_send_recv: canceled after wait budget expired");
+        n = recv(fd, in, in_cap, 0);
+        if (n <= 0) {
+          int err = (n < 0) ? errno : ECONNRESET;
+          if (out_errno != NULL)
+            *out_errno = err;
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                            "ike_send_recv: recv ret=%zd errno=%d (%s) revents=0x%x nat_t=%d", n, err, strerror(err),
+                            (unsigned)pfd.revents, prefix4500);
+          ike_frag_reasm_free(&reasm);
           return -1;
         }
-        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_send_recv: no reply after %d ms (attempt %d, revents=0x%x)",
-                          waited, attempt + 1, (unsigned)pfd.revents);
+      }
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                        "ike_send_recv: got UDP reply %zd bytes nat_t=%d (attempt %d, elapsed~%d ms)", n, prefix4500,
+                        attempt + 1, elapsed_total);
+      if (prefix4500 && n >= 4 && util_read_be32(in) == 0u) {
+        memmove(in, in + 4, (size_t)n - 4);
+        n -= 4;
+      }
+      if (ike_frag_is_fragment(in, (size_t)n)) {
+        size_t full_len = 0u;
+        int frc = ike_frag_reasm_feed(&reasm, in, (size_t)n, in, in_cap, &full_len);
+        if (frc == 1) {
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ike_send_recv: reassembled IKE message (%zu bytes)", full_len);
+          return (int)full_len;
+        }
+        if (frc < 0) {
+          tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ike_send_recv: dropped invalid IKE fragment");
+          ike_frag_reasm_free(&reasm);
+        }
         continue;
       }
-      if ((pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) != 0 && (pfd.revents & POLLIN) == 0) {
-        int so_err = 0;
-        socklen_t so_len = (socklen_t)sizeof(so_err);
-        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) != 0)
-          so_err = errno;
-        if (out_errno != NULL)
-          *out_errno = so_err != 0 ? so_err : EIO;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                          "ike_send_recv: socket error revents=0x%x so_error=%d (%s) nat_t=%d attempt=%d",
-                          (unsigned)pfd.revents, so_err, strerror(so_err), prefix4500, attempt + 1);
-        return -1;
-      }
-      n = recv(fd, in, in_cap, 0);
-      if (n <= 0) {
-        int err = (n < 0) ? errno : ECONNRESET;
-        if (out_errno != NULL)
-          *out_errno = err;
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: recv ret=%zd errno=%d (%s) revents=0x%x nat_t=%d",
-                          n, err, strerror(err), (unsigned)pfd.revents, prefix4500);
-        return -1;
-      }
+      ike_frag_reasm_free(&reasm);
+      return (int)n;
     }
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                      "ike_send_recv: got UDP reply %zd bytes nat_t=%d (attempt %d, elapsed~%d ms)", n, prefix4500,
-                      attempt + 1, elapsed_total);
-    /* NAT-T receive path: strip RFC 3948 non-ESP marker before higher-layer parsing. */
-    if (prefix4500 && n >= 4 && util_read_be32(in) == 0u) {
-      memmove(in, in + 4, (size_t)n - 4);
-      n -= 4;
-    }
-    return (int)n;
   }
+  ike_frag_reasm_free(&reasm);
   if (out_errno != NULL && *out_errno == 0)
     *out_errno = ETIMEDOUT;
   tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: all %d attempts failed (elapsed~%d ms / budget %d ms)",
                     attempts, elapsed_total, timeout_ms);
   return -1;
+}
+
+static int ike_send_recv_ex(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len,
+                            const uint8_t *out, size_t out_len, uint8_t *in, size_t in_cap, int timeout_ms,
+                            int prefix4500, int *out_errno) {
+  return ike_send_recv_frag_ex(fd, root, peer, peer_len, out, out_len, in, in_cap, timeout_ms, prefix4500, 0, 0u,
+                               out_errno);
 }
 
 static int ike_send_recv(int fd, l2tp_root_t *root, const struct sockaddr *peer, socklen_t peer_len, const uint8_t *out,
@@ -768,6 +1087,8 @@ static int ike_send_recv(int fd, l2tp_root_t *root, const struct sockaddr *peer,
 
 static int isakmp_3des_decrypt(const uint8_t key24[24], const uint8_t iv_in[8], const uint8_t *ct, size_t ct_len,
                                uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[8]);
+static int isakmp_aes_decrypt(const uint8_t *key, int key_bits, const uint8_t iv_in[16], const uint8_t *ct,
+                              size_t ct_len, uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]);
 static int isakmp_aes128_decrypt(const uint8_t key16[16], const uint8_t iv_in[16], const uint8_t *ct, size_t ct_len,
                                  uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]);
 
@@ -804,6 +1125,14 @@ static int ike_send_qm3_payload(int fd, l2tp_root_t *root, const struct sockaddr
   return 0;
 }
 
+static int ike_effective_aes_bits(int p1_aes_flag) {
+  if (p1_aes_flag == 256)
+    return 256;
+  if (p1_aes_flag == 128 || p1_aes_flag == 1)
+    return 128;
+  return 0;
+}
+
 /**
  * True if datagram is Libreswan's Quick Mode msg2 retransmit: decrypt with IV chain from QM1 (qm1_tail)
  * and inner payloads include SA. Other Quick encrypted packets with the same msgid are logged by the caller.
@@ -824,8 +1153,9 @@ static int ike_is_duplicate_qm2_retransmit(int p1_aes, const uint8_t *aeskey, co
   uint8_t dec[768];
   size_t dec_len = 0;
   uint8_t iv_out[16];
-  if (p1_aes) {
-    if (isakmp_aes128_decrypt(aeskey, qm1_tail, in + 28, enc_len, dec, sizeof(dec), &dec_len, iv_out) != 0)
+  int aes_bits = ike_effective_aes_bits(p1_aes);
+  if (aes_bits != 0) {
+    if (isakmp_aes_decrypt(aeskey, aes_bits, qm1_tail, in + 28, enc_len, dec, sizeof(dec), &dec_len, iv_out) != 0)
       return 0;
   } else {
     if (isakmp_3des_decrypt(deskey, qm1_tail, in + 28, enc_len, dec, sizeof(dec), &dec_len, iv_out) != 0)
@@ -989,8 +1319,8 @@ static int ike_qm3_finish_recv_loop(int fd, l2tp_root_t *root, const struct sock
   return 0;
 }
 
-static void natd_hash_ip(const uint8_t cky_i[8], const uint8_t cky_r[8], const uint8_t *ip, size_t ip_len,
-                         uint16_t port_be, uint8_t out[20]) {
+static void natd_hash_ip_alg(int use_sha256, const uint8_t cky_i[8], const uint8_t cky_r[8], const uint8_t *ip,
+                             size_t ip_len, uint16_t port_be, uint8_t out[32], size_t *out_len) {
   uint8_t in[8 + 8 + 16 + 2];
   size_t off = 0u;
   memcpy(in + off, cky_i, 8u);
@@ -1001,7 +1331,16 @@ static void natd_hash_ip(const uint8_t cky_i[8], const uint8_t cky_r[8], const u
   off += ip_len;
   util_write_be16(in + off, port_be);
   off += 2u;
-  mbedtls_sha1_ret(in, off, out);
+  ike_digest(use_sha256, in, off, out);
+  if (out_len != NULL)
+    *out_len = ike_hash_len(use_sha256);
+}
+
+static void natd_hash_ip(const uint8_t cky_i[8], const uint8_t cky_r[8], const uint8_t *ip, size_t ip_len,
+                         uint16_t port_be, uint8_t out[20]) {
+  uint8_t tmp[32];
+  natd_hash_ip_alg(0, cky_i, cky_r, ip, ip_len, port_be, tmp, NULL);
+  memcpy(out, tmp, 20u);
 }
 
 static int sockaddr_to_ip(const struct sockaddr *sa, socklen_t salen, int *af_out, uint8_t ip_out[16],
@@ -1038,7 +1377,8 @@ typedef struct {
   size_t id_r_len;
   const uint8_t *hash_r;
   size_t hash_r_len;
-  uint8_t natd[4][20];
+  uint8_t natd[4][32];
+  size_t natd_lens[4];
   int natd_count;
 } am2_t;
 
@@ -1077,8 +1417,11 @@ static int parse_payload_chain(const uint8_t *in, int inlen, am2_t *o) {
       o->hash_r_len = blen;
       break;
     case IKE_PT_NAT_D:
-      if (blen >= 20 && o->natd_count < 4)
-        memcpy(o->natd[o->natd_count++], body, 20);
+      if ((blen == 20u || blen == 32u) && o->natd_count < 4) {
+        memcpy(o->natd[o->natd_count], body, blen);
+        o->natd_lens[o->natd_count] = blen;
+        o->natd_count++;
+      }
       break;
     default:
       break;
@@ -1092,75 +1435,131 @@ static int parse_payload_chain(const uint8_t *in, int inlen, am2_t *o) {
   return 0;
 }
 
-static int derive_3des_key(const uint8_t skeyid_e[20], uint8_t key24[24]) {
-  uint8_t k1[20], k2[20];
-  uint8_t z = 0;
-  if (prf_hmac_sha1(skeyid_e, 20, &z, 1, k1) != 0)
+/* RFC 2409 Appendix B key expansion from SKEYID_e for 3DES (24B), AES-128 (16B), or AES-256 (32B). */
+static int derive_p1_key(int use_sha256, const uint8_t *skeyid_e, size_t skeyid_e_len, uint8_t *key_out,
+                         size_t key_len) {
+  if (skeyid_e == NULL || key_out == NULL || key_len == 0u)
     return -1;
-  if (prf_hmac_sha1(skeyid_e, 20, k1, sizeof(k1), k2) != 0)
+  size_t hlen = ike_hash_len(use_sha256);
+  if (skeyid_e_len < hlen)
     return -1;
-  /* RFC 2409 Appendix B expands SKEYID_e as K1 || K2 || ... and
-   * truncates the stream to the cipher key length.  SHA-1 produces
-   * 20-byte blocks, so a 3DES-192 key is all of K1 plus four bytes of K2. */
-  memcpy(key24, k1, sizeof(k1));
-  memcpy(key24 + sizeof(k1), k2, 24 - sizeof(k1));
+  if (skeyid_e_len >= key_len) {
+    memcpy(key_out, skeyid_e, key_len);
+    return 0;
+  }
+  uint8_t prev[32];
+  uint8_t cur[32];
+  size_t off = 0u;
+  int first = 1;
+  while (off < key_len) {
+    uint8_t z = 0u;
+    int rc = first ? ike_prf(use_sha256, skeyid_e, skeyid_e_len, &z, 1u, cur)
+                   : ike_prf(use_sha256, skeyid_e, skeyid_e_len, prev, hlen, cur);
+    if (rc != 0) {
+      mbedtls_platform_zeroize(prev, sizeof(prev));
+      mbedtls_platform_zeroize(cur, sizeof(cur));
+      return -1;
+    }
+    first = 0;
+    memcpy(prev, cur, hlen);
+    size_t take = key_len - off;
+    if (take > hlen)
+      take = hlen;
+    memcpy(key_out + off, cur, take);
+    off += take;
+  }
+  mbedtls_platform_zeroize(prev, sizeof(prev));
+  mbedtls_platform_zeroize(cur, sizeof(cur));
   return 0;
 }
 
+static int derive_3des_key(const uint8_t skeyid_e[20], uint8_t key24[24]) {
+  return derive_p1_key(0, skeyid_e, 20u, key24, 24u);
+}
+
+static void phase1_iv_alg(int use_sha256, const uint8_t *gxi, size_t gxi_len, const uint8_t *gxr, size_t gxr_len,
+                          uint8_t *iv_out, size_t iv_len) {
+  uint8_t h[32];
+  if (use_sha256) {
+    mbedtls_sha256_context sha;
+    mbedtls_sha256_init(&sha);
+    mbedtls_sha256_starts_ret(&sha, 0);
+    mbedtls_sha256_update_ret(&sha, gxi, gxi_len);
+    mbedtls_sha256_update_ret(&sha, gxr, gxr_len);
+    mbedtls_sha256_finish_ret(&sha, h);
+    mbedtls_sha256_free(&sha);
+  } else {
+    mbedtls_sha1_context sha;
+    mbedtls_sha1_init(&sha);
+    mbedtls_sha1_starts_ret(&sha);
+    mbedtls_sha1_update_ret(&sha, gxi, gxi_len);
+    mbedtls_sha1_update_ret(&sha, gxr, gxr_len);
+    mbedtls_sha1_finish_ret(&sha, h);
+    mbedtls_sha1_free(&sha);
+  }
+  memcpy(iv_out, h, iv_len);
+}
+
+static void qm_first_iv_alg(int use_sha256, const uint8_t *p1_last, size_t block_len, uint32_t msg_id,
+                            uint8_t *iv_out) {
+  uint8_t in[20];
+  memcpy(in, p1_last, block_len);
+  util_write_be32(in + block_len, msg_id);
+  uint8_t h[32];
+  ike_digest(use_sha256, in, block_len + 4u, h);
+  memcpy(iv_out, h, block_len);
+}
+
 static void phase1_iv_sha1(const uint8_t *gxi, size_t gxi_len, const uint8_t *gxr, size_t gxr_len, uint8_t iv8[8]) {
-  mbedtls_sha1_context sha;
-  mbedtls_sha1_init(&sha);
-  mbedtls_sha1_starts_ret(&sha);
-  mbedtls_sha1_update_ret(&sha, gxi, gxi_len);
-  mbedtls_sha1_update_ret(&sha, gxr, gxr_len);
-  uint8_t h[20];
-  mbedtls_sha1_finish_ret(&sha, h);
-  mbedtls_sha1_free(&sha);
-  memcpy(iv8, h, 8);
+  phase1_iv_alg(0, gxi, gxi_len, gxr, gxr_len, iv8, 8u);
 }
 
 static void qm_first_iv_sha1(const uint8_t p1_last_block[8], uint32_t msg_id, uint8_t iv8[8]) {
-  uint8_t in[12];
-  memcpy(in, p1_last_block, 8);
-  util_write_be32(in + 8, msg_id);
-  mbedtls_sha1_context sha;
-  mbedtls_sha1_init(&sha);
-  mbedtls_sha1_starts_ret(&sha);
-  mbedtls_sha1_update_ret(&sha, in, sizeof(in));
-  uint8_t h[20];
-  mbedtls_sha1_finish_ret(&sha, h);
-  mbedtls_sha1_free(&sha);
-  memcpy(iv8, h, 8);
+  qm_first_iv_alg(0, p1_last_block, 8u, msg_id, iv8);
 }
 
-static int isakmp_3des_encrypt(const uint8_t key24[24], uint8_t iv_io[8], const uint8_t *plain, size_t plain_len,
-                               uint8_t *out, size_t *out_len) {
-  size_t pad = 8 - (plain_len % 8); // pad is always in [1..8]
-  uint8_t buf[512];
-  if (plain_len > sizeof(buf) - pad)
+static int isakmp_3des_encrypt_cap(const uint8_t key24[24], uint8_t iv_io[8], const uint8_t *plain, size_t plain_len,
+                                   uint8_t *out, size_t out_cap, size_t *out_len) {
+  size_t pad = 8u - (plain_len % 8u); /* pad is always in [1..8] */
+  if (plain_len > IKE_MAX_MSG_BYTES - pad || plain_len + pad > out_cap)
     return -1;
+  size_t tot = plain_len + pad;
+  uint8_t stack_buf[512];
+  uint8_t *buf = stack_buf;
+  uint8_t *heap_buf = NULL;
+  if (tot > sizeof(stack_buf)) {
+    heap_buf = (uint8_t *)malloc(tot);
+    if (heap_buf == NULL)
+      return -1;
+    buf = heap_buf;
+  }
   memcpy(buf, plain, plain_len);
   memset(buf + plain_len, 0, pad);
-  size_t tot = plain_len + pad;
 
   mbedtls_cipher_context_t ciph;
   mbedtls_cipher_init(&ciph);
   const mbedtls_cipher_info_t *info = mbedtls_cipher_info_from_type(MBEDTLS_CIPHER_DES_EDE3_CBC);
-  if (info == NULL || mbedtls_cipher_setup(&ciph, info) != 0 ||
-      mbedtls_cipher_setkey(&ciph, key24, 192, MBEDTLS_ENCRYPT) != 0 ||
-      mbedtls_cipher_set_padding_mode(&ciph, MBEDTLS_PADDING_NONE) != 0) {
-    mbedtls_cipher_free(&ciph);
-    return -1;
-  }
-  size_t olen = 0;
-  if (mbedtls_cipher_crypt(&ciph, iv_io, 8, buf, tot, out, &olen) != 0) {
-    mbedtls_cipher_free(&ciph);
-    return -1;
+  int ok = 0;
+  size_t olen = 0u;
+  if (info != NULL && mbedtls_cipher_setup(&ciph, info) == 0 &&
+      mbedtls_cipher_setkey(&ciph, key24, 192, MBEDTLS_ENCRYPT) == 0 &&
+      mbedtls_cipher_set_padding_mode(&ciph, MBEDTLS_PADDING_NONE) == 0 &&
+      mbedtls_cipher_crypt(&ciph, iv_io, 8u, buf, tot, out, &olen) == 0 && olen >= 8u) {
+    ok = 1;
   }
   mbedtls_cipher_free(&ciph);
-  memcpy(iv_io, out + olen - 8, 8);
+  mbedtls_platform_zeroize(buf, tot);
+  free(heap_buf);
+  if (!ok)
+    return -1;
+  memcpy(iv_io, out + olen - 8u, 8u);
   *out_len = olen;
   return 0;
+}
+
+static int isakmp_3des_encrypt(const uint8_t key24[24], uint8_t iv_io[8], const uint8_t *plain, size_t plain_len,
+                               uint8_t *out, size_t *out_len) {
+  return isakmp_3des_encrypt_cap(key24, iv_io, plain, plain_len, out, IKE_MAX_MSG_BYTES, out_len);
 }
 
 static int isakmp_3des_decrypt(const uint8_t key24[24], const uint8_t iv_in[8], const uint8_t *ct, size_t ct_len,
@@ -1191,49 +1590,21 @@ static int isakmp_3des_decrypt(const uint8_t key24[24], const uint8_t iv_in[8], 
 }
 
 static int derive_aes128_key(const uint8_t skeyid_e[20], uint8_t key16[16]) {
-  // RFC 2409 sec 5.2: when SKEYID_e (20 bytes) >= key length (16), Ka = first 16 bytes.
-  memcpy(key16, skeyid_e, 16);
-  return 0;
+  return derive_p1_key(0, skeyid_e, 20u, key16, 16u);
 }
 
 static void phase1_iv_aes128(const uint8_t *gxi, size_t gxil, const uint8_t *gxr, size_t gxrl, uint8_t iv[16]) {
-  uint8_t tmp[512];
-  if (gxil + gxrl > sizeof(tmp)) {
-    memset(iv, 0, 16);
-    return;
-  }
-  memcpy(tmp, gxi, gxil);
-  memcpy(tmp + gxil, gxr, gxrl);
-  // RFC 2409 sec 5: IV = hash(g^xi | g^xr) using the negotiated hash (SHA-1).
-  uint8_t h[20];
-  mbedtls_sha1_context sha;
-  mbedtls_sha1_init(&sha);
-  mbedtls_sha1_starts_ret(&sha);
-  mbedtls_sha1_update_ret(&sha, tmp, gxil + gxrl);
-  mbedtls_sha1_finish_ret(&sha, h);
-  mbedtls_sha1_free(&sha);
-  memcpy(iv, h, 16);
+  phase1_iv_alg(0, gxi, gxil, gxr, gxrl, iv, 16u);
 }
 
 static void qm_first_iv_aes(const uint8_t p1_last[16], uint32_t mid, uint8_t iv[16]) {
-  uint8_t inb[20];
-  memcpy(inb, p1_last, 16);
-  util_write_be32(inb + 16, mid);
-  // RFC 2409 sec 5.3: QM IV = hash(last_p1_msg | MsgID) using negotiated hash (SHA-1).
-  uint8_t h[20];
-  mbedtls_sha1_context sha;
-  mbedtls_sha1_init(&sha);
-  mbedtls_sha1_starts_ret(&sha);
-  mbedtls_sha1_update_ret(&sha, inb, 20);
-  mbedtls_sha1_finish_ret(&sha, h);
-  mbedtls_sha1_free(&sha);
-  memcpy(iv, h, 16);
+  qm_first_iv_alg(0, p1_last, 16u, mid, iv);
 }
 
-/* Parse an encrypted Informational exchange after MM5 and detect INVALID_HASH_INFORMATION.
- * Returns: 1 = invalid-hash notify seen, 0 = informational without that notify, -1 = decrypt/parse failure. */
-static int info_has_invalid_hash_notify(const uint8_t *pkt, int pkt_len, int p1_aes, const uint8_t *aeskey16,
-                                        const uint8_t *deskey24, const uint8_t msg5_last_block[16]) {
+/* Parse an encrypted Informational exchange after MM5 and detect notify type.
+ * Returns: >0 = notify type seen (e.g. IKE_N_INVALID_HASH_INFORMATION), 0 = no notify, -1 = decrypt/parse failure. */
+static int info_extract_notify_type(const uint8_t *pkt, int pkt_len, int p1_aes_bits, int p1_sha256,
+                                    const uint8_t *aeskey, const uint8_t *deskey24, const uint8_t msg5_last_block[16]) {
   if (pkt == NULL || pkt_len < 28)
     return -1;
   if (pkt[18] != IKE_EXCH_INFO || (pkt[19] & IKE_FLAG_ENC) == 0)
@@ -1248,21 +1619,23 @@ static int info_has_invalid_hash_notify(const uint8_t *pkt, int pkt_len, int p1_
   size_t plain_len = 0;
   uint8_t iv_out[16];
   int dec_ok = 0;
+  int aes_bits = ike_effective_aes_bits(p1_aes_bits);
 
-  if (p1_aes) {
+  if (aes_bits != 0) {
     uint8_t iv[16];
     if (mid == 0) {
       memcpy(iv, msg5_last_block, 16);
     } else {
-      qm_first_iv_aes(msg5_last_block, mid, iv);
+      qm_first_iv_alg(p1_sha256, msg5_last_block, 16u, mid, iv);
     }
-    dec_ok = (isakmp_aes128_decrypt(aeskey16, iv, pkt + 28, enc_len, plain, sizeof(plain), &plain_len, iv_out) == 0);
+    dec_ok =
+        (isakmp_aes_decrypt(aeskey, aes_bits, iv, pkt + 28, enc_len, plain, sizeof(plain), &plain_len, iv_out) == 0);
   } else {
     uint8_t iv8[8];
     if (mid == 0) {
       memcpy(iv8, msg5_last_block, 8);
     } else {
-      qm_first_iv_sha1(msg5_last_block, mid, iv8);
+      qm_first_iv_alg(p1_sha256, msg5_last_block, 8u, mid, iv8);
     }
     dec_ok = (isakmp_3des_decrypt(deskey24, iv8, pkt + 28, enc_len, plain, sizeof(plain), &plain_len, iv_out) == 0);
   }
@@ -1279,8 +1652,7 @@ static int info_has_invalid_hash_notify(const uint8_t *pkt, int pkt_len, int p1_
     size_t blen = pl - 4;
     if (np == IKE_PT_NOTIFY && blen >= 8) {
       uint16_t ntype = util_read_be16(body + 6);
-      if (ntype == IKE_N_INVALID_HASH_INFORMATION)
-        return 1;
+      return (int)ntype;
     }
     np = plain[walk];
     walk += pl;
@@ -1290,48 +1662,71 @@ static int info_has_invalid_hash_notify(const uint8_t *pkt, int pkt_len, int p1_
   return 0;
 }
 
-static int isakmp_aes128_encrypt(const uint8_t key16[16], uint8_t iv_io[16], const uint8_t *plain, size_t plain_len,
-                                 uint8_t *out, size_t *out_len) {
-  size_t pad = 16 - (plain_len % 16); // pad is always in [1..16]
-  uint8_t buf[512];
-  if (plain_len > sizeof(buf) - pad)
+static int isakmp_aes_encrypt(const uint8_t *key, int key_bits, uint8_t iv_io[16], const uint8_t *plain,
+                              size_t plain_len, uint8_t *out, size_t out_cap, size_t *out_len) {
+  if (key == NULL || (key_bits != 128 && key_bits != 256) || iv_io == NULL || plain == NULL || out == NULL ||
+      out_len == NULL) {
     return -1;
+  }
+  size_t pad = 16u - (plain_len % 16u); /* pad is always in [1..16] */
+  if (plain_len > IKE_MAX_MSG_BYTES - pad || plain_len + pad > out_cap)
+    return -1;
+  size_t tot = plain_len + pad;
+  uint8_t stack_buf[512];
+  uint8_t *buf = stack_buf;
+  uint8_t *heap_buf = NULL;
+  if (tot > sizeof(stack_buf)) {
+    heap_buf = (uint8_t *)malloc(tot);
+    if (heap_buf == NULL)
+      return -1;
+    buf = heap_buf;
+  }
   memcpy(buf, plain, plain_len);
   memset(buf + plain_len, 0, pad);
-  size_t tot = plain_len + pad;
+
   mbedtls_cipher_context_t ciph;
   mbedtls_cipher_init(&ciph);
-  const mbedtls_cipher_info_t *info = mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, 128, MBEDTLS_MODE_CBC);
-  if (info == NULL || mbedtls_cipher_setup(&ciph, info) != 0 ||
-      mbedtls_cipher_setkey(&ciph, key16, 128, MBEDTLS_ENCRYPT) != 0 ||
-      mbedtls_cipher_set_padding_mode(&ciph, MBEDTLS_PADDING_NONE) != 0) {
-    mbedtls_cipher_free(&ciph);
-    return -1;
-  }
+  const mbedtls_cipher_info_t *info =
+      mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, key_bits, MBEDTLS_MODE_CBC);
   uint8_t ivc[16];
-  memcpy(ivc, iv_io, 16);
-  size_t olen = 0;
-  if (mbedtls_cipher_crypt(&ciph, ivc, 16, buf, tot, out, &olen) != 0) {
-    mbedtls_cipher_free(&ciph);
-    return -1;
+  memcpy(ivc, iv_io, 16u);
+  size_t olen = 0u;
+  int ok = 0;
+  if (info != NULL && mbedtls_cipher_setup(&ciph, info) == 0 &&
+      mbedtls_cipher_setkey(&ciph, key, key_bits, MBEDTLS_ENCRYPT) == 0 &&
+      mbedtls_cipher_set_padding_mode(&ciph, MBEDTLS_PADDING_NONE) == 0 &&
+      mbedtls_cipher_crypt(&ciph, ivc, 16u, buf, tot, out, &olen) == 0 && olen >= 16u) {
+    ok = 1;
   }
   mbedtls_cipher_free(&ciph);
-  memcpy(iv_io, out + olen - 16, 16);
+  mbedtls_platform_zeroize(buf, tot);
+  free(heap_buf);
+  if (!ok)
+    return -1;
+  memcpy(iv_io, out + olen - 16u, 16u);
   *out_len = olen;
   return 0;
 }
 
-static int isakmp_aes128_decrypt(const uint8_t key16[16], const uint8_t iv_in[16], const uint8_t *ct, size_t ct_len,
-                                 uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]) {
-  if (ct == NULL || plain == NULL || plain_len == NULL || ct_len == 0u || ct_len > plain_cap || (ct_len % 16u) != 0u)
+static int isakmp_aes128_encrypt(const uint8_t key16[16], uint8_t iv_io[16], const uint8_t *plain, size_t plain_len,
+                                 uint8_t *out, size_t *out_len) {
+  return isakmp_aes_encrypt(key16, 128, iv_io, plain, plain_len, out, IKE_MAX_MSG_BYTES, out_len);
+}
+
+static int isakmp_aes_decrypt(const uint8_t *key, int key_bits, const uint8_t iv_in[16], const uint8_t *ct,
+                              size_t ct_len, uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]) {
+  if (key == NULL || (key_bits != 128 && key_bits != 256) || ct == NULL || plain == NULL || plain_len == NULL ||
+      ct_len == 0u || ct_len > plain_cap || (ct_len % 16u) != 0u) {
     return -1;
+  }
   uint8_t iv[16];
   memcpy(iv, iv_in, 16);
   mbedtls_cipher_context_t ciph;
   mbedtls_cipher_init(&ciph);
-  const mbedtls_cipher_info_t *info = mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, 128, MBEDTLS_MODE_CBC);
+  const mbedtls_cipher_info_t *info =
+      mbedtls_cipher_info_from_values(MBEDTLS_CIPHER_ID_AES, key_bits, MBEDTLS_MODE_CBC);
   if (info == NULL || mbedtls_cipher_setup(&ciph, info) != 0 ||
-      mbedtls_cipher_setkey(&ciph, key16, 128, MBEDTLS_DECRYPT) != 0 ||
+      mbedtls_cipher_setkey(&ciph, key, key_bits, MBEDTLS_DECRYPT) != 0 ||
       mbedtls_cipher_set_padding_mode(&ciph, MBEDTLS_PADDING_NONE) != 0) {
     mbedtls_cipher_free(&ciph);
     return -1;
@@ -1351,34 +1746,47 @@ static int isakmp_aes128_decrypt(const uint8_t key16[16], const uint8_t iv_in[16
   return 0;
 }
 
+static int isakmp_aes128_decrypt(const uint8_t key16[16], const uint8_t iv_in[16], const uint8_t *ct, size_t ct_len,
+                                 uint8_t *plain, size_t plain_cap, size_t *plain_len, uint8_t iv_out[16]) {
+  return isakmp_aes_decrypt(key16, 128, iv_in, ct, ct_len, plain, plain_cap, plain_len, iv_out);
+}
+
 typedef enum {
   IKE_MM1_PRIMARY = 0,
   IKE_MM1_COMPAT = 1,
 } ike_mm1_profile_t;
 
-static size_t build_p1_sa(uint8_t *b, size_t cap, int include_lifetimes) {
-  /* Group 0x000e = MODP2048 (RFC 3526), required by default Libreswan l2tp-psk (modp2048). */
-  static const uint8_t attrs_aes[] = {0x80, 0x01, 0x00, 0x07, 0x80, 0x0e, 0x00, 0x80, 0x80, 0x02,
-                                      0x00, 0x02, 0x80, 0x03, 0x00, 0x01, 0x80, 0x04, 0x00, 0x0e};
-  static const uint8_t attrs_3des[] = {0x80, 0x01, 0x00, 0x05, 0x80, 0x02, 0x00, 0x02,
-                                       0x80, 0x03, 0x00, 0x01, 0x80, 0x04, 0x00, 0x0e};
-  /* Optional Phase-1 lifetime attributes (TV LIFE_TYPE=1 Seconds + TLV LIFE_DURATION=28800s). */
+static size_t build_p1_sa_for_auth(uint8_t *b, size_t cap, int include_lifetimes, uint16_t auth_method) {
+  typedef struct {
+    uint16_t cipher;
+    uint16_t key_bits; /* 0 = omit KEY_LENGTH (3DES) */
+    uint16_t hash;
+    uint16_t dh_group;
+  } p1_transform_spec_t;
+
+  /* Ordered strongest-first across MODP2048 then MODP1024 fallback for Libreswan, strongSwan, RRAS, MikroTik. */
+  static const p1_transform_spec_t specs[7] = {
+      {7u, 256u, IKE_HASH_SHA2_256, 14u}, {7u, 128u, IKE_HASH_SHA2_256, 14u}, {7u, 256u, IKE_HASH_SHA1, 14u},
+      {7u, 128u, IKE_HASH_SHA1, 14u},     {5u, 0u, IKE_HASH_SHA1, 14u},       {7u, 128u, IKE_HASH_SHA1, 2u},
+      {5u, 0u, IKE_HASH_SHA1, 2u},
+  };
   static const uint8_t attrs_life[] = {0x80, 0x0b, 0x00, 0x01, 0x00, 0x0c, 0x00, 0x04, 0x00, 0x00, 0x70, 0x80};
   const size_t life_len = include_lifetimes ? sizeof(attrs_life) : 0u;
-  const size_t need = 8u + 8u + 2u * ((8u + sizeof(attrs_aes) + life_len) + (8u + sizeof(attrs_3des) + life_len));
+  const size_t n_specs = sizeof(specs) / sizeof(specs[0]);
+  size_t need = 8u + 8u;
+  for (size_t i = 0u; i < n_specs; i++) {
+    need += 8u + (specs[i].key_bits != 0u ? 20u : 16u) + life_len;
+  }
   if (b == NULL || cap < need)
     return 0u;
 
   size_t o = 0u;
-  util_write_be32(b + o, 1u);
+  util_write_be32(b + o, 1u); /* DOI = IPSEC */
   o += 4u;
-  util_write_be32(b + o, 1u);
+  util_write_be32(b + o, 1u); /* Situation = SIT_IDENTITY_ONLY */
   o += 4u;
 
-  /*
-   * One ISAKMP Proposal with four Transform payloads (AES/3DES x MODP2048/MODP1024). Libreswan 5.x rejects
-   * two chained Proposal payloads inside the SA ("Proposal must be alone in Oakley SA").
-   */
+  /* One ISAKMP Proposal with all Transform payloads (Libreswan 5.x rejects multiple chained Proposal payloads). */
   size_t prop0 = o;
   b[o++] = IKE_PT_NONE;
   b[o++] = 0u;
@@ -1387,25 +1795,42 @@ static size_t build_p1_sa(uint8_t *b, size_t cap, int include_lifetimes) {
   b[o++] = 1u;
   b[o++] = 1u;
   b[o++] = 0u;
-  b[o++] = 4u;
+  b[o++] = (uint8_t)n_specs;
 
-  for (unsigned i = 0u; i < 4u; i++) {
-    const int is_3des = (i % 2u) == 1u;
-    const uint8_t dh_group = (i < 2u) ? 0x0eu : 0x02u;
-    const uint8_t *attrs = is_3des ? attrs_3des : attrs_aes;
-    const size_t attr_len = is_3des ? sizeof(attrs_3des) : sizeof(attrs_aes);
+  for (size_t i = 0u; i < n_specs; i++) {
     const size_t t_start = o;
-    b[o++] = (i == 3u) ? IKE_PT_NONE : IKE_PT_T;
+    b[o++] = (i + 1u == n_specs) ? IKE_PT_NONE : IKE_PT_T;
     b[o++] = 0u;
     size_t t_len_m = o;
     o += 2u;
     b[o++] = (uint8_t)(i + 1u);
-    b[o++] = 1u;
+    b[o++] = 1u; /* KEY_IKE */
     b[o++] = 0u;
     b[o++] = 0u;
-    memcpy(b + o, attrs, attr_len);
-    b[o + attr_len - 1u] = dh_group;
-    o += attr_len;
+
+    /* TV Encryption Algorithm (1) */
+    util_write_be16(b + o, 0x8001u);
+    util_write_be16(b + o + 2u, specs[i].cipher);
+    o += 4u;
+    if (specs[i].key_bits != 0u) {
+      /* TV Key Length (14) */
+      util_write_be16(b + o, 0x800eu);
+      util_write_be16(b + o + 2u, specs[i].key_bits);
+      o += 4u;
+    }
+    /* TV Hash Algorithm (2) */
+    util_write_be16(b + o, 0x8002u);
+    util_write_be16(b + o + 2u, specs[i].hash);
+    o += 4u;
+    /* TV Authentication Method (3) */
+    util_write_be16(b + o, 0x8003u);
+    util_write_be16(b + o + 2u, auth_method);
+    o += 4u;
+    /* TV Group Description (4) */
+    util_write_be16(b + o, 0x8004u);
+    util_write_be16(b + o + 2u, specs[i].dh_group);
+    o += 4u;
+
     if (include_lifetimes) {
       memcpy(b + o, attrs_life, sizeof(attrs_life));
       o += sizeof(attrs_life);
@@ -1416,8 +1841,16 @@ static size_t build_p1_sa(uint8_t *b, size_t cap, int include_lifetimes) {
   return o;
 }
 
+static size_t build_p1_sa(uint8_t *b, size_t cap, int include_lifetimes) {
+  return build_p1_sa_for_auth(b, cap, include_lifetimes, IKE_AUTH_PSK);
+}
+
 static size_t ike_build_mm1_packet(uint8_t *pkt, size_t pkt_cap, const uint8_t icookie[8], const uint8_t *sa_inner,
                                    size_t sa_len, ike_mm1_profile_t profile) {
+  typedef struct {
+    const uint8_t *bytes;
+    size_t len;
+  } vid_entry_t;
   static const uint8_t k_vid_natt_draft02_nl[16] = {0x90, 0xcb, 0x80, 0x91, 0x3e, 0xbb, 0x69, 0x6e,
                                                     0x08, 0x63, 0x81, 0xb5, 0xec, 0x42, 0x7b, 0x1f};
   static const uint8_t k_vid_natt_draft02[16] = {0xcd, 0x60, 0x46, 0x43, 0x35, 0xdf, 0x21, 0xf8,
@@ -1426,10 +1859,24 @@ static size_t ike_build_mm1_packet(uint8_t *pkt, size_t pkt_cap, const uint8_t i
                                                  0x2c, 0x17, 0x9d, 0x92, 0x15, 0x52, 0x9d, 0x56};
   static const uint8_t k_vid_dpd[16] = {0xaf, 0xca, 0xd7, 0x13, 0x68, 0xa1, 0xf1, 0xc9,
                                         0x6b, 0x86, 0x96, 0xfc, 0x77, 0x57, 0x01, 0x00};
-  const uint8_t *compat_vids[] = {k_vid_rfc3947, k_vid_natt_draft02_nl, k_vid_natt_draft02, k_vid_natt_draft03,
-                                  k_vid_dpd};
-  const size_t vid_count = (profile == IKE_MM1_COMPAT) ? (sizeof(compat_vids) / sizeof(compat_vids[0])) : 1u;
-  const size_t total = 28u + 4u + sa_len + vid_count * (4u + IKE_VID_RFC3947_LEN);
+  static const vid_entry_t primary_vids[] = {
+      {k_vid_rfc3947, sizeof(k_vid_rfc3947)},
+      {k_vid_frag, sizeof(k_vid_frag)},
+  };
+  static const vid_entry_t compat_vids[] = {
+      {k_vid_rfc3947, sizeof(k_vid_rfc3947)},
+      {k_vid_frag, sizeof(k_vid_frag)},
+      {k_vid_natt_draft02_nl, sizeof(k_vid_natt_draft02_nl)},
+      {k_vid_natt_draft02, sizeof(k_vid_natt_draft02)},
+      {k_vid_natt_draft03, sizeof(k_vid_natt_draft03)},
+      {k_vid_dpd, sizeof(k_vid_dpd)},
+  };
+  const vid_entry_t *vids = (profile == IKE_MM1_COMPAT) ? compat_vids : primary_vids;
+  const size_t vid_count = (profile == IKE_MM1_COMPAT) ? (sizeof(compat_vids) / sizeof(compat_vids[0]))
+                                                       : (sizeof(primary_vids) / sizeof(primary_vids[0]));
+  size_t total = 28u + 4u + sa_len;
+  for (size_t i = 0u; i < vid_count; i++)
+    total += 4u + vids[i].len;
   if (pkt == NULL || icookie == NULL || sa_inner == NULL || sa_len == 0u || pkt_cap < total)
     return 0u;
 
@@ -1455,13 +1902,12 @@ static size_t ike_build_mm1_packet(uint8_t *pkt, size_t pkt_cap, const uint8_t i
   o += sa_len;
 
   for (size_t i = 0u; i < vid_count; i++) {
-    const uint8_t *vid = (profile == IKE_MM1_COMPAT) ? compat_vids[i] : k_vid_rfc3947;
     pkt[o++] = (i + 1u < vid_count) ? IKE_PT_VID : IKE_PT_NONE;
     pkt[o++] = 0u;
-    util_write_be16(pkt + o, (uint16_t)(4u + IKE_VID_RFC3947_LEN));
+    util_write_be16(pkt + o, (uint16_t)(4u + vids[i].len));
     o += 2u;
-    memcpy(pkt + o, vid, IKE_VID_RFC3947_LEN);
-    o += IKE_VID_RFC3947_LEN;
+    memcpy(pkt + o, vids[i].bytes, vids[i].len);
+    o += vids[i].len;
   }
   util_write_be32(pkt + len_m1, (uint32_t)o);
   return o;
@@ -1544,14 +1990,14 @@ static size_t build_p2_esp_sa(uint8_t *b, size_t cap, uint32_t spi_be, int use45
   return o;
 }
 
-static int nat_need_4500(const am2_t *a, const uint8_t h_us[20], const uint8_t h_peer[20]) {
+static int nat_need_4500_len(const am2_t *a, const uint8_t *h_us, const uint8_t *h_peer, size_t h_len) {
   if (a->natd_count == 0)
     return 0;
   int su = 0, sp = 0;
   for (int i = 0; i < a->natd_count; i++) {
-    if (memcmp(a->natd[i], h_us, 20) == 0)
+    if (a->natd_lens[i] == h_len && memcmp(a->natd[i], h_us, h_len) == 0)
       su = 1;
-    if (memcmp(a->natd[i], h_peer, 20) == 0)
+    if (a->natd_lens[i] == h_len && memcmp(a->natd[i], h_peer, h_len) == 0)
       sp = 1;
   }
   return !(su && sp);
@@ -1600,14 +2046,20 @@ static int parse_qm_esp_transform(const uint8_t *transform, size_t transform_len
   return off == transform_len ? 0 : -1;
 }
 
-/* Parse MM2 ISAKMP SA payload and extract Phase 1 cipher, DH group, and raw SA body. */
-static int extract_mm2_p1_selection(const uint8_t *in, size_t inlen, uint8_t *sa2_body, size_t sa2_cap,
-                                    size_t *sa2_body_len, int *p1_aes, unsigned *dh_group) {
-  if (in == NULL || sa2_body == NULL || sa2_body_len == NULL || p1_aes == NULL || dh_group == NULL || inlen < 28)
+/* Parse MM2 ISAKMP SA + VID payloads and extract Phase 1 cipher, hash, DH group, frag VID, and raw SA body. */
+static int extract_mm2_p1_selection_ex(const uint8_t *in, size_t inlen, uint16_t expected_auth, uint8_t *sa2_body,
+                                       size_t sa2_cap, size_t *sa2_body_len, int *p1_aes_bits, int *p1_sha256,
+                                       unsigned *dh_group, int *peer_supports_frag) {
+  if (in == NULL || sa2_body == NULL || sa2_body_len == NULL || p1_aes_bits == NULL || p1_sha256 == NULL ||
+      dh_group == NULL || inlen < 28) {
     return -1;
-  *sa2_body_len = 0;
-  *p1_aes = 0;
-  *dh_group = 0;
+  }
+  *sa2_body_len = 0u;
+  *p1_aes_bits = 0;
+  *p1_sha256 = 0;
+  *dh_group = 0u;
+  if (peer_supports_frag != NULL)
+    *peer_supports_frag = 0;
 
   const uint8_t *mp = in + 28;
   size_t left = inlen - 28;
@@ -1663,17 +2115,35 @@ static int extract_mm2_p1_selection(const uint8_t *in, size_t inlen, uint8_t *sa
         }
         off += 4;
       }
-      if ((cipher != 7 && cipher != 5) || hash != 2 || auth != 1 || (group != 14 && group != 2) ||
-          (cipher == 7 && bits != 128))
+      if ((cipher != 7 && cipher != 5) || (hash != IKE_HASH_SHA1 && hash != IKE_HASH_SHA2_256) ||
+          auth != expected_auth || (group != 14 && group != 2) || (cipher == 7 && bits != 128 && bits != 256)) {
         return -1;
-      *p1_aes = cipher == 7;
+      }
+      *p1_aes_bits = (cipher == 7) ? (int)bits : 0;
+      *p1_sha256 = (hash == IKE_HASH_SHA2_256) ? 1 : 0;
       *dh_group = group;
+    } else if (np == IKE_PT_VID && peer_supports_frag != NULL) {
+      size_t blen = pl - 4u;
+      if (blen >= IKE_VID_FRAG_PREFIX_LEN && memcmp(mp + 4, k_vid_frag, IKE_VID_FRAG_PREFIX_LEN) == 0) {
+        *peer_supports_frag = 1;
+      }
     }
     np = mp[0];
     mp += pl;
     left -= pl;
   }
   return *dh_group ? 0 : -1;
+}
+
+static int extract_mm2_p1_selection(const uint8_t *in, size_t inlen, uint8_t *sa2_body, size_t sa2_cap,
+                                    size_t *sa2_body_len, int *p1_aes, unsigned *dh_group) {
+  int aes_bits = 0;
+  int sha256 = 0;
+  int rc = extract_mm2_p1_selection_ex(in, inlen, IKE_AUTH_PSK, sa2_body, sa2_cap, sa2_body_len, &aes_bits, &sha256,
+                                       dh_group, NULL);
+  if (rc == 0 && p1_aes != NULL)
+    *p1_aes = (aes_bits != 0) ? 1 : 0;
+  return rc;
 }
 
 /* QM2 SA may contain multiple Proposal substructures; some servers echo the initiator SPI
@@ -1746,40 +2216,46 @@ static int extract_qm2_esp_selection(const uint8_t *sa_hdr, size_t sa_pl_len, ui
  * K1 = prf(SKEYID_d, S)
  * K2 = prf(SKEYID_d, K1 | S)
  * K3 = prf(SKEYID_d, K2 | S) ... */
-static int keymat_expand_ikev1(const uint8_t *skd, size_t skd_len, const uint8_t *seed, size_t seed_len, uint8_t *out,
-                               size_t need) {
-  size_t off = 0;
-  uint8_t block[20];
-  uint8_t prev[20];
+static int keymat_expand_ikev1_alg(int use_sha256, const uint8_t *skd, size_t skd_len, const uint8_t *seed,
+                                   size_t seed_len, uint8_t *out, size_t need) {
+  size_t hlen = ike_hash_len(use_sha256);
+  size_t off = 0u;
+  uint8_t block[32];
+  uint8_t prev[32];
   int have_prev = 0;
   while (off < need) {
-    uint8_t inb[128];
-    if (seed_len > sizeof(inb) || 20 + seed_len > sizeof(inb))
+    uint8_t inb[192];
+    if (seed_len > sizeof(inb) || hlen + seed_len > sizeof(inb))
       return -1;
-    size_t ix = 0;
+    size_t ix = 0u;
     if (have_prev) {
-      memcpy(inb, prev, 20);
-      ix = 20;
+      memcpy(inb, prev, hlen);
+      ix = hlen;
     }
     have_prev = 1;
     memcpy(inb + ix, seed, seed_len);
     ix += seed_len;
-    if (prf_hmac_sha1(skd, skd_len, inb, ix, block) != 0)
+    if (ike_prf(use_sha256, skd, skd_len, inb, ix, block) != 0) {
+      mbedtls_platform_zeroize(block, sizeof(block));
+      mbedtls_platform_zeroize(prev, sizeof(prev));
       return -1;
-    memcpy(prev, block, sizeof(block));
-    size_t take = 20;
+    }
+    memcpy(prev, block, hlen);
+    size_t take = hlen;
     if (off + take > need)
       take = need - off;
     memcpy(out + off, block, take);
     off += take;
   }
+  mbedtls_platform_zeroize(block, sizeof(block));
+  mbedtls_platform_zeroize(prev, sizeof(prev));
   return 0;
 }
 
-static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size_t skeyid_d_len, uint32_t spi_i,
-                                  uint32_t spi_r, const uint8_t *ni_qm, size_t ni_qm_len, const uint8_t *nr_qm,
-                                  size_t nr_qm_len, uint8_t cipher, size_t esp_enc_key_len, int ip_af,
-                                  const uint8_t ip_us[16], const uint8_t ip_peer[16]) {
+static int ike_install_esp_keymat_alg(esp_keys_t *esp, int use_sha256, const uint8_t *skeyid_d, size_t skeyid_d_len,
+                                      uint32_t spi_i, uint32_t spi_r, const uint8_t *ni_qm, size_t ni_qm_len,
+                                      const uint8_t *nr_qm, size_t nr_qm_len, uint8_t cipher, size_t esp_enc_key_len,
+                                      int ip_af, const uint8_t ip_us[16], const uint8_t ip_peer[16]) {
   if (esp == NULL || skeyid_d == NULL || ni_qm == NULL || nr_qm == NULL || ni_qm_len > 64u || nr_qm_len > 64u ||
       esp_enc_key_len > 24u)
     return -1;
@@ -1803,8 +2279,8 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
     sl_i += ni_qm_len;
     memcpy(seed_i + sl_i, nr_qm, nr_qm_len);
     sl_i += nr_qm_len;
-    if (keymat_expand_ikev1(skeyid_d, skeyid_d_len, seed_r, sl_r, keymat_a_r, esp_keymat_len) != 0 ||
-        keymat_expand_ikev1(skeyid_d, skeyid_d_len, seed_i, sl_i, keymat_a_i, esp_keymat_len) != 0) {
+    if (keymat_expand_ikev1_alg(use_sha256, skeyid_d, skeyid_d_len, seed_r, sl_r, keymat_a_r, esp_keymat_len) != 0 ||
+        keymat_expand_ikev1_alg(use_sha256, skeyid_d, skeyid_d_len, seed_i, sl_i, keymat_a_i, esp_keymat_len) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: keymat expansion variant A failed");
       return -1;
     }
@@ -1825,7 +2301,7 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
     memcpy(seed + sl, nr_qm, nr_qm_len);
     sl += nr_qm_len;
     uint8_t stream[88];
-    if (keymat_expand_ikev1(skeyid_d, skeyid_d_len, seed, sl, stream, esp_keymat_len * 2u) != 0) {
+    if (keymat_expand_ikev1_alg(use_sha256, skeyid_d, skeyid_d_len, seed, sl, stream, esp_keymat_len * 2u) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: keymat expansion variant B failed");
       return -1;
     }
@@ -1850,7 +2326,7 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
     memcpy(seed + sl, ni_qm, ni_qm_len);
     sl += ni_qm_len;
     uint8_t stream[88];
-    if (keymat_expand_ikev1(skeyid_d, skeyid_d_len, seed, sl, stream, esp_keymat_len * 2u) != 0) {
+    if (keymat_expand_ikev1_alg(use_sha256, skeyid_d, skeyid_d_len, seed, sl, stream, esp_keymat_len * 2u) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: keymat expansion variant C failed");
       return -1;
     }
@@ -1978,6 +2454,14 @@ static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size
   mbedtls_platform_zeroize(keymat_c_r, sizeof(keymat_c_r));
 #endif
   return 0;
+}
+
+static int ike_install_esp_keymat(esp_keys_t *esp, const uint8_t *skeyid_d, size_t skeyid_d_len, uint32_t spi_i,
+                                  uint32_t spi_r, const uint8_t *ni_qm, size_t ni_qm_len, const uint8_t *nr_qm,
+                                  size_t nr_qm_len, uint8_t cipher, size_t esp_enc_key_len, int ip_af,
+                                  const uint8_t ip_us[16], const uint8_t ip_peer[16]) {
+  return ike_install_esp_keymat_alg(esp, 0, skeyid_d, skeyid_d_len, spi_i, spi_r, ni_qm, ni_qm_len, nr_qm, nr_qm_len,
+                                    cipher, esp_enc_key_len, ip_af, ip_us, ip_peer);
 }
 
 /* --- IKEv1 Main Mode + Quick Mode until ESP keys and udp_encap socket are ready --- */
@@ -2244,12 +2728,32 @@ static int ike_finalize_root_transport(l2tp_root_t *root, int ip_af, const uint8
  *
  * @return 0 on success, -1 on negotiation failure or cancellation.
  */
-static int ipsec_negotiate_internal(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                                    l2tp_root_t *root, int v3_ip115, int disable_ipv6) {
+static int ipsec_negotiate_internal(const char *server, const ike_auth_config_t *auth_cfg, ike_session_t *ike,
+                                    esp_keys_t *esp, l2tp_root_t *root, int v3_ip115, int disable_ipv6) {
   memset(ike, 0, sizeof(*ike));
   ike->esp_fd = -1;
   memset(esp, 0, sizeof(*esp));
-  tunnel_log("IKE begin server=%s psk_len=%zu (PSK not logged)", server, strlen(psk));
+  if (server == NULL || auth_cfg == NULL)
+    return -1;
+
+  const int is_cert = (auth_cfg->auth_mode == TUNNEL_IPSEC_AUTH_CERT);
+  const char *psk = (auth_cfg->psk != NULL) ? auth_cfg->psk : "";
+  if (is_cert) {
+    tunnel_log("IKE begin server=%s auth=cert custom_ca=%d verify_server=%d", server, auth_cfg->has_custom_ca ? 1 : 0,
+               auth_cfg->verify_server_cert ? 1 : 0);
+  } else {
+    tunnel_log("IKE begin server=%s auth=psk psk_len=%zu (PSK not logged)", server, strlen(psk));
+  }
+
+  ike_cert_credentials_t cert_creds;
+  ike_cert_init(&cert_creds);
+  if (is_cert) {
+    if (ike_cert_load(&cert_creds, auth_cfg->client_cert_pem, auth_cfg->client_key_pem, auth_cfg->ca_cert_pem,
+                      auth_cfg->has_custom_ca) != IKE_CERT_OK) {
+      ike_cert_free(&cert_creds);
+      return IKE_CONNECT_ERR_CERT_INVALID;
+    }
+  }
 
   mbedtls_entropy_context entropy;
   mbedtls_ctr_drbg_context ctr;
@@ -2260,6 +2764,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: mbedtls_ctr_drbg_seed failed");
     mbedtls_ctr_drbg_free(&ctr);
     mbedtls_entropy_free(&entropy);
+    ike_cert_free(&cert_creds);
     return -1;
   }
 
@@ -2269,6 +2774,15 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   if (resolve_udp_candidates(server, IKE_PORT, disable_ipv6, peers500, peers500_len, 8u, &n_peers500) != 0) {
     mbedtls_ctr_drbg_free(&ctr);
     mbedtls_entropy_free(&entropy);
+    ike_cert_free(&cert_creds);
+    return -1;
+  }
+
+  uint8_t *in = (uint8_t *)malloc(IKE_MAX_MSG_BYTES);
+  if (in == NULL) {
+    mbedtls_ctr_drbg_free(&ctr);
+    mbedtls_entropy_free(&entropy);
+    ike_cert_free(&cert_creds);
     return -1;
   }
 
@@ -2279,6 +2793,19 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   mbedtls_mpi_init(&G);
   uint8_t pubkey[IKE_DH_PUBKEY_BYTES];
   size_t pubkey_len = sizeof(pubkey);
+  uint8_t gxy[512];
+  size_t gxy_len = 0u;
+  memset(gxy, 0, sizeof(gxy));
+  uint8_t skeyid[32], skeyid_d[32], skeyid_a[32], skeyid_e[32];
+  memset(skeyid, 0, sizeof(skeyid));
+  memset(skeyid_d, 0, sizeof(skeyid_d));
+  memset(skeyid_a, 0, sizeof(skeyid_a));
+  memset(skeyid_e, 0, sizeof(skeyid_e));
+  uint8_t deskey[24];
+  uint8_t aeskey[32];
+  memset(deskey, 0, sizeof(deskey));
+  memset(aeskey, 0, sizeof(aeskey));
+
   uint8_t icookie[8];
   memset(icookie, 0, sizeof(icookie));
   memset(ike->rcookie, 0, 8);
@@ -2286,23 +2813,26 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   uint8_t ni[32];
   mbedtls_ctr_drbg_random(&ctr, ni, sizeof(ni));
 
-  uint8_t sa_inner[256];
+  uint8_t sa_inner[512];
   size_t sa_len = 0u;
-  uint8_t id_body[20];
+  uint8_t id_body_stack[20];
+  uint8_t *id_body_heap = NULL;
+  uint8_t *id_body = id_body_stack;
   size_t id_body_len = 8u;
-  memset(id_body, 0, sizeof(id_body));
-  id_body[0] = 1;
+  memset(id_body_stack, 0, sizeof(id_body_stack));
+  id_body_stack[0] = IKE_ID_IPV4_ADDR;
 
   uint8_t pkt[2048];
-  uint8_t in[8192];
   size_t o = 0u;
   int inlen = -1;
   int fd = -1;
+  int ret_code = -1;
 
   struct sockaddr_storage peer_active;
   socklen_t peer_active_len = peers500_len[0];
   memcpy(&peer_active, &peers500[0], peers500_len[0]);
   int p1_prefix = 0;
+  const uint16_t auth_method = is_cert ? IKE_AUTH_RSA_SIG : IKE_AUTH_PSK;
 
   typedef struct {
     const char *label;
@@ -2327,16 +2857,14 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     const mm1_stage_t *st = &stages[sidx];
     mbedtls_ctr_drbg_random(&ctr, icookie, sizeof(icookie));
     memcpy(ike->icookie, icookie, 8);
-    sa_len = build_p1_sa(sa_inner, sizeof(sa_inner), st->profile == IKE_MM1_COMPAT);
+    sa_len = build_p1_sa_for_auth(sa_inner, sizeof(sa_inner), st->profile == IKE_MM1_COMPAT, auth_method);
     if (sa_len == 0u) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: build_p1_sa failed (%s)", st->label);
-      mbedtls_dhm_free(&dhm);
       goto fail_early;
     }
     o = ike_build_mm1_packet(pkt, sizeof(pkt), icookie, sa_inner, sa_len, st->profile);
     if (o == 0u) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: build_mm1_packet failed (%s)", st->label);
-      mbedtls_dhm_free(&dhm);
       goto fail_early;
     }
 
@@ -2387,8 +2915,8 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       tunnel_log("IKE Main Mode msg1 (%s) -> %zu bytes (transport=%s root=%d)", st->label, o,
                  p1_prefix ? "UDP4500+marker" : "UDP500", root != NULL ? 1 : 0);
       int io_err = 0;
-      inlen = ike_send_recv_ex(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in),
-                               st->timeout_ms, p1_prefix, &io_err);
+      inlen = ike_send_recv_ex(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in,
+                               IKE_MAX_MSG_BYTES, st->timeout_ms, p1_prefix, &io_err);
       if (inlen >= 28) {
         break;
       }
@@ -2400,10 +2928,8 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     }
     if (root != NULL && !tried_any_cand) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "IKE(root): peer has no IPv4 candidate; falling back to userspace");
-      mbedtls_dhm_free(&dhm);
-      mbedtls_ctr_drbg_free(&ctr);
-      mbedtls_entropy_free(&entropy);
-      return IKE_ROOT_FALLBACK;
+      ret_code = IKE_ROOT_FALLBACK;
+      goto fail_fd;
     }
   }
   if (inlen < 28 || (root == NULL && fd < 0)) {
@@ -2412,11 +2938,8 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
         "IKE MM msg2: no valid reply (stages=%d udp500_primary_err=%d udp500_compat_err=%d "
         "udp4500_err=%d candidates=%zu; check router/firewall/IPsec passthrough or UDP 500 source-port policy)",
         stages_tried, stage_err[0], stage_err[1], stage_err[2], n_peers500);
-    mbedtls_dhm_free(&dhm);
     if (root != NULL && !tunnel_should_stop()) {
-      mbedtls_ctr_drbg_free(&ctr);
-      mbedtls_entropy_free(&entropy);
-      return IKE_ROOT_FALLBACK;
+      ret_code = IKE_ROOT_FALLBACK;
     }
     goto fail_fd;
   }
@@ -2433,12 +2956,10 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     uint16_t p_be = 0u;
     if (sockaddr_to_ip((struct sockaddr *)&peer_active, peer_active_len, &peer_af, peer_ip_tmp, &peer_ip_len_tmp,
                        &peer_p_be) != 0) {
-      mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
     uint8_t peer_wfam = (peer_af == AF_INET6) ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
     if (l2tp_root_connect_udp(root, peer_wfam, peer_ip_tmp, ntohs(peer_p_be), local_ip_tmp, &p_be, NULL) != 0) {
-      mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
     memset(&lss, 0, sizeof(lss));
@@ -2457,7 +2978,6 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     }
   } else if (getsockname(fd, (struct sockaddr *)&lss, &lsl) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: getsockname after MM2 errno=%d", errno);
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
   int ip_af = AF_INET;
@@ -2470,32 +2990,33 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
           0 ||
       ip_len_us != ip_len_peer) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: unsupported local/peer address family");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
   id_body_len = (ip_af == AF_INET6) ? 20u : 8u;
-  id_body[0] = (ip_af == AF_INET6) ? 5u : 1u;
-  id_body[1] = id_body[2] = id_body[3] = 0u;
-  memcpy(id_body + 4u, ip_us, ip_len_us);
+  id_body_stack[0] = (ip_af == AF_INET6) ? IKE_ID_IPV6_ADDR : IKE_ID_IPV4_ADDR;
+  id_body_stack[1] = id_body_stack[2] = id_body_stack[3] = 0u;
+  memcpy(id_body_stack + 4u, ip_us, ip_len_us);
   ike_log_isakmp_summary("IKE MM msg2", in, inlen);
   memcpy(ike->rcookie, in + 8, 8);
 
-  /* Persist MM2-selected SA body for HASH_R verification compatibility with peers. */
-  // RFC 2409: HASH_I and HASH_R both use SAi_b from MM1, but Libreswan computes HASH_R over the
-  // SA body it sent in MM2, so verify HASH_R against this body.
-  uint8_t sa2_body[256];
-  size_t sa2_body_len = 0;
-
-  ike->p1_aes = 0;
-  unsigned dh_group = 0;
-  if (extract_mm2_p1_selection(in, (size_t)inlen, sa2_body, sizeof(sa2_body), &sa2_body_len, &ike->p1_aes, &dh_group) !=
-      0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM2: unsupported or malformed SA payload");
-    mbedtls_dhm_free(&dhm);
+  uint8_t sa2_body[512];
+  size_t sa2_body_len = 0u;
+  int p1_aes_bits = 0;
+  int p1_sha256 = 0;
+  int peer_supports_frag = 0;
+  unsigned dh_group = 0u;
+  if (extract_mm2_p1_selection_ex(in, (size_t)inlen, auth_method, sa2_body, sizeof(sa2_body), &sa2_body_len,
+                                  &p1_aes_bits, &p1_sha256, &dh_group, &peer_supports_frag) != 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM2: unsupported or malformed SA payload (auth=%u)",
+                      (unsigned)auth_method);
     goto fail_fd;
   }
+  ike->p1_aes = (p1_aes_bits != 0) ? 1 : 0;
+  ike->p1_aes_bits = p1_aes_bits;
+  ike->p1_sha256 = p1_sha256;
+  const size_t hlen = ike_hash_len(p1_sha256);
+
   if (sa2_body_len == 0) {
-    /* Fallback: should not happen; use MM1 SA body */
     memcpy(sa2_body, sa_inner, sa_len);
     sa2_body_len = sa_len;
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE MM2: SA payload not found, using MM1 SA for HASH_R");
@@ -2514,9 +3035,6 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   if (mbedtls_mpi_read_binary(&P, dh_group == 2 ? modp1024 : rfc3526_modp2048_p, pubkey_len) != 0 ||
       mbedtls_mpi_lset(&G, 2) != 0 || mbedtls_dhm_set_group(&dhm, &P, &G) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: DH group setup failed");
-    mbedtls_mpi_free(&P);
-    mbedtls_mpi_free(&G);
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
   mbedtls_mpi_free(&P);
@@ -2524,46 +3042,48 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
 
   if (mbedtls_dhm_make_public(&dhm, (int)dhm.len, pubkey, pubkey_len, mbedtls_ctr_drbg_random, &ctr) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: dhm_make_public failed");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
 
   tunnel_log("IKE selected DH group=%u", dh_group);
-  tunnel_log("IKE P1 transform from server: %s", ike->p1_aes ? "AES-128-CBC" : "3DES-CBC");
+  tunnel_log("IKE P1 transform from server: %s / %s / %s (frag=%d)",
+             p1_aes_bits == 256 ? "AES-256-CBC" : (p1_aes_bits == 128 ? "AES-128-CBC" : "3DES-CBC"),
+             p1_sha256 ? "SHA-256" : "SHA-1", is_cert ? "RSA-SIG" : "PSK", peer_supports_frag);
 
   /* Refresh local/remote tuple for NAT-D (must match source port peer sees). */
   if (root == NULL) {
     lsl = sizeof(lss);
     if (getsockname(fd, (struct sockaddr *)&lss, &lsl) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: getsockname before MM3 errno=%d", errno);
-      mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
     if (sockaddr_to_ip((struct sockaddr *)&lss, lsl, &ip_af, ip_us, &ip_len_us, &port_us_be) != 0 ||
         sockaddr_to_ip((struct sockaddr *)&peer_active, peer_active_len, &ip_af, ip_peer, &ip_len_peer,
                        &port_peer_be) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: unsupported address family (MM3 NAT-D)");
-      mbedtls_dhm_free(&dhm);
       goto fail_fd;
     }
   }
   id_body_len = (ip_af == AF_INET6) ? 20u : 8u;
-  id_body[0] = (ip_af == AF_INET6) ? 5u : 1u;
-  memcpy(id_body + 4u, ip_us, ip_len_us);
+  id_body_stack[0] = (ip_af == AF_INET6) ? IKE_ID_IPV6_ADDR : IKE_ID_IPV4_ADDR;
+  memcpy(id_body_stack + 4u, ip_us, ip_len_us);
   tunnel_log("IKE Phase1 transport locked: %s prefix=%d", p1_prefix ? "UDP4500" : "UDP500", p1_prefix);
 
-  // IKEv1 Main Mode message 3: KE, Ni, NAT-D (src), NAT-D (peer).
-  // Userspace mode forces NAT-T so UDP 4500 carries ESP; root mode uses real NAT-D so
-  // non-NAT paths can negotiate direct Kernel XFRM / raw ESP without UDP encapsulation.
-  uint8_t h_us[20], h_peer[20];
+  // IKEv1 Main Mode message 3: KE, Ni, NAT-D (src), NAT-D (peer), [CERTREQ].
+  // RFC 3947 §3: NAT-D uses the negotiated Phase 1 hash algorithm (SHA-1 or SHA-256).
+  uint8_t h_us[32], h_peer[32];
+  size_t natd_len = hlen;
   if (root != NULL) {
-    natd_hash_ip(icookie, ike->rcookie, ip_us, ip_len_us, port_us_be, h_us);
+    natd_hash_ip_alg(p1_sha256, icookie, ike->rcookie, ip_us, ip_len_us, port_us_be, h_us, &natd_len);
   } else {
     uint8_t fake_ip[16] = {0};
     uint16_t fake_port = 0;
-    natd_hash_ip(icookie, ike->rcookie, fake_ip, ip_len_us, fake_port, h_us);
+    natd_hash_ip_alg(p1_sha256, icookie, ike->rcookie, fake_ip, ip_len_us, fake_port, h_us, &natd_len);
   }
-  natd_hash_ip(icookie, ike->rcookie, ip_peer, ip_len_peer, port_peer_be, h_peer);
+  natd_hash_ip_alg(p1_sha256, icookie, ike->rcookie, ip_peer, ip_len_peer, port_peer_be, h_peer, &natd_len);
+
+  const int send_certreq = (is_cert && cert_creds.has_custom_ca && cert_creds.trust_ca.subject_raw.p != NULL &&
+                            cert_creds.trust_ca.subject_raw.len > 0u && cert_creds.trust_ca.subject_raw.len <= 1024u);
 
   o = 0;
   memcpy(pkt + o, ike->icookie, 8);
@@ -2595,44 +3115,51 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
 
   pkt[o++] = IKE_PT_NAT_D;
   pkt[o++] = 0;
-  util_write_be16(pkt + o, (uint16_t)(4 + 20));
+  util_write_be16(pkt + o, (uint16_t)(4 + natd_len));
   o += 2;
-  memcpy(pkt + o, h_us, 20);
-  o += 20;
+  memcpy(pkt + o, h_us, natd_len);
+  o += natd_len;
 
-  pkt[o++] = IKE_PT_NONE;
+  pkt[o++] = send_certreq ? IKE_PT_CR : IKE_PT_NONE;
   pkt[o++] = 0;
-  util_write_be16(pkt + o, (uint16_t)(4 + 20));
+  util_write_be16(pkt + o, (uint16_t)(4 + natd_len));
   o += 2;
-  memcpy(pkt + o, h_peer, 20);
-  o += 20;
+  memcpy(pkt + o, h_peer, natd_len);
+  o += natd_len;
+
+  if (send_certreq) {
+    size_t ca_dn_len = cert_creds.trust_ca.subject_raw.len;
+    if (o + 5u + ca_dn_len > sizeof(pkt)) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM3: CERTREQ DN too large");
+      goto fail_fd;
+    }
+    pkt[o++] = IKE_PT_NONE;
+    pkt[o++] = 0;
+    util_write_be16(pkt + o, (uint16_t)(5u + ca_dn_len));
+    o += 2;
+    pkt[o++] = IKE_CERT_ENC_X509_SIG;
+    memcpy(pkt + o, cert_creds.trust_ca.subject_raw.p, ca_dn_len);
+    o += ca_dn_len;
+  }
 
   util_write_be32(pkt + len_m3, (uint32_t)o);
 
-  tunnel_log("IKE Main Mode msg3 -> %zu bytes (nat_t_prefix=%d)", o, p1_prefix);
-  inlen = ike_send_recv(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in), 8000,
+  tunnel_log("IKE Main Mode msg3 -> %zu bytes (nat_t_prefix=%d certreq=%d)", o, p1_prefix, send_certreq);
+  inlen = ike_send_recv(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, IKE_MAX_MSG_BYTES, 8000,
                         p1_prefix);
   if (inlen < 28) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg4: no valid reply");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
   ike_log_isakmp_summary("IKE MM msg4", in, inlen);
 
   am2_t am4;
-  /* MM4 has only KE + Nonce (no HASH/SA unlike Aggressive Mode AM2).
-   * parse_payload_chain returns -1 when hash_r/sa_pkt are absent, so ignore
-   * its return value and only validate the fields we actually need. */
   parse_payload_chain(in, inlen, &am4);
   if (am4.ke_r == NULL || am4.ke_r_len == 0 || am4.nr == NULL || am4.nr_len == 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg4: KE or Nonce missing");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
 
-  /* am4.ke_r and am4.nr are raw pointers into in[].  That buffer is reused for MM6,
-   * so they must be copied out NOW before ike_send_recv() for MM5/MM6 overwrites in[].
-   * Without this copy, HASH_R would be computed over MM6 ciphertext bytes, not g^xr. */
   uint8_t ke_r_buf[512];
   size_t ke_r_len;
   uint8_t nr_buf[256];
@@ -2644,33 +3171,26 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   memcpy(ke_r_buf, am4.ke_r, am4.ke_r_len);
   ke_r_len = am4.ke_r_len;
   if (normalize_dh_value(ke_r_buf, &ke_r_len, sizeof(ke_r_buf), pubkey_len) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM4: responder KE is not a valid MODP2048 value");
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM4: responder KE is not a valid DH value");
     goto fail_fd;
   }
   memcpy(nr_buf, am4.nr, am4.nr_len);
   nr_len = am4.nr_len;
 
-  // DH shared secret.
   if (mbedtls_dhm_read_public(&dhm, ke_r_buf, ke_r_len) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: dhm_read_public failed (bad KE from peer?)");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
-  uint8_t gxy[512];
-  size_t gxy_len = 0;
   if (mbedtls_dhm_calc_secret(&dhm, gxy, sizeof(gxy), &gxy_len, mbedtls_ctr_drbg_random, &ctr) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: dhm_calc_secret failed");
-    mbedtls_dhm_free(&dhm);
     goto fail_fd;
   }
   mbedtls_dhm_free(&dhm);
   if (normalize_dh_value(gxy, &gxy_len, sizeof(gxy), pubkey_len) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: DH shared secret is not a valid MODP2048 value");
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: DH shared secret is not a valid DH value");
     goto fail_fd;
   }
 
-  /* NAT-T is negotiated in MM3/MM4.  Libreswan expects encrypted MM5/MM6 on
-   * UDP 4500, so switch sockets before sending MM5 rather than after MM6. */
   int use4500;
   int prefix;
   if (p1_prefix) {
@@ -2678,7 +3198,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     prefix = 1;
     tunnel_log("NAT-T: Phase 1 already on UDP 4500; MM5 and Quick Mode will use the same socket");
   } else {
-    use4500 = nat_need_4500(&am4, h_us, h_peer);
+    use4500 = nat_need_4500_len(&am4, h_us, h_peer, natd_len);
     tunnel_log("NAT-T (UDP 4500) needed=%d natd_payloads=%d before MM5", use4500, am4.natd_count);
     prefix = 0;
     if (use4500) {
@@ -2702,7 +3222,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
           tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE(root): float(4500) errno=%d (%s)", err, strerror(err));
           goto fail_fd;
         }
-        memcpy(id_body + 4, ip_us, ip_len_us);
+        memcpy(id_body_stack + 4, ip_us, ip_len_us);
       } else if (connect(fd, (struct sockaddr *)&peer_active, peer_active_len) != 0) {
         int err = errno;
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: connect(4500) errno=%d (%s)", err, strerror(err));
@@ -2717,35 +3237,34 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       if (root == NULL && ip_af == AF_INET6) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                           "IKE: IPv6 peer declined NAT-T; raw ESP requires root on Android.");
-        if (fd >= 0)
-          close(fd);
-        mbedtls_ctr_drbg_free(&ctr);
-        mbedtls_entropy_free(&entropy);
-        return IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
+        ret_code = IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
+        goto fail_fd;
       }
     }
   }
 
-  // SKEYID = prf(PSK, Ni | Nr) (RFC 2409 sec 5, PSK).
-  uint8_t skeyid[20];
+  /* RFC 2409 §5.1:
+   * - PSK:      SKEYID = prf(PSK, Ni | Nr)
+   * - RSA_SIG:  SKEYID = prf(Ni | Nr, g^xy) */
   {
-    uint8_t mat[128];
-    if (sizeof(ni) + nr_len > sizeof(mat)) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: SKEYID material too large");
+    uint8_t nonces[32 + 256];
+    if (sizeof(ni) + nr_len > sizeof(nonces)) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: SKEYID nonce material too large");
       goto fail_fd;
     }
-    memcpy(mat, ni, sizeof(ni));
-    memcpy(mat + sizeof(ni), nr_buf, nr_len);
-    if (prf_hmac_sha1((const uint8_t *)psk, strlen(psk), mat, sizeof(ni) + nr_len, skeyid) != 0) {
+    memcpy(nonces, ni, sizeof(ni));
+    memcpy(nonces + sizeof(ni), nr_buf, nr_len);
+    int sk_rc = is_cert ? ike_prf(p1_sha256, nonces, sizeof(ni) + nr_len, gxy, gxy_len, skeyid)
+                        : ike_prf(p1_sha256, (const uint8_t *)psk, strlen(psk), nonces, sizeof(ni) + nr_len, skeyid);
+    if (sk_rc != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: prf SKEYID failed");
       goto fail_fd;
     }
   }
 
-  uint8_t skeyid_d[20], skeyid_a[20], skeyid_e[20];
   {
     uint8_t z0 = 0, z1 = 1, z2 = 2;
-    uint8_t m1[8 + 512];
+    uint8_t m1[560];
     size_t m1l = 0;
     memcpy(m1 + m1l, gxy, gxy_len);
     m1l += gxy_len;
@@ -2754,15 +3273,15 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     memcpy(m1 + m1l, ike->rcookie, 8);
     m1l += 8;
     m1[m1l++] = z0;
-    if (prf_hmac_sha1(skeyid, sizeof(skeyid), m1, m1l, skeyid_d) != 0) {
+    if (ike_prf(p1_sha256, skeyid, hlen, m1, m1l, skeyid_d) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: prf skeyid_d failed");
       goto fail_fd;
     }
 
-    uint8_t m2[20 + 8 + 512];
+    uint8_t m2[32 + 560];
     size_t m2l = 0;
-    memcpy(m2 + m2l, skeyid_d, 20);
-    m2l += 20;
+    memcpy(m2 + m2l, skeyid_d, hlen);
+    m2l += hlen;
     memcpy(m2 + m2l, gxy, gxy_len);
     m2l += gxy_len;
     memcpy(m2 + m2l, ike->icookie, 8);
@@ -2770,15 +3289,15 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     memcpy(m2 + m2l, ike->rcookie, 8);
     m2l += 8;
     m2[m2l++] = z1;
-    if (prf_hmac_sha1(skeyid, sizeof(skeyid), m2, m2l, skeyid_a) != 0) {
+    if (ike_prf(p1_sha256, skeyid, hlen, m2, m2l, skeyid_a) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: prf skeyid_a failed");
       goto fail_fd;
     }
 
-    uint8_t m3[20 + 8 + 512];
+    uint8_t m3[32 + 560];
     size_t m3l = 0;
-    memcpy(m3 + m3l, skeyid_a, 20);
-    m3l += 20;
+    memcpy(m3 + m3l, skeyid_a, hlen);
+    m3l += hlen;
     memcpy(m3 + m3l, gxy, gxy_len);
     m3l += gxy_len;
     memcpy(m3 + m3l, ike->icookie, 8);
@@ -2786,30 +3305,50 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     memcpy(m3 + m3l, ike->rcookie, 8);
     m3l += 8;
     m3[m3l++] = z2;
-    if (prf_hmac_sha1(skeyid, sizeof(skeyid), m3, m3l, skeyid_e) != 0) {
+    if (ike_prf(p1_sha256, skeyid, hlen, m3, m3l, skeyid_e) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: prf skeyid_e failed");
       goto fail_fd;
     }
+    mbedtls_platform_zeroize(m1, sizeof(m1));
+    mbedtls_platform_zeroize(m2, sizeof(m2));
+    mbedtls_platform_zeroize(m3, sizeof(m3));
   }
 
-  // Derive cipher keys and Phase 1 IV.
-  uint8_t deskey[24];
-  uint8_t aeskey[16];
+  /* For RSA signature auth, IDii is ID_DER_ASN1_DN (9) with exact DER Subject bytes (RFC 4945 §3.1). */
+  if (is_cert) {
+    size_t subj_len = cert_creds.client_chain.subject_raw.len;
+    if (cert_creds.client_chain.subject_raw.p == NULL || subj_len == 0u || subj_len > 2048u) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE cert: invalid client Subject DN length=%zu", subj_len);
+      ret_code = IKE_CONNECT_ERR_CERT_INVALID;
+      goto fail_fd;
+    }
+    id_body_len = 4u + subj_len;
+    id_body_heap = (uint8_t *)malloc(id_body_len);
+    if (id_body_heap == NULL)
+      goto fail_fd;
+    id_body_heap[0] = IKE_ID_DER_ASN1_DN;
+    id_body_heap[1] = 0u;
+    id_body_heap[2] = 0u;
+    id_body_heap[3] = 0u;
+    memcpy(id_body_heap + 4u, cert_creds.client_chain.subject_raw.p, subj_len);
+    id_body = id_body_heap;
+  }
+
+  // Derive Phase 1 cipher keys and IV.
   uint8_t p1_iv[16];
-  if (ike->p1_aes) {
-    if (derive_aes128_key(skeyid_e, aeskey) != 0) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: derive_aes128_key failed");
+  if (p1_aes_bits != 0) {
+    size_t klen = (p1_aes_bits == 256) ? 32u : 16u;
+    if (derive_p1_key(p1_sha256, skeyid_e, hlen, aeskey, klen) != 0) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: derive AES-%d key failed", p1_aes_bits);
       goto fail_fd;
     }
-    phase1_iv_aes128(pubkey, pubkey_len, ke_r_buf, ke_r_len, p1_iv);
+    phase1_iv_alg(p1_sha256, pubkey, pubkey_len, ke_r_buf, ke_r_len, p1_iv, 16u);
   } else {
-    if (derive_3des_key(skeyid_e, deskey) != 0) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: derive_3des_key failed");
+    if (derive_p1_key(p1_sha256, skeyid_e, hlen, deskey, 24u) != 0) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: derive 3DES key failed");
       goto fail_fd;
     }
-    uint8_t iv8[8];
-    phase1_iv_sha1(pubkey, pubkey_len, ke_r_buf, ke_r_len, iv8);
-    memcpy(p1_iv, iv8, 8);
+    phase1_iv_alg(p1_sha256, pubkey, pubkey_len, ke_r_buf, ke_r_len, p1_iv, 8u);
     memset(p1_iv + 8, 0, 8);
   }
 
@@ -2831,6 +3370,21 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   size_t sa_hash_used_len = sa_hash_primary_len;
   const char *sa_hash_used_tag = sa_hash_primary_tag;
 
+  /* Collect client leaf + non-root intermediate certs to include in MM5 CERT payloads. */
+  const mbedtls_x509_crt *send_certs[4];
+  size_t send_cert_count = 0u;
+  if (is_cert) {
+    for (const mbedtls_x509_crt *c = &cert_creds.client_chain; c != NULL && send_cert_count < 4u; c = c->next) {
+      if (c->raw.p == NULL || c->raw.len == 0u)
+        continue;
+      if (send_cert_count > 0u && c->subject_raw.len == c->issuer_raw.len &&
+          memcmp(c->subject_raw.p, c->issuer_raw.p, c->subject_raw.len) == 0) {
+        continue; /* Omit self-signed root CA from client CERT chain. */
+      }
+      send_certs[send_cert_count++] = c;
+    }
+  }
+
   inlen = -1;
   int mm5_attempts = sa_hash_alt ? 2 : 1;
   for (int mm5_try = 0; mm5_try < mm5_attempts; mm5_try++) {
@@ -2839,11 +3393,11 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
     const char *sa_hash_tag = (mm5_try == 0) ? sa_hash_primary_tag : sa_hash_alt_tag;
 
     // HASH_I = prf(SKEYID, g^xi | g^xr | CKY-I | CKY-R | SAi_b | IDii_b).
-    uint8_t hash_i[20];
+    uint8_t hash_i[32];
     {
       size_t hl = pubkey_len + ke_r_len + 8 + 8 + sa_hash_len + id_body_len;
-      uint8_t *hb = malloc(hl ? hl : 1);
-      if (!hb) {
+      uint8_t *hb = (uint8_t *)malloc(hl ? hl : 1u);
+      if (hb == NULL) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: malloc HASH_I material failed");
         goto fail_fd;
       }
@@ -2863,73 +3417,142 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "HASH_I material [%s]: pubkey_len=%zu ke_r_len=%zu sa_len=%zu id_body_len=%zu total=%zu",
                         sa_hash_tag, pubkey_len, ke_r_len, sa_hash_len, id_body_len, q);
-      ike_hex_dump("HASH_I sa", sa_hash, sa_hash_len, sa_hash_len);
-      ike_hex_dump("HASH_I id_body", id_body, id_body_len, id_body_len);
-      if (prf_hmac_sha1(skeyid, sizeof(skeyid), hb, q, hash_i) != 0) {
-        free(hb);
-        goto fail_fd;
-      }
+      int hrc = ike_prf(p1_sha256, skeyid, hlen, hb, q, hash_i);
       free(hb);
+      if (hrc != 0)
+        goto fail_fd;
     }
 
-    // Main Mode message 5: encrypted (IDii + HASH_I).
-    uint8_t inner5[64];
-    size_t i5 = 0;
-    inner5[i5++] = IKE_PT_HASH;
-    inner5[i5++] = 0;
-    util_write_be16(inner5 + i5, (uint16_t)(4 + id_body_len));
-    i5 += 2;
-    memcpy(inner5 + i5, id_body, id_body_len);
-    i5 += id_body_len;
-    inner5[i5++] = IKE_PT_NONE;
-    inner5[i5++] = 0;
-    util_write_be16(inner5 + i5, (uint16_t)(4 + sizeof(hash_i)));
-    i5 += 2;
-    memcpy(inner5 + i5, hash_i, sizeof(hash_i));
-    i5 += sizeof(hash_i);
-
-    uint8_t ct5[128];
-    size_t ct5l = 0;
-    if (ike->p1_aes) {
-      uint8_t iv5[16];
-      memcpy(iv5, p1_iv, 16);
-      if (isakmp_aes128_encrypt(aeskey, iv5, inner5, i5, ct5, &ct5l) != 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg5: AES encrypt failed");
+    /* Assemble MM5 inner plaintext:
+     * - PSK:  IDii + HASH_I
+     * - CERT: IDii + CERT(leaf[, intermediates]) + [CERTREQ] + SIG_I */
+    uint8_t sig_i[MBEDTLS_MPI_MAX_SIZE];
+    size_t sig_i_len = 0u;
+    size_t inner5_need = 4u + id_body_len;
+    if (is_cert) {
+      if (ike_cert_sign_ikev1_hash(&cert_creds, mbedtls_ctr_drbg_random, &ctr, hash_i, hlen, sig_i, sizeof(sig_i),
+                                   &sig_i_len) != IKE_CERT_OK) {
+        ret_code = IKE_CONNECT_ERR_CERT_INVALID;
         goto fail_fd;
       }
-      memcpy(msg5_iv_out, iv5, 16);
+      for (size_t ci = 0u; ci < send_cert_count; ci++)
+        inner5_need += 5u + send_certs[ci]->raw.len;
+      if (send_certreq)
+        inner5_need += 5u + cert_creds.trust_ca.subject_raw.len;
+      inner5_need += 4u + sig_i_len;
+    } else {
+      inner5_need += 4u + hlen;
+    }
+    if (inner5_need > IKE_MAX_MSG_BYTES - 48u) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg5: inner payload too large (%zu)", inner5_need);
+      ret_code = is_cert ? IKE_CONNECT_ERR_CERT_INVALID : -1;
+      goto fail_fd;
+    }
+
+    uint8_t *inner5 = (uint8_t *)malloc(inner5_need);
+    size_t ct5_cap = inner5_need + 16u;
+    uint8_t *mm5_pkt = (uint8_t *)malloc(28u + ct5_cap);
+    if (inner5 == NULL || mm5_pkt == NULL) {
+      free(inner5);
+      free(mm5_pkt);
+      goto fail_fd;
+    }
+
+    size_t i5 = 0u;
+    if (is_cert) {
+      /* IDii -> CERT[0] */
+      inner5[i5++] = (send_cert_count > 0u) ? IKE_PT_CERT : (send_certreq ? IKE_PT_CR : IKE_PT_SIG);
+      inner5[i5++] = 0u;
+      util_write_be16(inner5 + i5, (uint16_t)(4u + id_body_len));
+      i5 += 2u;
+      memcpy(inner5 + i5, id_body, id_body_len);
+      i5 += id_body_len;
+
+      for (size_t ci = 0u; ci < send_cert_count; ci++) {
+        uint8_t next_pt = (ci + 1u < send_cert_count) ? IKE_PT_CERT : (send_certreq ? IKE_PT_CR : IKE_PT_SIG);
+        inner5[i5++] = next_pt;
+        inner5[i5++] = 0u;
+        util_write_be16(inner5 + i5, (uint16_t)(5u + send_certs[ci]->raw.len));
+        i5 += 2u;
+        inner5[i5++] = IKE_CERT_ENC_X509_SIG;
+        memcpy(inner5 + i5, send_certs[ci]->raw.p, send_certs[ci]->raw.len);
+        i5 += send_certs[ci]->raw.len;
+      }
+
+      if (send_certreq) {
+        size_t ca_dn_len = cert_creds.trust_ca.subject_raw.len;
+        inner5[i5++] = IKE_PT_SIG;
+        inner5[i5++] = 0u;
+        util_write_be16(inner5 + i5, (uint16_t)(5u + ca_dn_len));
+        i5 += 2u;
+        inner5[i5++] = IKE_CERT_ENC_X509_SIG;
+        memcpy(inner5 + i5, cert_creds.trust_ca.subject_raw.p, ca_dn_len);
+        i5 += ca_dn_len;
+      }
+
+      inner5[i5++] = IKE_PT_NONE;
+      inner5[i5++] = 0u;
+      util_write_be16(inner5 + i5, (uint16_t)(4u + sig_i_len));
+      i5 += 2u;
+      memcpy(inner5 + i5, sig_i, sig_i_len);
+      i5 += sig_i_len;
+    } else {
+      inner5[i5++] = IKE_PT_HASH;
+      inner5[i5++] = 0u;
+      util_write_be16(inner5 + i5, (uint16_t)(4u + id_body_len));
+      i5 += 2u;
+      memcpy(inner5 + i5, id_body, id_body_len);
+      i5 += id_body_len;
+
+      inner5[i5++] = IKE_PT_NONE;
+      inner5[i5++] = 0u;
+      util_write_be16(inner5 + i5, (uint16_t)(4u + hlen));
+      i5 += 2u;
+      memcpy(inner5 + i5, hash_i, hlen);
+      i5 += hlen;
+    }
+
+    size_t ct5l = 0u;
+    int enc_rc = -1;
+    if (p1_aes_bits != 0) {
+      uint8_t iv5[16];
+      memcpy(iv5, p1_iv, 16u);
+      enc_rc = isakmp_aes_encrypt(aeskey, p1_aes_bits, iv5, inner5, i5, mm5_pkt + 28u, ct5_cap, &ct5l);
+      if (enc_rc == 0)
+        memcpy(msg5_iv_out, iv5, 16u);
     } else {
       uint8_t iv5[8];
-      memcpy(iv5, p1_iv, 8);
-      if (isakmp_3des_encrypt(deskey, iv5, inner5, i5, ct5, &ct5l) != 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg5: 3DES encrypt failed");
-        goto fail_fd;
+      memcpy(iv5, p1_iv, 8u);
+      enc_rc = isakmp_3des_encrypt_cap(deskey, iv5, inner5, i5, mm5_pkt + 28u, ct5_cap, &ct5l);
+      if (enc_rc == 0) {
+        memcpy(msg5_iv_out, iv5, 8u);
+        memset(msg5_iv_out + 8u, 0, 8u);
       }
-      memcpy(msg5_iv_out, iv5, 8);
-      memset(msg5_iv_out + 8, 0, 8);
+    }
+    mbedtls_platform_zeroize(inner5, inner5_need);
+    free(inner5);
+    if (enc_rc != 0) {
+      free(mm5_pkt);
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg5: encrypt failed");
+      goto fail_fd;
     }
 
-    o = 0;
-    memcpy(pkt + o, ike->icookie, 8);
-    o += 8;
-    memcpy(pkt + o, ike->rcookie, 8);
-    o += 8;
-    pkt[o++] = IKE_PT_ID;
-    pkt[o++] = 0x10;
-    pkt[o++] = IKE_EXCH_MAIN;
-    pkt[o++] = IKE_FLAG_ENC;
-    util_write_be32(pkt + o, 0);
-    o += 4;
-    size_t len_m5 = o;
-    o += 4;
-    memcpy(pkt + o, ct5, ct5l);
-    o += ct5l;
-    util_write_be32(pkt + len_m5, (uint32_t)o);
+    size_t mm5_len = 28u + ct5l;
+    memcpy(mm5_pkt, ike->icookie, 8u);
+    memcpy(mm5_pkt + 8u, ike->rcookie, 8u);
+    mm5_pkt[16] = IKE_PT_ID;
+    mm5_pkt[17] = 0x10u;
+    mm5_pkt[18] = IKE_EXCH_MAIN;
+    mm5_pkt[19] = IKE_FLAG_ENC;
+    util_write_be32(mm5_pkt + 20u, 0u);
+    util_write_be32(mm5_pkt + 24u, (uint32_t)mm5_len);
 
-    tunnel_log("IKE Main Mode msg5 (encrypted) try=%d/%d hash_sa=%s len=%zu -> %zu bytes (nat_t_prefix=%d)",
-               mm5_try + 1, mm5_attempts, sa_hash_tag, sa_hash_len, o, p1_prefix);
-    inlen = ike_send_recv(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in), 8000,
-                          p1_prefix);
+    tunnel_log("IKE Main Mode msg5 (encrypted) try=%d/%d hash_sa=%s len=%zu -> %zu bytes (nat_t=%d frag=%d)",
+               mm5_try + 1, mm5_attempts, sa_hash_tag, sa_hash_len, mm5_len, p1_prefix, peer_supports_frag);
+    inlen =
+        ike_send_recv_frag_ex(fd, root, (struct sockaddr *)&peer_active, peer_active_len, mm5_pkt, mm5_len, in,
+                              IKE_MAX_MSG_BYTES, 8000, p1_prefix, peer_supports_frag, (uint16_t)(1u + mm5_try), NULL);
+    free(mm5_pkt);
     if (inlen >= 28 && in[18] == IKE_EXCH_MAIN) {
       sa_hash_used = sa_hash;
       sa_hash_used_len = sa_hash_len;
@@ -2937,13 +3560,20 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       break;
     }
     const char *retry_reason = "unexpected_exchange";
+    int notify_type = 0;
     if (inlen < 28) {
       retry_reason = "timeout";
     } else if (in[18] == IKE_EXCH_INFO && (in[19] & IKE_FLAG_ENC)) {
-      int info_kind = info_has_invalid_hash_notify(in, inlen, ike->p1_aes, aeskey, deskey, msg5_iv_out);
-      if (info_kind == 1) {
+      notify_type = info_extract_notify_type(in, inlen, p1_aes_bits, p1_sha256, aeskey, deskey, msg5_iv_out);
+      if (notify_type == IKE_N_INVALID_HASH_INFORMATION) {
         retry_reason = "invalid_hash_notify";
-      } else if (info_kind < 0) {
+      } else if (notify_type == IKE_N_AUTHENTICATION_FAILED) {
+        retry_reason = "authentication_failed_notify";
+      } else if (notify_type == IKE_N_INVALID_CERT_AUTHORITY) {
+        retry_reason = "invalid_cert_authority_notify";
+      } else if (notify_type == IKE_N_INVALID_ID_INFORMATION) {
+        retry_reason = "invalid_id_notify";
+      } else if (notify_type < 0) {
         retry_reason = "info_decrypt_failed";
       } else {
         retry_reason = "informational_notify";
@@ -2955,8 +3585,9 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
                         retry_reason, sa_hash_tag);
       continue;
     }
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg5: aborting after %s (exchange=%u flags=0x%02x inlen=%d)",
-                      retry_reason, inlen >= 19 ? in[18] : 0u, inlen >= 20 ? in[19] : 0u, inlen);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                      "IKE MM msg5: aborting after %s (notify=%d exchange=%u flags=0x%02x inlen=%d)", retry_reason,
+                      notify_type, inlen >= 19 ? in[18] : 0u, inlen >= 20 ? in[19] : 0u, inlen);
     inlen = -1;
     break;
   }
@@ -2966,51 +3597,70 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   }
   ike_log_isakmp_summary("IKE MM msg6", in, inlen);
 
-  // Decrypt MM6: IDir + HASH_R.
+  // Decrypt MM6: IDir + HASH_R (PSK) or IDir + CERT(s) + SIG_R (RSA-SIG).
   uint8_t p1_last_block[16];
   {
-    size_t enc6_len = (size_t)inlen - 28;
-    if (enc6_len < 8) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: ciphertext too short");
+    size_t enc6_len = (size_t)inlen - 28u;
+    if (enc6_len < 8u || enc6_len > IKE_MAX_MSG_BYTES) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: invalid ciphertext length=%zu", enc6_len);
       goto fail_fd;
     }
-    uint8_t dec6[256];
-    size_t dec6_len = 0;
+    uint8_t *dec6 = (uint8_t *)malloc(enc6_len);
+    if (dec6 == NULL)
+      goto fail_fd;
+    size_t dec6_len = 0u;
     const uint8_t *iv6_in = msg5_iv_out;
     uint8_t iv6_out[16];
-    if (ike->p1_aes) {
-      if (isakmp_aes128_decrypt(aeskey, iv6_in, in + 28, enc6_len, dec6, sizeof(dec6), &dec6_len, iv6_out) != 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: AES decrypt failed");
-        goto fail_fd;
-      }
-      memcpy(p1_last_block, iv6_out, 16);
+    int dec6_rc = -1;
+    if (p1_aes_bits != 0) {
+      dec6_rc = isakmp_aes_decrypt(aeskey, p1_aes_bits, iv6_in, in + 28, enc6_len, dec6, enc6_len, &dec6_len, iv6_out);
+      if (dec6_rc == 0)
+        memcpy(p1_last_block, iv6_out, 16u);
     } else {
-      if (isakmp_3des_decrypt(deskey, iv6_in, in + 28, enc6_len, dec6, sizeof(dec6), &dec6_len, iv6_out) != 0) {
-        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: 3DES decrypt failed");
-        goto fail_fd;
+      dec6_rc = isakmp_3des_decrypt(deskey, iv6_in, in + 28, enc6_len, dec6, enc6_len, &dec6_len, iv6_out);
+      if (dec6_rc == 0) {
+        memcpy(p1_last_block, iv6_out, 8u);
+        memset(p1_last_block + 8u, 0, 8u);
       }
-      memcpy(p1_last_block, iv6_out, 8);
-      memset(p1_last_block + 8, 0, 8);
+    }
+    if (dec6_rc != 0) {
+      free(dec6);
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: decrypt failed");
+      goto fail_fd;
     }
     ike_hex_dump("MM msg6 inner", dec6, dec6_len, 96);
 
     const uint8_t *id_r = NULL;
-    size_t id_r_len = 0;
+    size_t id_r_len = 0u;
     const uint8_t *hash_r = NULL;
-    size_t hash_r_len = 0;
+    size_t hash_r_len = 0u;
+    const uint8_t *sig_r = NULL;
+    size_t sig_r_len = 0u;
+    const uint8_t *peer_der_certs[8];
+    size_t peer_der_lens[8];
+    size_t peer_cert_count = 0u;
     {
-      size_t walk = 0;
+      size_t walk = 0u;
       uint8_t cur = in[16];
-      while (walk + 4 <= dec6_len) {
-        uint16_t pl = util_read_be16(dec6 + walk + 2);
-        if (pl < 4 || walk + pl > dec6_len)
+      while (walk + 4u <= dec6_len) {
+        uint16_t pl = util_read_be16(dec6 + walk + 2u);
+        if (pl < 4u || walk + pl > dec6_len)
           break;
-        if (cur == IKE_PT_ID) {
-          id_r = dec6 + walk + 4;
-          id_r_len = pl - 4;
-        } else if (cur == IKE_PT_HASH) {
-          hash_r = dec6 + walk + 4;
-          hash_r_len = pl - 4;
+        const uint8_t *bd = dec6 + walk + 4u;
+        size_t bl = (size_t)pl - 4u;
+        if (cur == IKE_PT_ID && id_r == NULL) {
+          id_r = bd;
+          id_r_len = bl;
+        } else if (cur == IKE_PT_HASH && hash_r == NULL) {
+          hash_r = bd;
+          hash_r_len = bl;
+        } else if (cur == IKE_PT_SIG && sig_r == NULL) {
+          sig_r = bd;
+          sig_r_len = bl;
+        } else if (cur == IKE_PT_CERT && bl > 1u && bd[0] == IKE_CERT_ENC_X509_SIG && peer_cert_count < 8u) {
+          peer_der_certs[peer_cert_count] = bd + 1u;
+          peer_der_lens[peer_cert_count] = bl - 1u;
+          peer_cert_count++;
         }
         cur = dec6[walk];
         walk += pl;
@@ -3018,18 +3668,25 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
           break;
       }
     }
-    if (id_r == NULL || hash_r == NULL || hash_r_len < 20) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: missing IDir or HASH_R");
+
+    if (id_r == NULL || (!is_cert && (hash_r == NULL || hash_r_len < hlen)) ||
+        (is_cert && (sig_r == NULL || sig_r_len == 0u || peer_cert_count == 0u))) {
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                        "IKE MM msg6: missing auth payloads (cert=%d id=%d certs=%zu sig=%d)", is_cert, id_r != NULL,
+                        peer_cert_count, sig_r != NULL);
+      free(dec6);
+      if (is_cert)
+        ret_code = IKE_CONNECT_ERR_CERT_VERIFY_FAILED;
       goto fail_fd;
     }
 
-    uint8_t hash_r_calc[20];
+    uint8_t hash_r_calc[32];
     {
-      // HASH_R = prf(SKEYID, g^xr | g^xi | CKY-R | CKY-I | SAi_b | IDir_b) (RFC 2409 sec 5.1).
-      // ke_r_buf is the owned copy of g^xr; am4.ke_r would be stale (points into in[] overwritten by MM6).
+      // HASH_R = prf(SKEYID, g^xr | g^xi | CKY-R | CKY-I | SAi_b | IDir_b) (RFC 2409 §5.1).
       size_t hl = ke_r_len + pubkey_len + 8 + 8 + sa_hash_used_len + id_r_len;
-      uint8_t *hb = malloc(hl ? hl : 1);
-      if (!hb) {
+      uint8_t *hb = (uint8_t *)malloc(hl ? hl : 1u);
+      if (hb == NULL) {
+        free(dec6);
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: malloc HASH_R material failed");
         goto fail_fd;
       }
@@ -3049,21 +3706,38 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "HASH_R material [%s]: ke_r_len=%zu pubkey_len=%zu sa_len=%zu id_r_len=%zu total=%zu",
                         sa_hash_used_tag, ke_r_len, pubkey_len, sa_hash_used_len, id_r_len, q);
-      ike_hex_dump("HASH_R sa", sa_hash_used, sa_hash_used_len, sa_hash_used_len);
-      ike_hex_dump("HASH_R id_r", id_r, id_r_len, id_r_len);
-      if (prf_hmac_sha1(skeyid, sizeof(skeyid), hb, q, hash_r_calc) != 0) {
-        free(hb);
+      int hrc = ike_prf(p1_sha256, skeyid, hlen, hb, q, hash_r_calc);
+      free(hb);
+      if (hrc != 0) {
+        free(dec6);
         goto fail_fd;
       }
-      free(hb);
     }
-    if (memcmp(hash_r_calc, hash_r, 20) != 0) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: HASH_R mismatch - wrong PSK, ID, or transform");
-      ike_hex_dump("hash_r_peer", hash_r, 20, 20);
-      ike_hex_dump("hash_r_calc", hash_r_calc, 20, 20);
-      goto fail_fd;
+
+    if (is_cert) {
+      int vrc = ike_cert_verify_server(&cert_creds, peer_der_certs, peer_der_lens, peer_cert_count, server, id_r,
+                                       id_r_len, auth_cfg->verify_server_cert, hash_r_calc, hlen,
+                                       p1_sha256 ? MBEDTLS_MD_SHA256 : MBEDTLS_MD_SHA1, sig_r, sig_r_len);
+      free(dec6);
+      if (vrc != IKE_CERT_OK) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: server certificate/signature verification failed");
+        ret_code = IKE_CONNECT_ERR_CERT_VERIFY_FAILED;
+        goto fail_fd;
+      }
+      tunnel_log("IKE MM: server certificate and SIG_R verified (certs=%zu verify_name_usage=%d)", peer_cert_count,
+                 auth_cfg->verify_server_cert ? 1 : 0);
+    } else {
+      int eq = (mbedtls_ct_memcmp(hash_r_calc, hash_r, hlen) == 0);
+      if (!eq) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM: HASH_R mismatch - wrong PSK, ID, or transform");
+        ike_hex_dump("hash_r_peer", hash_r, hlen, hlen);
+        ike_hex_dump("hash_r_calc", hash_r_calc, hlen, hlen);
+        free(dec6);
+        goto fail_fd;
+      }
+      free(dec6);
+      tunnel_log("IKE MM: HASH_R ok (PSK verifies for Phase 1)");
     }
-    tunnel_log("IKE MM: HASH_R ok (PSK verifies for Phase 1)");
   }
 
   size_t len_mark;
@@ -3096,41 +3770,37 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   util_write_be16(id_cr + 2, v3_ip115 ? 0 : 1701);
   memcpy(id_cr + 4, ip_peer, ip_len_peer);
 
-  // HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr) (RFC 2409 sec 5.5).
+  // HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr) (RFC 2409 §5.5).
   uint8_t hash1_in[256];
   size_t h1l = 0;
   util_write_be32(hash1_in + h1l, qm_mid);
   h1l += 4;
-  /* Full SA payload */
   hash1_in[h1l++] = IKE_PT_NONCE;
   hash1_in[h1l++] = 0;
   util_write_be16(hash1_in + h1l, (uint16_t)(4 + esp_sa_len));
   h1l += 2;
   memcpy(hash1_in + h1l, esp_sa, esp_sa_len);
   h1l += esp_sa_len;
-  /* Full Nonce payload */
   hash1_in[h1l++] = IKE_PT_ID;
   hash1_in[h1l++] = 0;
   util_write_be16(hash1_in + h1l, (uint16_t)(4 + sizeof(ni_qm)));
   h1l += 2;
   memcpy(hash1_in + h1l, ni_qm, sizeof(ni_qm));
   h1l += sizeof(ni_qm);
-  /* Full IDci payload */
   hash1_in[h1l++] = IKE_PT_ID;
   hash1_in[h1l++] = 0;
   util_write_be16(hash1_in + h1l, (uint16_t)(4 + qm_id_len));
   h1l += 2;
   memcpy(hash1_in + h1l, id_ci, qm_id_len);
   h1l += qm_id_len;
-  /* Full IDcr payload */
   hash1_in[h1l++] = IKE_PT_NONE;
   hash1_in[h1l++] = 0;
   util_write_be16(hash1_in + h1l, (uint16_t)(4 + qm_id_len));
   h1l += 2;
   memcpy(hash1_in + h1l, id_cr, qm_id_len);
   h1l += qm_id_len;
-  uint8_t hv1[20];
-  if (prf_hmac_sha1(skeyid_a, sizeof(skeyid_a), hash1_in, h1l, hv1) != 0) {
+  uint8_t hv1[32];
+  if (ike_prf(p1_sha256, skeyid_a, hlen, hash1_in, h1l, hv1) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: prf HASH(1) failed");
     goto fail_fd;
   }
@@ -3139,10 +3809,10 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   size_t pq = 0;
   plain_qm[pq++] = IKE_PT_SA;
   plain_qm[pq++] = 0;
-  util_write_be16(plain_qm + pq, (uint16_t)(4 + sizeof(hv1)));
+  util_write_be16(plain_qm + pq, (uint16_t)(4 + hlen));
   pq += 2;
-  memcpy(plain_qm + pq, hv1, sizeof(hv1));
-  pq += sizeof(hv1);
+  memcpy(plain_qm + pq, hv1, hlen);
+  pq += hlen;
   plain_qm[pq++] = IKE_PT_NONCE;
   plain_qm[pq++] = 0;
   util_write_be16(plain_qm + pq, (uint16_t)(4 + esp_sa_len));
@@ -3171,18 +3841,18 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   uint8_t ct_qm[768];
   size_t ct_qm_len = 0;
   uint8_t qm1_tail[16];
-  if (ike->p1_aes) {
+  if (p1_aes_bits != 0) {
     uint8_t iv_qm[16];
-    qm_first_iv_aes(p1_last_block, qm_mid, iv_qm);
-    if (isakmp_aes128_encrypt(aeskey, iv_qm, plain_qm, pq, ct_qm, &ct_qm_len) != 0) {
+    qm_first_iv_alg(p1_sha256, p1_last_block, 16u, qm_mid, iv_qm);
+    if (isakmp_aes_encrypt(aeskey, p1_aes_bits, iv_qm, plain_qm, pq, ct_qm, sizeof(ct_qm), &ct_qm_len) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: encrypt msg1 AES failed");
       goto fail_fd;
     }
     memcpy(qm1_tail, iv_qm, 16);
   } else {
     uint8_t iv_qm[8];
-    qm_first_iv_sha1(p1_last_block, qm_mid, iv_qm);
-    if (isakmp_3des_encrypt(deskey, iv_qm, plain_qm, pq, ct_qm, &ct_qm_len) != 0) {
+    qm_first_iv_alg(p1_sha256, p1_last_block, 8u, qm_mid, iv_qm);
+    if (isakmp_3des_encrypt_cap(deskey, iv_qm, plain_qm, pq, ct_qm, sizeof(ct_qm), &ct_qm_len) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE QM: encrypt msg1 3DES failed");
       goto fail_fd;
     }
@@ -3195,7 +3865,7 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
   o += 8;
   memcpy(pkt + o, ike->rcookie, 8);
   o += 8;
-  pkt[o++] = IKE_PT_HASH; /* first encrypted payload is HASH(1) */
+  pkt[o++] = IKE_PT_HASH;
   pkt[o++] = 0x10;
   pkt[o++] = IKE_EXCH_QUICK;
   pkt[o++] = IKE_FLAG_ENC;
@@ -3209,8 +3879,8 @@ static int ipsec_negotiate_internal(const char *server, const char *psk, ike_ses
 
   tunnel_log("IKE Quick Mode msg1 -> %zu bytes (nat_t=%d)", o, prefix);
   int qm_info_skips = 0;
-  inlen =
-      ike_send_recv(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in), 10000, prefix);
+  inlen = ike_send_recv(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, IKE_MAX_MSG_BYTES,
+                        10000, prefix);
   if (inlen < 28) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: no reply (timeout or send error; see ike_send_recv)");
     goto fail_fd;
@@ -3222,35 +3892,33 @@ qm2_received:
   ike_log_isakmp_summary("Quick Mode reply (msg2)", in, inlen);
 
   if (in[18] == IKE_EXCH_INFO && (in[19] & IKE_FLAG_ENC)) {
-    /* Status notifies (type >= 16384, e.g. INITIAL-CONTACT 24578 sent by MikroTik right after Phase 1,
-     * or DPD R-U-THERE) are not errors: skip them and keep waiting for QM2. Only error notifies
-     * (type < 16384, e.g. NO-PROPOSAL-CHOSEN) or a DELETE abort Quick Mode. */
     int info_fatal = 0;
     int info_status = 0;
     uint32_t info_mid = util_read_be32(in + 20);
-    size_t info_enc_len = (size_t)inlen - 28;
-    if (info_enc_len >= (ike->p1_aes ? 16u : 8u) && info_enc_len <= 256) {
-      uint8_t info_plain[256];
-      size_t info_plain_len = 0;
+    size_t info_enc_len = (size_t)inlen - 28u;
+    if (info_enc_len >= (p1_aes_bits != 0 ? 16u : 8u) && info_enc_len <= 512u) {
+      uint8_t info_plain[512];
+      size_t info_plain_len = 0u;
       uint8_t info_iv_out[16];
       uint8_t info_iv[16];
-      if (ike->p1_aes) {
-        qm_first_iv_aes(p1_last_block, info_mid, info_iv);
-        if (isakmp_aes128_decrypt(aeskey, info_iv, in + 28, info_enc_len, info_plain, sizeof(info_plain),
-                                  &info_plain_len, info_iv_out) != 0)
+      if (p1_aes_bits != 0) {
+        qm_first_iv_alg(p1_sha256, p1_last_block, 16u, info_mid, info_iv);
+        if (isakmp_aes_decrypt(aeskey, p1_aes_bits, info_iv, in + 28, info_enc_len, info_plain, sizeof(info_plain),
+                               &info_plain_len, info_iv_out) != 0)
           goto fail_fd;
       } else {
         uint8_t iv8[8];
-        qm_first_iv_sha1(p1_last_block, info_mid, iv8);
+        qm_first_iv_alg(p1_sha256, p1_last_block, 8u, info_mid, iv8);
         memcpy(info_iv, iv8, 8);
         if (isakmp_3des_decrypt(deskey, info_iv, in + 28, info_enc_len, info_plain, sizeof(info_plain), &info_plain_len,
                                 info_iv_out) != 0)
           goto fail_fd;
       }
-      if (info_plain_len < 24 || in[16] != IKE_PT_HASH || util_read_be16(info_plain + 2) != 24)
+      size_t hash_pl_len = 4u + hlen;
+      if (info_plain_len < hash_pl_len || in[16] != IKE_PT_HASH || util_read_be16(info_plain + 2) != hash_pl_len)
         goto fail_fd;
-      uint8_t hash_input[260], expected_hash[20];
-      size_t payload_end = 24;
+      uint8_t hash_input[516], expected_hash[32];
+      size_t payload_end = hash_pl_len;
       uint8_t np_check = info_plain[0];
       while (np_check) {
         if (payload_end + 4 > info_plain_len)
@@ -3262,9 +3930,9 @@ qm2_received:
         payload_end += pl;
       }
       util_write_be32(hash_input, info_mid);
-      memcpy(hash_input + 4, info_plain + 24, payload_end - 24);
-      if (prf_hmac_sha1(skeyid_a, sizeof(skeyid_a), hash_input, 4 + payload_end - 24, expected_hash) != 0 ||
-          mbedtls_ct_memcmp(expected_hash, info_plain + 4, 20) != 0)
+      memcpy(hash_input + 4, info_plain + hash_pl_len, payload_end - hash_pl_len);
+      if (ike_prf(p1_sha256, skeyid_a, hlen, hash_input, 4u + payload_end - hash_pl_len, expected_hash) != 0 ||
+          mbedtls_ct_memcmp(expected_hash, info_plain + 4, hlen) != 0)
         goto fail_fd;
       uint8_t info_np = in[16];
       size_t w = 0;
@@ -3298,7 +3966,7 @@ qm2_received:
       qm_info_skips++;
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                         "Quick Mode: non-fatal Informational received, waiting for QM2 (skip %d)", qm_info_skips);
-      inlen = ike_recv_only(fd, root, in, sizeof(in), 2500, prefix);
+      inlen = ike_recv_only(fd, root, in, IKE_MAX_MSG_BYTES, 2500, prefix);
       if (inlen < 28)
         goto fail_fd;
       goto qm2_received;
@@ -3323,8 +3991,9 @@ qm2_received:
   uint8_t dec_qm[768];
   size_t dec_len = 0;
   uint8_t qm2_iv_out[16];
-  if (ike->p1_aes) {
-    if (isakmp_aes128_decrypt(aeskey, qm1_tail, in + 28, enc_len, dec_qm, sizeof(dec_qm), &dec_len, qm2_iv_out) != 0) {
+  if (p1_aes_bits != 0) {
+    if (isakmp_aes_decrypt(aeskey, p1_aes_bits, qm1_tail, in + 28, enc_len, dec_qm, sizeof(dec_qm), &dec_len,
+                           qm2_iv_out) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: AES decrypt msg2 failed (wrong P1 key/IV?)");
       goto fail_fd;
     }
@@ -3410,12 +4079,9 @@ qm2_received:
   tunnel_log("Quick Mode: peer spi_r=%08x cipher=%s nr_len=%zu", (unsigned)spi_r,
              qm_selection.cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", nr_qm_len);
 
-  // HASH(2) = prf(SKEYID_a, M-ID | Ni_b | <all payloads after HASH in QM2, with headers>).
-  // RFC 2409 sec 5.5: message id concatenated with the entire message after HASH, including
-  // payload headers. Ni_b is prepended for HASH(2).
   size_t after_hash_len = qm2_payload_end - after_hash_off;
-  uint8_t *h2chk = malloc(4 + sizeof(ni_qm) + after_hash_len);
-  if (!h2chk) {
+  uint8_t *h2chk = (uint8_t *)malloc(4u + sizeof(ni_qm) + after_hash_len);
+  if (h2chk == NULL) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: malloc HASH(2) material failed");
     goto fail_fd;
   }
@@ -3426,22 +4092,22 @@ qm2_received:
   h2l += sizeof(ni_qm);
   memcpy(h2chk + h2l, dec_qm + after_hash_off, after_hash_len);
   h2l += after_hash_len;
-  uint8_t h2c[20];
-  if (prf_hmac_sha1(skeyid_a, sizeof(skeyid_a), h2chk, h2l, h2c) != 0) {
+  uint8_t h2c[32];
+  if (ike_prf(p1_sha256, skeyid_a, hlen, h2chk, h2l, h2c) != 0) {
     free(h2chk);
     goto fail_fd;
   }
   free(h2chk);
-  if (hash2_len < 20) {
+  if (hash2_len < hlen) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: HASH(2) payload too short len=%zu", hash2_len);
     goto fail_fd;
   }
-  if (memcmp(h2c, hash2, 20) != 0) {
+  if (mbedtls_ct_memcmp(h2c, hash2, hlen) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: HASH(2) mismatch (ESP proposal rejected?)");
     tunnel_log("Quick Mode: HASH(2) material after_hash=%zu payload_end=%zu material_len=%zu", after_hash_off,
                qm2_payload_end, after_hash_len);
-    ike_hex_dump("hash2_peer", hash2, 20, 20);
-    ike_hex_dump("hash2_calc", h2c, 20, 20);
+    ike_hex_dump("hash2_peer", hash2, hlen, hlen);
+    ike_hex_dump("hash2_calc", h2c, hlen, hlen);
     goto fail_fd;
   }
   tunnel_log("Quick Mode: HASH(2) ok");
@@ -3455,8 +4121,8 @@ qm2_received:
   h3l += sizeof(ni_qm);
   memcpy(h3in + h3l, nr_qm, nr_qm_len);
   h3l += nr_qm_len;
-  uint8_t h3[20];
-  if (prf_hmac_sha1(skeyid_a, sizeof(skeyid_a), h3in, h3l, h3) != 0) {
+  uint8_t h3[32];
+  if (ike_prf(p1_sha256, skeyid_a, hlen, h3in, h3l, h3) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: prf HASH(3) failed");
     goto fail_fd;
   }
@@ -3465,23 +4131,23 @@ qm2_received:
   size_t i3 = 0;
   inner3[i3++] = IKE_PT_NONE;
   inner3[i3++] = 0;
-  util_write_be16(inner3 + i3, (uint16_t)(4 + sizeof(h3)));
+  util_write_be16(inner3 + i3, (uint16_t)(4 + hlen));
   i3 += 2;
-  memcpy(inner3 + i3, h3, sizeof(h3));
-  i3 += sizeof(h3);
+  memcpy(inner3 + i3, h3, hlen);
+  i3 += hlen;
   uint8_t ct3b[64];
   size_t c3l = 0;
-  if (ike->p1_aes) {
+  if (p1_aes_bits != 0) {
     uint8_t iv_qm3[16];
     memcpy(iv_qm3, qm2_iv_out, 16);
-    if (isakmp_aes128_encrypt(aeskey, iv_qm3, inner3, i3, ct3b, &c3l) != 0) {
+    if (isakmp_aes_encrypt(aeskey, p1_aes_bits, iv_qm3, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: encrypt msg3 AES failed");
       goto fail_fd;
     }
   } else {
     uint8_t iv_qm3[8];
     memcpy(iv_qm3, qm2_iv_out, 8);
-    if (isakmp_3des_encrypt(deskey, iv_qm3, inner3, i3, ct3b, &c3l) != 0) {
+    if (isakmp_3des_encrypt_cap(deskey, iv_qm3, inner3, i3, ct3b, sizeof(ct3b), &c3l) != 0) {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode: encrypt msg3 3DES failed");
       goto fail_fd;
     }
@@ -3492,7 +4158,7 @@ qm2_received:
   o += 8;
   memcpy(pkt + o, ike->rcookie, 8);
   o += 8;
-  pkt[o++] = IKE_PT_HASH; /* first encrypted payload is HASH(3) */
+  pkt[o++] = IKE_PT_HASH;
   pkt[o++] = 0x10;
   pkt[o++] = IKE_EXCH_QUICK;
   pkt[o++] = IKE_FLAG_ENC;
@@ -3504,8 +4170,8 @@ qm2_received:
   o += c3l;
   util_write_be32(pkt + len_mark, (uint32_t)o);
   tunnel_log("IKE Quick Mode msg3 -> %zu bytes", o);
-  if (ike_qm3_finish_recv_loop(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in, sizeof(in),
-                               prefix, qm_mid, ike->p1_aes, aeskey, deskey, qm1_tail) != 0) {
+  if (ike_qm3_finish_recv_loop(fd, root, (struct sockaddr *)&peer_active, peer_active_len, pkt, o, in,
+                               IKE_MAX_MSG_BYTES, prefix, qm_mid, p1_aes_bits, aeskey, deskey, qm1_tail) != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "Quick Mode msg3: send or recv loop failed");
     goto fail_fd;
   }
@@ -3513,19 +4179,14 @@ qm2_received:
   if (root == NULL && !use4500) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                       "IKE: NAT-T was not negotiated; raw ESP requires root (impossible on Android).");
-    if (ip_af == AF_INET6) {
-      if (fd >= 0)
-        close(fd);
-      mbedtls_ctr_drbg_free(&ctr);
-      mbedtls_entropy_free(&entropy);
-      return IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
-    }
+    if (ip_af == AF_INET6)
+      ret_code = IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
     goto fail_fd;
   }
 
   const size_t esp_enc_key_len = qm_selection.enc_key_len;
-  if (ike_install_esp_keymat(esp, skeyid_d, sizeof(skeyid_d), spi_i, spi_r, ni_qm, sizeof(ni_qm), nr_qm, nr_qm_len,
-                             qm_selection.cipher, esp_enc_key_len, ip_af, ip_us, ip_peer) != 0) {
+  if (ike_install_esp_keymat_alg(esp, p1_sha256, skeyid_d, hlen, spi_i, spi_r, ni_qm, sizeof(ni_qm), nr_qm, nr_qm_len,
+                                 qm_selection.cipher, esp_enc_key_len, ip_af, ip_us, ip_peer) != 0) {
     goto fail_fd;
   }
 
@@ -3533,14 +4194,14 @@ qm2_received:
   ike->peer_len = peer_active_len;
   ike->esp_fd = fd;
 
-  memcpy(ike->skeyid, skeyid, sizeof(skeyid));
-  ike->skeyid_len = sizeof(skeyid);
-  memcpy(ike->skeyid_d, skeyid_d, sizeof(skeyid_d));
-  ike->skeyid_d_len = sizeof(skeyid_d);
-  memcpy(ike->skeyid_a, skeyid_a, sizeof(skeyid_a));
-  ike->skeyid_a_len = sizeof(skeyid_a);
-  memcpy(ike->skeyid_e, skeyid_e, sizeof(skeyid_e));
-  ike->skeyid_e_len = sizeof(skeyid_e);
+  memcpy(ike->skeyid, skeyid, hlen);
+  ike->skeyid_len = hlen;
+  memcpy(ike->skeyid_d, skeyid_d, hlen);
+  ike->skeyid_d_len = hlen;
+  memcpy(ike->skeyid_a, skeyid_a, hlen);
+  ike->skeyid_a_len = hlen;
+  memcpy(ike->skeyid_e, skeyid_e, hlen);
+  ike->skeyid_e_len = hlen;
   memcpy(ike->iv_phase1, p1_last_block, sizeof(ike->iv_phase1));
   ike->nat_t = use4500 ? 1 : 0;
 
@@ -3549,14 +4210,27 @@ qm2_received:
                                               disable_ipv6, ike, esp);
     if (root_rc != 0) {
       esp_keys_cleanup(esp);
-      mbedtls_ctr_drbg_free(&ctr);
-      mbedtls_entropy_free(&entropy);
-      return root_rc;
+      ret_code = root_rc;
+      fd = -1;
+      goto fail_fd;
     }
   }
 
+  mbedtls_platform_zeroize(gxy, sizeof(gxy));
+  mbedtls_platform_zeroize(skeyid, sizeof(skeyid));
+  mbedtls_platform_zeroize(skeyid_d, sizeof(skeyid_d));
+  mbedtls_platform_zeroize(skeyid_a, sizeof(skeyid_a));
+  mbedtls_platform_zeroize(skeyid_e, sizeof(skeyid_e));
+  mbedtls_platform_zeroize(aeskey, sizeof(aeskey));
+  mbedtls_platform_zeroize(deskey, sizeof(deskey));
+  free(id_body_heap);
+  free(in);
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&G);
+  mbedtls_dhm_free(&dhm);
   mbedtls_ctr_drbg_free(&ctr);
   mbedtls_entropy_free(&entropy);
+  ike_cert_free(&cert_creds);
   tunnel_log("IKE+QM ok spi_i=%08x spi_r=%08x cipher=%s udp_encap=%d root=%d", (unsigned)spi_i, (unsigned)spi_r,
              esp->cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", esp->udp_encap,
              ike->root != NULL ? 1 : 0);
@@ -3572,34 +4246,61 @@ fail_fd:
     close(fd);
   }
 fail_early:
-  tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE ipsec_negotiate failed (scroll up for tunnel_engine)");
+  mbedtls_platform_zeroize(gxy, sizeof(gxy));
+  mbedtls_platform_zeroize(skeyid, sizeof(skeyid));
+  mbedtls_platform_zeroize(skeyid_d, sizeof(skeyid_d));
+  mbedtls_platform_zeroize(skeyid_a, sizeof(skeyid_a));
+  mbedtls_platform_zeroize(skeyid_e, sizeof(skeyid_e));
+  mbedtls_platform_zeroize(aeskey, sizeof(aeskey));
+  mbedtls_platform_zeroize(deskey, sizeof(deskey));
+  free(id_body_heap);
+  free(in);
+  mbedtls_mpi_free(&P);
+  mbedtls_mpi_free(&G);
+  mbedtls_dhm_free(&dhm);
   mbedtls_ctr_drbg_free(&ctr);
   mbedtls_entropy_free(&entropy);
-  return -1;
+  ike_cert_free(&cert_creds);
+  tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE ipsec_negotiate failed rc=%d (scroll up for tunnel_engine)",
+                    ret_code);
+  return ret_code;
 }
 
 /* --- Public entry: cleartext L2TP shortcut vs full IPsec negotiation --- */
 
-int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                     const l2tp_root_config_t *root_cfg, int disable_ipv6) {
+int ikev1_connect_auth(const char *server, const ike_auth_config_t *auth_cfg, ike_session_t *ike, esp_keys_t *esp,
+                       const l2tp_root_config_t *root_cfg, int disable_ipv6) {
+  if (server == NULL || auth_cfg == NULL || ike == NULL || esp == NULL)
+    return -1;
   int v3_ip115 = (root_cfg != NULL && root_cfg->use_root && root_cfg->v3_ip_encap) ? 1 : 0;
-  /* Empty PSK = L2TP-only (no IPsec). */
-  if (psk == NULL || psk[0] == '\0') {
+
+  if (auth_cfg->auth_mode == TUNNEL_IPSEC_AUTH_NONE) {
     if (v3_ip115) {
-      tunnel_log("ikev1_connect: empty PSK -> cleartext L2TPv3 over IP 115 (no IPsec)");
+      tunnel_log("ikev1_connect: auth=none -> cleartext L2TPv3 over IP 115 (no IPsec)");
       return cleartext_l2tp_ip115(server, disable_ipv6, ike, esp, root_cfg);
     }
-    tunnel_log("ikev1_connect: empty PSK -> cleartext L2TP (no IPsec)");
+    tunnel_log("ikev1_connect: auth=none -> cleartext L2TP (no IPsec)");
     return cleartext_l2tp(server, disable_ipv6, ike, esp);
   }
+  if (auth_cfg->auth_mode == TUNNEL_IPSEC_AUTH_PSK && (auth_cfg->psk == NULL || auth_cfg->psk[0] == '\0')) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ikev1_connect: PSK auth selected with empty PSK");
+    return -1;
+  }
+  if (auth_cfg->auth_mode == TUNNEL_IPSEC_AUTH_CERT &&
+      (auth_cfg->client_cert_pem == NULL || auth_cfg->client_cert_pem[0] == '\0' || auth_cfg->client_key_pem == NULL ||
+       auth_cfg->client_key_pem[0] == '\0' || auth_cfg->ca_cert_pem == NULL || auth_cfg->ca_cert_pem[0] == '\0')) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ikev1_connect: cert auth selected with missing cert/key/CA");
+    return IKE_CONNECT_ERR_CERT_INVALID;
+  }
+
   if (root_cfg != NULL && root_cfg->use_root && root_cfg->helper_path[0] != '\0') {
     l2tp_root_t *root = (l2tp_root_t *)calloc(1u, sizeof(l2tp_root_t));
     if (root != NULL) {
       l2tp_root_init(root);
       int start_rc = l2tp_root_start(root, root_cfg->helper_path, 1, root_cfg->bind_iface, root_cfg->bind_iface_v6);
       if (start_rc == TUNNEL_EXIT_OK) {
-        tunnel_log("ikev1_connect: trying root L2TP/IPsec backend (ip115=%d)", v3_ip115);
-        int nrc = ipsec_negotiate_internal(server, psk, ike, esp, root, v3_ip115, disable_ipv6);
+        tunnel_log("ikev1_connect: trying root L2TP/IPsec backend (ip115=%d auth=%d)", v3_ip115, auth_cfg->auth_mode);
+        int nrc = ipsec_negotiate_internal(server, auth_cfg, ike, esp, root, v3_ip115, disable_ipv6);
         if (nrc == 0)
           return 0;
         l2tp_root_stop(root);
@@ -3607,9 +4308,13 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
         if (!v3_ip115 && nrc == IKE_ROOT_FALLBACK && !tunnel_should_stop()) {
           tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
                             "L2TP root backend failed before tunnel setup; falling back to default userspace VPN");
-          return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0, disable_ipv6);
+          return ipsec_negotiate_internal(server, auth_cfg, ike, esp, NULL, 0, disable_ipv6);
         }
-        return (nrc == IKE_CONNECT_ERR_IPV6_NATT_REQUIRED) ? IKE_CONNECT_ERR_IPV6_NATT_REQUIRED : -1;
+        if (nrc == IKE_CONNECT_ERR_IPV6_NATT_REQUIRED || nrc == IKE_CONNECT_ERR_CERT_VERIFY_FAILED ||
+            nrc == IKE_CONNECT_ERR_CERT_INVALID) {
+          return nrc;
+        }
+        return -1;
       }
       free(root);
       if (tunnel_should_stop())
@@ -3622,8 +4327,16 @@ int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, es
                         "L2TP root helper unavailable (rc=%d); falling back to default userspace VPN", start_rc);
     }
   }
-  tunnel_log("ikev1_connect: IPsec+IKE path psk_len=%zu", strlen(psk));
-  return ipsec_negotiate_internal(server, psk, ike, esp, NULL, 0, disable_ipv6);
+  return ipsec_negotiate_internal(server, auth_cfg, ike, esp, NULL, 0, disable_ipv6);
+}
+
+int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
+                     const l2tp_root_config_t *root_cfg, int disable_ipv6) {
+  ike_auth_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.auth_mode = (psk != NULL && psk[0] != '\0') ? TUNNEL_IPSEC_AUTH_PSK : TUNNEL_IPSEC_AUTH_NONE;
+  cfg.psk = psk;
+  return ikev1_connect_auth(server, &cfg, ike, esp, root_cfg, disable_ipv6);
 }
 
 int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp) {
@@ -3631,10 +4344,13 @@ int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_k
 }
 
 void ikev1_send_delete(ike_session_t *ike, const esp_keys_t *esp) {
-  if (ike == NULL || (ike->esp_fd < 0 && ike->root == NULL) || ike->skeyid_a_len < 20u || ike->skeyid_e_len < 20u ||
-      ike->peer_len == 0) {
+  if (ike == NULL || (ike->esp_fd < 0 && ike->root == NULL) || ike->peer_len == 0) {
     return;
   }
+  const int use_sha256 = ike->p1_sha256 ? 1 : 0;
+  const size_t hlen = ike_hash_len(use_sha256);
+  if (ike->skeyid_a_len < hlen || ike->skeyid_e_len < hlen)
+    return;
 
   uint32_t mid = 0u;
   if (getrandom(&mid, sizeof(mid), 0) != (ssize_t)sizeof(mid) || mid == 0u) {
@@ -3677,38 +4393,46 @@ void ikev1_send_delete(ike_session_t *ike, const esp_keys_t *esp) {
   uint8_t hash_in[4 + sizeof(del_body)];
   util_write_be32(hash_in, mid);
   memcpy(hash_in + 4u, del_body, db);
-  uint8_t hash_del[20];
-  if (prf_hmac_sha1(ike->skeyid_a, 20u, hash_in, 4u + db, hash_del) != 0)
+  uint8_t hash_del[32];
+  if (ike_prf(use_sha256, ike->skeyid_a, hlen, hash_in, 4u + db, hash_del) != 0)
     return;
 
-  uint8_t plain[24 + sizeof(del_body)];
+  uint8_t plain[36 + sizeof(del_body)];
   size_t pl = 0u;
   plain[pl++] = IKE_PT_DELETE;
   plain[pl++] = 0u;
-  util_write_be16(plain + pl, 24u);
+  util_write_be16(plain + pl, (uint16_t)(4u + hlen));
   pl += 2u;
-  memcpy(plain + pl, hash_del, 20u);
-  pl += 20u;
+  memcpy(plain + pl, hash_del, hlen);
+  pl += hlen;
   memcpy(plain + pl, del_body, db);
   pl += db;
 
-  uint8_t ct[128];
+  uint8_t ct[160];
   size_t ctl = 0u;
-  if (ike->p1_aes) {
-    uint8_t aeskey[16];
+  int aes_bits = ike->p1_aes ? (ike->p1_aes_bits == 256 ? 256 : 128) : 0;
+  if (aes_bits != 0) {
+    uint8_t aeskey[32];
     uint8_t iv[16];
-    if (derive_aes128_key(ike->skeyid_e, aeskey) != 0)
-      return;
-    qm_first_iv_aes(ike->iv_phase1, mid, iv);
-    if (isakmp_aes128_encrypt(aeskey, iv, plain, pl, ct, &ctl) != 0)
+    size_t klen = (aes_bits == 256) ? 32u : 16u;
+    int ok = (derive_p1_key(use_sha256, ike->skeyid_e, hlen, aeskey, klen) == 0);
+    if (ok) {
+      qm_first_iv_alg(use_sha256, ike->iv_phase1, 16u, mid, iv);
+      ok = (isakmp_aes_encrypt(aeskey, aes_bits, iv, plain, pl, ct, sizeof(ct), &ctl) == 0);
+    }
+    mbedtls_platform_zeroize(aeskey, sizeof(aeskey));
+    if (!ok)
       return;
   } else {
     uint8_t deskey[24];
     uint8_t iv8[8];
-    if (derive_3des_key(ike->skeyid_e, deskey) != 0)
-      return;
-    qm_first_iv_sha1(ike->iv_phase1, mid, iv8);
-    if (isakmp_3des_encrypt(deskey, iv8, plain, pl, ct, &ctl) != 0)
+    int ok = (derive_p1_key(use_sha256, ike->skeyid_e, hlen, deskey, 24u) == 0);
+    if (ok) {
+      qm_first_iv_alg(use_sha256, ike->iv_phase1, 8u, mid, iv8);
+      ok = (isakmp_3des_encrypt_cap(deskey, iv8, plain, pl, ct, sizeof(ct), &ctl) == 0);
+    }
+    mbedtls_platform_zeroize(deskey, sizeof(deskey));
+    if (!ok)
       return;
   }
 

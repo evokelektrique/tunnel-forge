@@ -1,5 +1,8 @@
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 
+final RegExp _logPemBlockPattern = RegExp(
+  r'-----BEGIN [A-Z0-9 ]+-----[\s\S]*?-----END [A-Z0-9 ]+-----',
+);
 final RegExp _logHeaderPattern = RegExp(
   r'\b(authorization|cookie|set-cookie)\b(\s*:\s*)([^\n]+)',
   caseSensitive: false,
@@ -15,8 +18,14 @@ final RegExp _logUriPattern = RegExp(
 final RegExp _logSecretFieldPattern = _logKeyValuePattern(
   <String>[
     'password',
+    'passphrase',
     'psk',
     'secret',
+    'clientCert',
+    'clientKey',
+    'caCert',
+    'cert',
+    'key',
     'token',
     'cookie',
     'authorization',
@@ -89,6 +98,7 @@ String quoteLogValue(String value) {
 
 String redactLogMessage(String input) {
   var output = input;
+  output = output.replaceAll(_logPemBlockPattern, '[REDACTED_PEM]');
   output = output.replaceAllMapped(_logHeaderPattern, (match) {
     return '${match.group(1)}${match.group(2)}[REDACTED]';
   });

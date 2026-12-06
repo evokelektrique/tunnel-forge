@@ -138,14 +138,38 @@ internal class QuickSettingsConfigStore(
     private val store: QuickSettingsKeyValueStore,
     private val cipher: QuickSettingsSecretCipher,
 ) {
+    private data class StoredSecrets(
+        val password: String,
+        val psk: String,
+        val clientCertPem: String = "",
+        val clientKeyPem: String = "",
+        val caCertPem: String = "",
+    )
+
     fun save(config: TunnelLaunchConfig?) {
         if (config == null || config.server.isBlank()) {
             clear()
             return
         }
+        val effectiveIpsecAuth =
+            if (config.protocol == VpnContract.PROTOCOL_PPTP) {
+                VpnContract.IPSEC_AUTH_NONE
+            } else {
+                VpnContract.normalizeIpsecAuth(config.ipsecAuth)
+            }
         val encryptedSecrets =
             try {
-                cipher.encrypt(encodeSecrets(config.password, config.psk))
+                cipher.encrypt(
+                    encodeSecrets(
+                        StoredSecrets(
+                            password = config.password,
+                            psk = config.psk,
+                            clientCertPem = if (effectiveIpsecAuth == VpnContract.IPSEC_AUTH_CERT) config.clientCertPem else "",
+                            clientKeyPem = if (effectiveIpsecAuth == VpnContract.IPSEC_AUTH_CERT) config.clientKeyPem else "",
+                            caCertPem = if (effectiveIpsecAuth == VpnContract.IPSEC_AUTH_CERT) config.caCertPem else "",
+                        ),
+                    ),
+                )
             } catch (e: Exception) {
                 AppLog.e(TAG, "Failed to encrypt Quick Settings secrets", e)
                 null
@@ -183,6 +207,8 @@ internal class QuickSettingsConfigStore(
             putString(KEY_DNS2_PROTOCOL, dns2?.protocol?.wireValue.orEmpty())
             putInt(KEY_MTU, config.mtu ?: TunnelVpnService.AUTO_TUN_MTU)
             putString(KEY_PROTOCOL, config.protocol)
+            putString(KEY_IPSEC_AUTH, effectiveIpsecAuth)
+            putBoolean(KEY_VERIFY_SERVER_CERT, config.verifyServerCert)
             putString(KEY_PPP_AUTH, config.pppAuth)
             putString(KEY_MPPE, config.mppe)
             putString(KEY_LCP_EXTENSIONS, config.lcpExtensions)
@@ -241,6 +267,16 @@ internal class QuickSettingsConfigStore(
                 ),
             )
         val protocol = VpnContract.normalizeProtocol(store.getString(KEY_PROTOCOL))
+        val storedIpsecAuth = store.getString(KEY_IPSEC_AUTH)
+        val ipsecAuth =
+            if (protocol == VpnContract.PROTOCOL_PPTP) {
+                VpnContract.IPSEC_AUTH_NONE
+            } else if (storedIpsecAuth != null) {
+                VpnContract.normalizeIpsecAuth(storedIpsecAuth)
+            } else {
+                if (decodedSecrets?.psk.orEmpty().isNotEmpty()) VpnContract.IPSEC_AUTH_PSK else VpnContract.IPSEC_AUTH_NONE
+            }
+        val verifyServerCert = store.getBoolean(KEY_VERIFY_SERVER_CERT, true)
         val pppAuth = TunnelLaunchConfig.normalizePppAuth(store.getString(KEY_PPP_AUTH))
         val mppe =
             if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -283,8 +319,13 @@ internal class QuickSettingsConfigStore(
             profileName = store.getString(KEY_PROFILE_NAME).orEmpty(),
             server = server,
             user = store.getString(KEY_USER).orEmpty(),
-            password = decodedSecrets?.first.orEmpty(),
-            psk = decodedSecrets?.second.orEmpty(),
+            password = decodedSecrets?.password.orEmpty(),
+            psk = decodedSecrets?.psk.orEmpty(),
+            ipsecAuth = ipsecAuth,
+            verifyServerCert = verifyServerCert,
+            clientCertPem = if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) decodedSecrets?.clientCertPem.orEmpty() else "",
+            clientKeyPem = if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) decodedSecrets?.clientKeyPem.orEmpty() else "",
+            caCertPem = if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) decodedSecrets?.caCertPem.orEmpty() else "",
             secretsMissing = secretsMissing,
             dnsAutomatic = store.getBoolean(KEY_DNS_AUTOMATIC, true),
             dnsServers = dnsServers,
@@ -337,32 +378,53 @@ internal class QuickSettingsConfigStore(
         return raw.split('\n').map { it.trim() }.filter { it.isNotEmpty() }
     }
 
-    private fun encodeSecrets(password: String, psk: String): ByteArray {
-        val passwordBytes = password.toByteArray(StandardCharsets.UTF_8)
-        val pskBytes = psk.toByteArray(StandardCharsets.UTF_8)
-        val out = ByteArrayOutputStream(8 + passwordBytes.size + pskBytes.size)
+    private fun encodeSecrets(secrets: StoredSecrets): ByteArray {
+        val fields =
+            listOf(
+                secrets.password.toByteArray(StandardCharsets.UTF_8),
+                secrets.psk.toByteArray(StandardCharsets.UTF_8),
+                secrets.clientCertPem.toByteArray(StandardCharsets.UTF_8),
+                secrets.clientKeyPem.toByteArray(StandardCharsets.UTF_8),
+                secrets.caCertPem.toByteArray(StandardCharsets.UTF_8),
+            )
+        val total = fields.sumOf { 4 + it.size }
+        val out = ByteArrayOutputStream(total)
         DataOutputStream(out).use { data ->
-            data.writeInt(passwordBytes.size)
-            data.write(passwordBytes)
-            data.writeInt(pskBytes.size)
-            data.write(pskBytes)
+            for (field in fields) {
+                data.writeInt(field.size)
+                data.write(field)
+            }
         }
         return out.toByteArray()
     }
 
-    private fun decodeSecrets(bytes: ByteArray): Pair<String, String>? {
+    private fun readSecretString(data: DataInputStream): String? {
+        val len = data.readInt()
+        if (len < 0 || len > MAX_SECRET_BYTES) return null
+        val buf = ByteArray(len)
+        data.readFully(buf)
+        return String(buf, StandardCharsets.UTF_8)
+    }
+
+    private fun decodeSecrets(bytes: ByteArray): StoredSecrets? {
         return try {
-            DataInputStream(ByteArrayInputStream(bytes)).use { data ->
-                val passwordLen = data.readInt()
-                if (passwordLen < 0 || passwordLen > MAX_SECRET_BYTES) return null
-                val passwordBytes = ByteArray(passwordLen)
-                data.readFully(passwordBytes)
-                val pskLen = data.readInt()
-                if (pskLen < 0 || pskLen > MAX_SECRET_BYTES) return null
-                val pskBytes = ByteArray(pskLen)
-                data.readFully(pskBytes)
-                String(passwordBytes, StandardCharsets.UTF_8) to
-                    String(pskBytes, StandardCharsets.UTF_8)
+            val bais = ByteArrayInputStream(bytes)
+            DataInputStream(bais).use { data ->
+                val password = readSecretString(data) ?: return null
+                val psk = readSecretString(data) ?: return null
+                if (bais.available() == 0) {
+                    return StoredSecrets(password = password, psk = psk)
+                }
+                val clientCertPem = readSecretString(data) ?: return null
+                val clientKeyPem = readSecretString(data) ?: return null
+                val caCertPem = readSecretString(data) ?: return null
+                StoredSecrets(
+                    password = password,
+                    psk = psk,
+                    clientCertPem = clientCertPem,
+                    clientKeyPem = clientKeyPem,
+                    caCertPem = caCertPem,
+                )
             }
         } catch (_: Exception) {
             null
@@ -372,8 +434,8 @@ internal class QuickSettingsConfigStore(
     companion object {
         private const val TAG = "QuickSettingsStore"
         private const val PREFS_NAME = "tunnelforge_quick_settings_v1"
-        private const val SCHEMA_VERSION = 2
-        private const val MAX_SECRET_BYTES = 16 * 1024
+        private const val SCHEMA_VERSION = 3
+        private const val MAX_SECRET_BYTES = 64 * 1024
 
         private const val KEY_SCHEMA_VERSION = "schema_version"
         private const val KEY_HAS_CONFIG = "has_config"
@@ -390,6 +452,8 @@ internal class QuickSettingsConfigStore(
         private const val KEY_DNS2_PROTOCOL = "dns2_protocol"
         private const val KEY_MTU = "mtu"
         private const val KEY_PROTOCOL = "protocol"
+        private const val KEY_IPSEC_AUTH = "ipsec_auth"
+        private const val KEY_VERIFY_SERVER_CERT = "verify_server_cert"
         private const val KEY_PPP_AUTH = "ppp_auth"
         private const val KEY_MPPE = "mppe"
         private const val KEY_LCP_EXTENSIONS = "lcp_extensions"

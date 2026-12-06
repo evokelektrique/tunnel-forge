@@ -58,6 +58,9 @@ class ProfilesRepositoryImpl implements ProfilesRepository {
             profile: row.profile,
             password: row.password,
             psk: row.psk,
+            clientCert: row.clientCert,
+            clientKey: row.clientKey,
+            caCert: row.caCert,
           ),
         ));
       }
@@ -77,14 +80,17 @@ class ProfilesRepositoryImpl implements ProfilesRepository {
   }
 
   @override
-  Future<void> copyProfileShareLink(String id) => copyProfileShareLinks([id]);
+  Future<bool> copyProfileShareLink(String id) => copyProfileShareLinks([id]);
 
   @override
-  Future<void> copyProfileShareLinks(List<String> ids) async {
-    if (ids.isEmpty) return;
+  Future<bool> copyProfileShareLinks(List<String> ids) async {
+    if (ids.isEmpty) return false;
     final items = await _loadTransferEnvelopes(ids);
     final payload = items.map((item) => item.envelope.toTfUri()).join('\n');
     await Clipboard.setData(ClipboardData(text: payload));
+    return items.any(
+      (item) => item.profile.effectiveIpsecAuth == IpsecAuthMethod.certificate,
+    );
   }
 
   @override
@@ -181,6 +187,9 @@ class ProfilesRepositoryImpl implements ProfilesRepository {
       profile: row.profile,
       password: row.password,
       psk: row.psk,
+      clientCert: row.clientCert,
+      clientKey: row.clientKey,
+      caCert: row.caCert,
       secretsMissing: row.secretsMissing,
     );
   }
@@ -219,12 +228,18 @@ class ProfilesRepositoryImpl implements ProfilesRepository {
     Profile profile, {
     required String password,
     required String psk,
+    String clientCert = '',
+    String clientKey = '',
+    String caCert = '',
     bool selectAsLastProfile = true,
   }) {
     return _profileStore.upsertProfile(
       profile,
       password: password,
       psk: psk,
+      clientCert: clientCert,
+      clientKey: clientKey,
+      caCert: caCert,
       selectAsLastProfile: selectAsLastProfile,
     );
   }
@@ -821,6 +836,11 @@ class TunnelRepositoryImpl implements TunnelRepository {
       server: request.server,
       profileName: request.profileName,
       protocol: request.protocol,
+      ipsecAuth: request.effectiveIpsecAuth,
+      verifyServerCert: request.verifyServerCert,
+      clientCertPem: request.clientCert,
+      clientKeyPem: request.clientKey,
+      caCertPem: request.caCert,
       pppAuth: request.pppAuth,
       mppeMode: request.mppeMode,
       lcpExtensions: request.lcpExtensions,

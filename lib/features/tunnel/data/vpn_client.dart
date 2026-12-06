@@ -30,6 +30,44 @@ typedef VpnProxyExposureCallback = void Function(ProxyExposure exposure);
 typedef VpnBatteryOptimizationStatusCallback =
     void Function(BatteryOptimizationStatus status);
 
+/// Result of parsing a PKCS#12 (.p12/.pfx) certificate bundle on Android.
+class ParsedPkcs12Result {
+  const ParsedPkcs12Result({
+    required this.clientCertPem,
+    required this.clientKeyPem,
+    required this.caCertPem,
+    required this.clientCertSummary,
+    required this.caCertSummary,
+  });
+
+  final String clientCertPem;
+  final String clientKeyPem;
+  final String caCertPem;
+  final String clientCertSummary;
+  final String caCertSummary;
+}
+
+/// Result of parsing an X.509 PEM/DER certificate file on Android.
+class ParsedX509CertResult {
+  const ParsedX509CertResult({required this.certPem, required this.summary});
+
+  final String certPem;
+  final String summary;
+}
+
+/// Structured error returned by native certificate/key parsers.
+class CertificateParseException implements Exception {
+  const CertificateParseException(this.code, [this.message]);
+
+  static const String wrongPassword = 'wrong_password';
+  static const String noRsaKey = 'no_rsa_key';
+  static const String keyMismatch = 'key_mismatch';
+  static const String invalidFormat = 'invalid_format';
+
+  final String code;
+  final String? message;
+}
+
 class VpnClient {
   VpnClient({
     MethodChannel? channel,
@@ -276,10 +314,119 @@ class VpnClient {
     }
   }
 
+  static const MethodChannel _defaultChannel = MethodChannel(
+    VpnContract.channel,
+  );
+
+  /// Parses a PKCS#12 bundle without registering a method-call handler on [VpnContract.channel].
+  static Future<ParsedPkcs12Result> parsePkcs12(
+    Uint8List bytes, {
+    String? password,
+    MethodChannel? channel,
+  }) async {
+    try {
+      final raw = await (channel ?? _defaultChannel).invokeMethod<Object>(
+        VpnContract.parsePkcs12,
+        <String, Object?>{
+          VpnContract.argCertBytes: bytes,
+          VpnContract.argCertPassword: ?password,
+        },
+      );
+      if (raw is! Map) {
+        throw const CertificateParseException(
+          CertificateParseException.invalidFormat,
+        );
+      }
+      return ParsedPkcs12Result(
+        clientCertPem: raw[VpnContract.argClientCertPem]?.toString() ?? '',
+        clientKeyPem: raw[VpnContract.argClientKeyPem]?.toString() ?? '',
+        caCertPem: raw[VpnContract.argCaCertPem]?.toString() ?? '',
+        clientCertSummary:
+            raw[VpnContract.argClientCertSummary]?.toString() ?? '',
+        caCertSummary: raw[VpnContract.argCaCertSummary]?.toString() ?? '',
+      );
+    } on PlatformException catch (error) {
+      throw CertificateParseException(error.code, error.message);
+    } on MissingPluginException {
+      throw const CertificateParseException(
+        CertificateParseException.invalidFormat,
+      );
+    }
+  }
+
+  /// Parses a PEM or DER X.509 certificate file on Android.
+  static Future<ParsedX509CertResult> parseX509Cert(
+    Uint8List bytes, {
+    MethodChannel? channel,
+  }) async {
+    try {
+      final raw = await (channel ?? _defaultChannel).invokeMethod<Object>(
+        VpnContract.parseX509Cert,
+        <String, Object?>{VpnContract.argCertBytes: bytes},
+      );
+      if (raw is! Map) {
+        throw const CertificateParseException(
+          CertificateParseException.invalidFormat,
+        );
+      }
+      return ParsedX509CertResult(
+        certPem: raw[VpnContract.argCertPem]?.toString() ?? '',
+        summary: raw[VpnContract.argCertSummary]?.toString() ?? '',
+      );
+    } on PlatformException catch (error) {
+      throw CertificateParseException(error.code, error.message);
+    } on MissingPluginException {
+      throw const CertificateParseException(
+        CertificateParseException.invalidFormat,
+      );
+    }
+  }
+
+  /// Decrypts/normalizes an RSA private key and optionally checks it against [expectedCertPem].
+  static Future<String> parsePrivateKey(
+    Uint8List bytes, {
+    String? password,
+    String? expectedCertPem,
+    MethodChannel? channel,
+  }) async {
+    try {
+      final raw = await (channel ?? _defaultChannel)
+          .invokeMethod<Object>(VpnContract.parsePrivateKey, <String, Object?>{
+            VpnContract.argCertBytes: bytes,
+            VpnContract.argCertPassword: ?password,
+            if (expectedCertPem != null && expectedCertPem.isNotEmpty)
+              VpnContract.argClientCertPem: expectedCertPem,
+          });
+      if (raw is! Map) {
+        throw const CertificateParseException(
+          CertificateParseException.invalidFormat,
+        );
+      }
+      final keyPem = raw[VpnContract.argKeyPem]?.toString() ?? '';
+      if (keyPem.isEmpty) {
+        throw const CertificateParseException(
+          CertificateParseException.invalidFormat,
+        );
+      }
+      return keyPem;
+    } on PlatformException catch (error) {
+      throw CertificateParseException(error.code, error.message);
+    } on MissingPluginException {
+      throw const CertificateParseException(
+        CertificateParseException.invalidFormat,
+      );
+    }
+  }
+
   Map<String, Object?> _buildTunnelConfigPayload({
     required String server,
     String? profileName,
     required TunnelProtocol protocol,
+    required IpsecAuthMethod ipsecAuth,
+    required bool verifyServerCert,
+    required String clientCertPem,
+    required String clientKeyPem,
+    required String caCertPem,
     required PppAuthMethod pppAuth,
     required MppeMode mppeMode,
     required LcpExtensionsMode lcpExtensions,
@@ -299,6 +446,9 @@ class VpnClient {
     required ProxySettings proxySettings,
   }) {
     final mtuClamped = Profile.normalizeOptionalMtu(mtu);
+    final effectiveIpsecAuth = protocol.isPptp
+        ? IpsecAuthMethod.none
+        : ipsecAuth;
     // Flutter keeps DNS slot ordering explicit so Android can preserve DNS 1
     // as primary and DNS 2 as fallback without reparsing free-form text.
     final normalizedDnsServers = dnsServers
@@ -316,6 +466,14 @@ class VpnClient {
       if (profileName != null && profileName.isNotEmpty)
         VpnContract.argProfileName: profileName,
       VpnContract.argProtocol: protocol.jsonValue,
+      VpnContract.argIpsecAuth: effectiveIpsecAuth.jsonValue,
+      VpnContract.argVerifyServerCert: protocol.isPptp || verifyServerCert,
+      if (effectiveIpsecAuth ==
+          IpsecAuthMethod.certificate) ...<String, Object?>{
+        VpnContract.argClientCertPem: clientCertPem,
+        VpnContract.argClientKeyPem: clientKeyPem,
+        if (caCertPem.isNotEmpty) VpnContract.argCaCertPem: caCertPem,
+      },
       VpnContract.argPppAuth: pppAuth.jsonValue,
       VpnContract.argMppe: protocol.isPptp
           ? mppeMode.jsonValue
@@ -330,7 +488,7 @@ class VpnClient {
       VpnContract.argDisableIpv6: disableIpv6,
       VpnContract.argUser: user,
       VpnContract.argPassword: password,
-      VpnContract.argPsk: protocol.isPptp ? '' : psk,
+      VpnContract.argPsk: effectiveIpsecAuth == IpsecAuthMethod.psk ? psk : '',
       VpnContract.argDnsAutomatic: dnsAutomatic,
       VpnContract.argDnsServers: normalizedDnsServers,
       VpnContract.argMtu: ?mtuClamped,
@@ -363,6 +521,11 @@ class VpnClient {
     required String server,
     String? profileName,
     TunnelProtocol protocol = TunnelProtocol.l2tp,
+    IpsecAuthMethod? ipsecAuth,
+    bool verifyServerCert = true,
+    String clientCertPem = '',
+    String clientKeyPem = '',
+    String caCertPem = '',
     PppAuthMethod pppAuth = PppAuthMethod.auto,
     MppeMode mppeMode = MppeMode.auto,
     LcpExtensionsMode lcpExtensions = LcpExtensionsMode.auto,
@@ -387,6 +550,17 @@ class VpnClient {
         server: server,
         profileName: profileName,
         protocol: protocol,
+        ipsecAuth:
+            ipsecAuth ??
+            (protocol.isPptp
+                ? IpsecAuthMethod.none
+                : (psk.isNotEmpty
+                      ? IpsecAuthMethod.psk
+                      : IpsecAuthMethod.none)),
+        verifyServerCert: verifyServerCert,
+        clientCertPem: clientCertPem,
+        clientKeyPem: clientKeyPem,
+        caCertPem: caCertPem,
         pppAuth: pppAuth,
         mppeMode: mppeMode,
         lcpExtensions: lcpExtensions,
@@ -422,6 +596,11 @@ class VpnClient {
                 server: config.server,
                 profileName: config.profileName,
                 protocol: config.protocol,
+                ipsecAuth: config.effectiveIpsecAuth,
+                verifyServerCert: config.verifyServerCert,
+                clientCertPem: config.clientCert,
+                clientKeyPem: config.clientKey,
+                caCertPem: config.caCert,
                 pppAuth: config.pppAuth,
                 mppeMode: config.mppeMode,
                 lcpExtensions: config.lcpExtensions,

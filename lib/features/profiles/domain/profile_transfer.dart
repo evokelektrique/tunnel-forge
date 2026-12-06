@@ -12,6 +12,9 @@ enum ProfileTransferErrorCode {
   notJsonObject,
   unsupportedVersion,
   unsupportedProtocol,
+  unsupportedIpsecAuth,
+  pskRequired,
+  clientCertRequired,
   unsupportedPppAuth,
   unsupportedMppe,
   unsupportedLcpExtensions,
@@ -40,6 +43,7 @@ class ProfileTransferFormatException extends FormatException {
     this.field,
     this.version,
     this.protocol,
+    this.ipsecAuth,
     this.pppAuth,
     this.mppe,
     this.dnsHost,
@@ -50,6 +54,7 @@ class ProfileTransferFormatException extends FormatException {
   final String? field;
   final String? version;
   final String? protocol;
+  final String? ipsecAuth;
   final String? pppAuth;
   final String? mppe;
   final String? dnsHost;
@@ -67,6 +72,11 @@ class ProfileTransferFormatException extends FormatException {
         t.profileTransferUnsupportedVersion(version ?? ''),
       ProfileTransferErrorCode.unsupportedProtocol =>
         t.profileTransferUnsupportedProtocol(protocol ?? ''),
+      ProfileTransferErrorCode.unsupportedIpsecAuth =>
+        t.profileTransferUnsupportedIpsecAuth(ipsecAuth ?? ''),
+      ProfileTransferErrorCode.pskRequired => t.profileTransferPskRequired,
+      ProfileTransferErrorCode.clientCertRequired =>
+        t.profileTransferClientCertRequired,
       ProfileTransferErrorCode.unsupportedPppAuth =>
         t.profileTransferUnsupportedPppAuth(pppAuth ?? ''),
       ProfileTransferErrorCode.unsupportedMppe =>
@@ -128,6 +138,13 @@ class ProfileTransferEnvelope {
     required this.dns2Protocol,
     this.mtu,
     this.protocol = TunnelProtocol.l2tp,
+    this.ipsecAuth,
+    this.verifyServerCert = true,
+    this.clientCert = '',
+    this.clientKey = '',
+    this.caCert = '',
+    this.clientCertSummary = '',
+    this.caCertSummary = '',
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
     this.lcpExtensions = LcpExtensionsMode.auto,
@@ -157,7 +174,24 @@ class ProfileTransferEnvelope {
 
   final int version;
   final TunnelProtocol protocol;
+  final IpsecAuthMethod? ipsecAuth;
+  final bool verifyServerCert;
+  final String clientCert;
+  final String clientKey;
+  final String caCert;
+  final String clientCertSummary;
+  final String caCertSummary;
   final PppAuthMethod pppAuth;
+
+  IpsecAuthMethod get effectiveIpsecAuth {
+    if (protocol.isPptp) return IpsecAuthMethod.none;
+    if (ipsecAuth != null) return ipsecAuth!;
+    if (clientCert.isNotEmpty || clientKey.isNotEmpty) {
+      return IpsecAuthMethod.certificate;
+    }
+    return psk.isNotEmpty ? IpsecAuthMethod.psk : IpsecAuthMethod.none;
+  }
+
   final MppeMode mppeMode;
   final LcpExtensionsMode lcpExtensions;
   final PppSettingMode swCompression;
@@ -189,12 +223,21 @@ class ProfileTransferEnvelope {
     final resolvedName = trimmedName.isNotEmpty
         ? trimmedName
         : (trimmedFallback.isNotEmpty ? trimmedFallback : normalizedServer);
+    final effectiveAuth = effectiveIpsecAuth;
     return Profile(
       id: id,
       displayName: resolvedName,
       server: normalizedServer,
       user: user,
       protocol: protocol,
+      ipsecAuth: effectiveAuth,
+      verifyServerCert: protocol.isPptp || verifyServerCert,
+      clientCertSummary: effectiveAuth == IpsecAuthMethod.certificate
+          ? clientCertSummary.trim()
+          : '',
+      caCertSummary: effectiveAuth == IpsecAuthMethod.certificate
+          ? caCertSummary.trim()
+          : '',
       pppAuth: pppAuth,
       mppeMode: protocol.isPptp ? mppeMode : MppeMode.auto,
       lcpExtensions: lcpExtensions,
@@ -223,6 +266,13 @@ class ProfileTransferEnvelope {
     return ProfileTransferEnvelope(
       version: version,
       protocol: protocol,
+      ipsecAuth: ipsecAuth,
+      verifyServerCert: verifyServerCert,
+      clientCert: clientCert,
+      clientKey: clientKey,
+      caCert: caCert,
+      clientCertSummary: clientCertSummary,
+      caCertSummary: caCertSummary,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
       lcpExtensions: lcpExtensions,
@@ -267,33 +317,47 @@ class ProfileTransferEnvelope {
     return (envelopes: normalized, downgradedCount: downgradedCount);
   }
 
-  Map<String, Object?> toJson() => <String, Object?>{
-    'v': version,
-    'protocol': protocol.jsonValue,
-    if (pppAuth != PppAuthMethod.auto) 'pppAuth': pppAuth.jsonValue,
-    if (protocol.isPptp && mppeMode != MppeMode.auto)
-      'mppe': mppeMode.jsonValue,
-    if (lcpExtensions != LcpExtensionsMode.auto)
-      'lcpExtensions': lcpExtensions.jsonValue,
-    if (swCompression != PppSettingMode.auto)
-      'swCompression': swCompression.jsonValue,
-    if (multilink != PppSettingMode.auto) 'multilink': multilink.jsonValue,
-    'displayName': displayName,
-    'server': server,
-    'user': user,
-    'password': password,
-    if (!protocol.isPptp) 'psk': psk,
-    'dnsAutomatic': dnsAutomatic,
-    'dns1Host': Profile.normalizeDnsServerForProtocol(dns1Host, dns1Protocol),
-    'dns1Protocol': dns1Protocol.jsonValue,
-    'dns2Host': Profile.normalizeDnsServerForProtocol(dns2Host, dns2Protocol),
-    'dns2Protocol': dns2Protocol.jsonValue,
-    if (mtu != null) 'mtu': Profile.normalizeMtu(mtu!),
-    if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': 1,
-    if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
-      'l2tpv3Mode': l2tpv3Mode.jsonValue,
-    if (disableIpv6) 'disableIpv6': 1,
-  };
+  Map<String, Object?> toJson() {
+    final effectiveAuth = effectiveIpsecAuth;
+    return <String, Object?>{
+      'v': version,
+      'protocol': protocol.jsonValue,
+      if (!protocol.isPptp) 'ipsecAuth': effectiveAuth.jsonValue,
+      if (effectiveAuth == IpsecAuthMethod.certificate) ...<String, Object?>{
+        'verifyServerCert': verifyServerCert,
+        'clientCert': clientCert,
+        'clientKey': clientKey,
+        if (caCert.isNotEmpty) 'caCert': caCert,
+        if (clientCertSummary.isNotEmpty)
+          'clientCertSummary': clientCertSummary,
+        if (caCertSummary.isNotEmpty) 'caCertSummary': caCertSummary,
+      },
+      if (pppAuth != PppAuthMethod.auto) 'pppAuth': pppAuth.jsonValue,
+      if (protocol.isPptp && mppeMode != MppeMode.auto)
+        'mppe': mppeMode.jsonValue,
+      if (lcpExtensions != LcpExtensionsMode.auto)
+        'lcpExtensions': lcpExtensions.jsonValue,
+      if (swCompression != PppSettingMode.auto)
+        'swCompression': swCompression.jsonValue,
+      if (multilink != PppSettingMode.auto) 'multilink': multilink.jsonValue,
+      'displayName': displayName,
+      'server': server,
+      'user': user,
+      'password': password,
+      if (!protocol.isPptp)
+        'psk': effectiveAuth == IpsecAuthMethod.psk ? psk : '',
+      'dnsAutomatic': dnsAutomatic,
+      'dns1Host': Profile.normalizeDnsServerForProtocol(dns1Host, dns1Protocol),
+      'dns1Protocol': dns1Protocol.jsonValue,
+      'dns2Host': Profile.normalizeDnsServerForProtocol(dns2Host, dns2Protocol),
+      'dns2Protocol': dns2Protocol.jsonValue,
+      if (mtu != null) 'mtu': Profile.normalizeMtu(mtu!),
+      if (!protocol.isPptp && forceUserspaceVpn) 'forceUserspaceVpn': 1,
+      if (protocol == TunnelProtocol.l2tpv3 && l2tpv3Mode != L2tpv3Mode.udp1701)
+        'l2tpv3Mode': l2tpv3Mode.jsonValue,
+      if (disableIpv6) 'disableIpv6': 1,
+    };
+  }
 
   String toFileJson() => const JsonEncoder.withIndent('  ').convert(toJson());
 
@@ -336,8 +400,16 @@ class ProfileTransferEnvelope {
     if (password.isNotEmpty) {
       addParam('password', password);
     }
-    if (!protocol.isPptp && psk.isNotEmpty) {
-      addParam('psk', psk);
+    if (!protocol.isPptp) {
+      final effectiveAuth = effectiveIpsecAuth;
+      if (effectiveAuth == IpsecAuthMethod.certificate) {
+        addParam('ipsecAuth', IpsecAuthMethod.certificate.jsonValue);
+        if (!verifyServerCert) {
+          addParam('verifyServerCert', '0');
+        }
+      } else if (effectiveAuth == IpsecAuthMethod.psk && psk.isNotEmpty) {
+        addParam('psk', psk);
+      }
     }
     if (!dnsAutomatic) {
       final servers = Profile.orderedDnsServers(
@@ -371,9 +443,22 @@ class ProfileTransferEnvelope {
     required Profile profile,
     required String password,
     required String psk,
+    String clientCert = '',
+    String clientKey = '',
+    String caCert = '',
   }) {
+    final effectiveAuth = profile.effectiveIpsecAuth;
     return ProfileTransferEnvelope(
       protocol: profile.protocol,
+      ipsecAuth: effectiveAuth,
+      verifyServerCert: profile.effectiveVerifyServerCert,
+      clientCert: effectiveAuth == IpsecAuthMethod.certificate
+          ? clientCert
+          : '',
+      clientKey: effectiveAuth == IpsecAuthMethod.certificate ? clientKey : '',
+      caCert: effectiveAuth == IpsecAuthMethod.certificate ? caCert : '',
+      clientCertSummary: profile.effectiveClientCertSummary,
+      caCertSummary: profile.effectiveCaCertSummary,
       pppAuth: profile.pppAuth,
       mppeMode: profile.protocol.isPptp ? profile.mppeMode : MppeMode.auto,
       lcpExtensions: profile.lcpExtensions,
@@ -383,7 +468,7 @@ class ProfileTransferEnvelope {
       server: profile.server,
       user: profile.user,
       password: password,
-      psk: profile.protocol.isPptp ? '' : psk,
+      psk: effectiveAuth == IpsecAuthMethod.psk ? psk : '',
       dnsAutomatic: profile.dnsAutomatic,
       dns1Host: profile.dns1Host,
       dns1Protocol: profile.dns1Protocol,
@@ -517,6 +602,8 @@ class ProfileTransferEnvelope {
     var password = '';
     var psk = '';
     String? rawProtocol;
+    String? rawIpsecAuth;
+    String? rawVerifyServerCert;
     String? rawPppAuth;
     String? rawMppe;
     String? rawLcpExtensions;
@@ -532,6 +619,10 @@ class ProfileTransferEnvelope {
       switch (pair.key) {
         case 'protocol':
           rawProtocol = pair.value;
+        case 'ipsecAuth':
+          rawIpsecAuth = pair.value;
+        case 'verifyServerCert':
+          rawVerifyServerCert = pair.value;
         case 'pppAuth':
           rawPppAuth = pair.value;
         case 'mppe':
@@ -581,8 +672,42 @@ class ProfileTransferEnvelope {
       }
       protocol = parsedProtocol;
     }
+    final IpsecAuthMethod? explicitIpsecAuth;
+    if (rawIpsecAuth == null || rawIpsecAuth.trim().isEmpty) {
+      explicitIpsecAuth = null;
+    } else {
+      final parsedIpsecAuth = IpsecAuthMethod.tryParseWire(rawIpsecAuth);
+      if (parsedIpsecAuth == null) {
+        final badIpsecAuth = rawIpsecAuth.trim();
+        throw ProfileTransferFormatException(
+          'Unsupported IPsec authentication mode: $badIpsecAuth',
+          code: ProfileTransferErrorCode.unsupportedIpsecAuth,
+          ipsecAuth: badIpsecAuth,
+        );
+      }
+      explicitIpsecAuth = parsedIpsecAuth;
+    }
+    final bool verifyServerCert =
+        rawVerifyServerCert == null || rawVerifyServerCert.trim().isEmpty
+        ? true
+        : _parseOptionalFlag(rawVerifyServerCert, 'verifyServerCert');
+    final IpsecAuthMethod ipsecAuth;
     if (protocol.isPptp) {
+      ipsecAuth = IpsecAuthMethod.none;
       psk = '';
+    } else if (explicitIpsecAuth != null) {
+      if (explicitIpsecAuth == IpsecAuthMethod.psk && psk.isEmpty) {
+        throw const ProfileTransferFormatException(
+          'IPsec pre-shared key is required when IPsec authentication is set to PSK',
+          code: ProfileTransferErrorCode.pskRequired,
+        );
+      }
+      ipsecAuth = explicitIpsecAuth;
+      if (ipsecAuth != IpsecAuthMethod.psk) {
+        psk = '';
+      }
+    } else {
+      ipsecAuth = psk.isNotEmpty ? IpsecAuthMethod.psk : IpsecAuthMethod.none;
     }
 
     final PppAuthMethod pppAuth;
@@ -728,6 +853,8 @@ class ProfileTransferEnvelope {
 
     return ProfileTransferEnvelope(
       protocol: protocol,
+      ipsecAuth: ipsecAuth,
+      verifyServerCert: protocol.isPptp || verifyServerCert,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
       lcpExtensions: lcpExtensions,
@@ -976,6 +1103,34 @@ class ProfileTransferEnvelope {
     final server = Profile.normalizeServer(_requireString(map, 'server'));
     final user = _requireString(map, 'user');
     final password = _requireString(map, 'password');
+    final IpsecAuthMethod? explicitIpsecAuth;
+    final rawIpsecAuth = _optionalStringField(map, 'ipsecAuth');
+    if (rawIpsecAuth == null || rawIpsecAuth.trim().isEmpty) {
+      explicitIpsecAuth = null;
+    } else {
+      final parsedIpsecAuth = IpsecAuthMethod.tryParseWire(rawIpsecAuth);
+      if (parsedIpsecAuth == null) {
+        final badIpsecAuth = rawIpsecAuth.trim();
+        throw ProfileTransferFormatException(
+          'Unsupported IPsec authentication mode: $badIpsecAuth',
+          code: ProfileTransferErrorCode.unsupportedIpsecAuth,
+          ipsecAuth: badIpsecAuth,
+        );
+      }
+      explicitIpsecAuth = parsedIpsecAuth;
+    }
+    final bool verifyServerCert = map['verifyServerCert'] == null
+        ? true
+        : _parseOptionalFlag(map['verifyServerCert'], 'verifyServerCert');
+    final rawClientCert = _optionalStringField(map, 'clientCert') ?? '';
+    final rawClientKey = _optionalStringField(map, 'clientKey') ?? '';
+    final rawCaCert = _optionalStringField(map, 'caCert') ?? '';
+    final rawClientCertSummary =
+        (_optionalStringField(map, 'clientCertSummary') ?? '').trim();
+    final rawCaCertSummary = (_optionalStringField(map, 'caCertSummary') ?? '')
+        .trim();
+
+    final IpsecAuthMethod ipsecAuth;
     final String psk;
     if (protocol.isPptp) {
       final rawPsk = map['psk'];
@@ -986,10 +1141,62 @@ class ProfileTransferEnvelope {
           field: 'psk',
         );
       }
+      ipsecAuth = IpsecAuthMethod.none;
       psk = '';
+    } else if (explicitIpsecAuth == IpsecAuthMethod.certificate) {
+      final rawPsk = map['psk'];
+      if (rawPsk != null && rawPsk is! String) {
+        throw const ProfileTransferFormatException(
+          'Missing string field: psk',
+          code: ProfileTransferErrorCode.missingField,
+          field: 'psk',
+        );
+      }
+      if (rawClientCert.trim().isEmpty || rawClientKey.trim().isEmpty) {
+        throw const ProfileTransferFormatException(
+          'Client certificate and RSA private key are required when IPsec authentication is set to Certificate',
+          code: ProfileTransferErrorCode.clientCertRequired,
+        );
+      }
+      ipsecAuth = IpsecAuthMethod.certificate;
+      psk = '';
+    } else if (explicitIpsecAuth == IpsecAuthMethod.none) {
+      final rawPsk = map['psk'];
+      if (rawPsk != null && rawPsk is! String) {
+        throw const ProfileTransferFormatException(
+          'Missing string field: psk',
+          code: ProfileTransferErrorCode.missingField,
+          field: 'psk',
+        );
+      }
+      ipsecAuth = IpsecAuthMethod.none;
+      psk = '';
+    } else if (explicitIpsecAuth == IpsecAuthMethod.psk) {
+      psk = _requireString(map, 'psk');
+      if (psk.isEmpty) {
+        throw const ProfileTransferFormatException(
+          'IPsec pre-shared key is required when IPsec authentication is set to PSK',
+          code: ProfileTransferErrorCode.pskRequired,
+        );
+      }
+      ipsecAuth = IpsecAuthMethod.psk;
     } else {
       psk = _requireString(map, 'psk');
+      ipsecAuth = psk.isNotEmpty ? IpsecAuthMethod.psk : IpsecAuthMethod.none;
     }
+    final clientCert = ipsecAuth == IpsecAuthMethod.certificate
+        ? rawClientCert
+        : '';
+    final clientKey = ipsecAuth == IpsecAuthMethod.certificate
+        ? rawClientKey
+        : '';
+    final caCert = ipsecAuth == IpsecAuthMethod.certificate ? rawCaCert : '';
+    final clientCertSummary = ipsecAuth == IpsecAuthMethod.certificate
+        ? rawClientCertSummary
+        : '';
+    final caCertSummary = ipsecAuth == IpsecAuthMethod.certificate
+        ? rawCaCertSummary
+        : '';
     final dnsAutomatic = _requireBool(map, 'dnsAutomatic');
     final dns1Host = _requireString(map, 'dns1Host');
     final dns1Protocol = DnsProtocol.fromJson(
@@ -1092,6 +1299,13 @@ class ProfileTransferEnvelope {
     return ProfileTransferEnvelope(
       version: version,
       protocol: protocol,
+      ipsecAuth: ipsecAuth,
+      verifyServerCert: protocol.isPptp || verifyServerCert,
+      clientCert: clientCert,
+      clientKey: clientKey,
+      caCert: caCert,
+      clientCertSummary: clientCertSummary,
+      caCertSummary: caCertSummary,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
       lcpExtensions: lcpExtensions,

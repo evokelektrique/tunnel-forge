@@ -293,6 +293,31 @@ class TunnelVpnService : VpnService() {
                 val password = intent.getStringExtra(EXTRA_PASSWORD) ?: ""
                 val psk = intent.getStringExtra(EXTRA_PSK) ?: ""
                 val protocol = VpnContract.normalizeProtocol(intent.getStringExtra(EXTRA_PROTOCOL))
+                val ipsecAuth =
+                    if (protocol == VpnContract.PROTOCOL_PPTP) {
+                        VpnContract.IPSEC_AUTH_NONE
+                    } else {
+                        VpnContract.normalizeIpsecAuth(intent.getStringExtra(EXTRA_IPSEC_AUTH), fallbackPsk = psk)
+                    }
+                val verifyServerCert = intent.getBooleanExtra(EXTRA_VERIFY_SERVER_CERT, true)
+                val clientCertPem =
+                    if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                        intent.getStringExtra(EXTRA_CLIENT_CERT_PEM) ?: ""
+                    } else {
+                        ""
+                    }
+                val clientKeyPem =
+                    if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                        intent.getStringExtra(EXTRA_CLIENT_KEY_PEM) ?: ""
+                    } else {
+                        ""
+                    }
+                val caCertPem =
+                    if (ipsecAuth == VpnContract.IPSEC_AUTH_CERT) {
+                        intent.getStringExtra(EXTRA_CA_CERT_PEM) ?: ""
+                    } else {
+                        ""
+                    }
                 val pppAuth = TunnelLaunchConfig.normalizePppAuth(intent.getStringExtra(EXTRA_PPP_AUTH))
                 val mppe =
                     if (protocol == VpnContract.PROTOCOL_PPTP) {
@@ -404,7 +429,7 @@ class TunnelVpnService : VpnService() {
                 VpnTunnelEvents.emitEngineLog(
                     Log.DEBUG,
                     TAG,
-                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol l2tpv3Mode=$l2tpv3Mode pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=$server userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} splitTunnelEnabled=$splitTunnelEnabled splitTunnelMode=$splitTunnelMode inclusiveApps=${inclusivePackages?.size ?: 0} exclusiveApps=${exclusivePackages?.size ?: 0} http=${proxyConfig.httpPort} socks=${proxyConfig.socksPort} lan=${if (proxyAllowLan) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
+                    "${prefixAttempt(attemptId)}ACTION_START accepted protocol=$protocol l2tpv3Mode=$l2tpv3Mode ipsecAuth=$ipsecAuth hasClientCert=${clientCertPem.isNotEmpty()} hasCustomCa=${caCertPem.isNotEmpty()} verifyServerCert=$verifyServerCert pppAuth=$pppAuth mppe=$mppe lcpExtensions=$lcpExtensions swCompression=$swCompression multilink=$multilink forceUserspace=$forceUserspaceVpn server=$server userPresent=${user.isNotEmpty()} pskPresent=${psk.isNotEmpty()} dnsMode=${if (dnsAutomatic) "automatic" else "manual"} dns=${dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${requestedMtu?.toString() ?: "auto"} splitTunnelEnabled=$splitTunnelEnabled splitTunnelMode=$splitTunnelMode inclusiveApps=${inclusivePackages?.size ?: 0} exclusiveApps=${exclusivePackages?.size ?: 0} http=${proxyConfig.httpPort} socks=${proxyConfig.socksPort} lan=${if (proxyAllowLan) "on" else "off"} auth=${if (proxyAuthEnabled) "on" else "off"}",
                 )
                 // TUN establish() can block; do not hold up onStartCommand after startForeground.
                 val startupThread =
@@ -416,6 +441,11 @@ class TunnelVpnService : VpnService() {
                                 user,
                                 password,
                                 psk,
+                                ipsecAuth,
+                                verifyServerCert,
+                                clientCertPem,
+                                clientKeyPem,
+                                caCertPem,
                                 protocol,
                                 pppAuth,
                                 mppe,
@@ -701,6 +731,11 @@ class TunnelVpnService : VpnService() {
         user: String,
         password: String,
         psk: String,
+        ipsecAuth: String,
+        verifyServerCert: Boolean,
+        clientCertPem: String,
+        clientKeyPem: String,
+        caCertPem: String,
         protocol: String,
         pppAuth: String,
         mppe: String,
@@ -897,6 +932,11 @@ class TunnelVpnService : VpnService() {
                         user = user,
                         password = password,
                         psk = psk,
+                        ipsecAuth = ipsecAuth,
+                        verifyServerCert = verifyServerCert,
+                        clientCertPem = clientCertPem,
+                        clientKeyPem = clientKeyPem,
+                        caCertPem = caCertPem,
                         protocol = protocol,
                         pppAuth = pppAuth,
                         mppe = mppe,
@@ -1019,6 +1059,11 @@ class TunnelVpnService : VpnService() {
         user: String,
         password: String,
         psk: String,
+        ipsecAuth: String,
+        verifyServerCert: Boolean,
+        clientCertPem: String,
+        clientKeyPem: String,
+        caCertPem: String,
         protocol: String,
         pppAuth: String,
         mppe: String,
@@ -1053,6 +1098,14 @@ class TunnelVpnService : VpnService() {
             l2tpv3Mode = l2tpv3Mode,
             attemptPrefix = prefixAttempt(attemptId),
             tag = TAG,
+        )
+        IpsecCertificateHelper.configureNativeIpsecAuth(
+            protocol = protocol,
+            ipsecAuth = ipsecAuth,
+            clientCertPem = clientCertPem,
+            clientKeyPem = clientKeyPem,
+            caCertPem = caCertPem,
+            verifyServerCert = verifyServerCert,
         )
         val negotiatedClientIp = IntArray(4)
         val negotiatedPrimaryDns = IntArray(4)
@@ -1801,7 +1854,7 @@ class TunnelVpnService : VpnService() {
 
     private fun tunnelExitDetail(code: Int): String =
         when (code) {
-            1 -> "IPsec negotiation failed. Check the PSK and server settings."
+            1 -> "IPsec negotiation failed. Check the IPsec authentication and server settings."
             2 -> "L2TP handshake failed."
             3 -> "PPP negotiation failed."
             4 -> "Tunnel poll I/O error."
@@ -1823,6 +1876,8 @@ class TunnelVpnService : VpnService() {
             20 -> "IPv6 VPN server requires IPsec NAT-T (UDP/4500)."
             21 -> "PPTP does not support IPv6-only servers."
             22 -> "IPv6 requires an effective tunnel MTU of at least 1280."
+            23 -> "Server certificate verification failed."
+            24 -> "Client certificate or private key is invalid."
             else -> "Tunnel engine exited with code $code"
         }
 
@@ -1845,6 +1900,11 @@ class TunnelVpnService : VpnService() {
         const val EXTRA_USER = "user"
         const val EXTRA_PASSWORD = "password"
         const val EXTRA_PSK = "psk"
+        const val EXTRA_IPSEC_AUTH = "ipsecAuth"
+        const val EXTRA_VERIFY_SERVER_CERT = "verifyServerCert"
+        const val EXTRA_CLIENT_CERT_PEM = "clientCertPem"
+        const val EXTRA_CLIENT_KEY_PEM = "clientKeyPem"
+        const val EXTRA_CA_CERT_PEM = "caCertPem"
         const val EXTRA_PROTOCOL = "protocol"
         const val EXTRA_PPP_AUTH = "pppAuth"
         const val EXTRA_MPPE = "mppe"

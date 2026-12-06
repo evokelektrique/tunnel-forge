@@ -23,7 +23,9 @@ The grammar is `tf://<server>[?query]`.
 | `displayName` | String (blank = fallback) | All | Optional profile name. Trimmed on import; blank names use the app's fallback name rules and are omitted on export. |
 | `user` | String (omitted when empty) | All | VPN username. |
 | `password` | String (omitted when empty) | All | VPN password. |
-| `psk` | String (omitted when empty) | `l2tp`, `l2tpv3` | IPsec pre-shared key. Ignored (cleared) and omitted on export for `pptp`. |
+| `psk` | String (omitted when empty) | `l2tp`, `l2tpv3` | IPsec pre-shared key. Ignored (cleared) and omitted on export for `pptp`, `ipsecAuth=none`, or `ipsecAuth=cert`. Required when `ipsecAuth=psk` is explicitly set. |
+| `ipsecAuth` | `none`, `psk`, `cert` (inferred from `psk` when omitted) | `l2tp`, `l2tpv3` | IPsec authentication method. Case-insensitive (`off` aliases `none`; `certificate`/`rsa` alias `cert`). Omitted on export for `none` and `psk` (inferred from `psk`); exported as `cert` for certificate profiles. Certificates and private keys are never included in `tf://` links; export a `.tfp` file to transfer certificate material (`clientCert`, `clientKey`, optional `caCert`). |
+| `verifyServerCert` | `1`/`true` (default), `0`/`false` | `l2tp`, `l2tpv3` | Verifies the server certificate's Name (SAN/CN/IDir) and Usage (KU/EKU) attributes per RFC 4945 when using `ipsecAuth=cert`. Chain trust, expiry, and RSA signature are always enforced. Exported as `0` only when disabled on a certificate profile. |
 | `pppAuth` | `auto` (default), `mschapv2`, `chap-md5`, `pap` | All | PPP authentication policy. Case-insensitive; also accepts `mschap-v2`/`ms-chapv2` (`mschapv2`) and `chap_md5`/`chapmd5` (`chap-md5`). Omitted on export when `auto`. |
 | `mppe` | `auto` (default), `on`, `off` | `pptp` | PPTP MPPE encryption policy. Case-insensitive; `on` requires `pppAuth` to be `auto` (or omitted) or `mschapv2`. Valid values are ignored (normalized to `auto`) on `l2tp` and `l2tpv3`, while unrecognized values are rejected. Omitted on export when `auto` or non-PPTP. |
 | `lcpExtensions` | `auto` (default), `off` | All | LCP extensions policy (RFC 1570 / 1661). Case-insensitive; `auto` accepts server-initiated extensions without forcing them, and `off` disables Magic-Number, PFC, ACFC, and RFC 1570 codes (`on` is not supported). Omitted on export when `auto`. |
@@ -114,7 +116,7 @@ An imported link with a blank name keeps the matched profile's name. A new blank
 
 ## Security notes
 
-Links contain passwords and PSKs in plaintext. Treat them as secrets. The app redacts those values from logs. Serve subscriptions over HTTPS when possible.
+Links contain passwords and PSKs in plaintext, and `.tfp` exports also contain `clientCert`, `clientKey`, and optional `caCert` PEM blocks in plaintext for certificate profiles. Treat them as secrets. The app redacts those values and PEM blocks from logs. Serve subscriptions over HTTPS when possible.
 
 ## Server operator quick start
 

@@ -494,7 +494,7 @@ class MainActivity : FlutterActivity() {
                     }
                     AppLog.d(
                         TAG,
-                        "vpn_call connect start attempt=$attemptId protocol=${config.protocol} server=${config.server} userPresent=${config.user.isNotEmpty()} pskPresent=${config.psk.isNotEmpty()} dnsMode=${if (config.dnsAutomatic) "automatic" else "manual"} dns=${config.dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${config.mtu?.toString() ?: "auto"} mode=${config.connectionMode} splitTunnelEnabled=${config.splitTunnelEnabled} splitTunnelMode=${config.splitTunnelMode} inclusiveApps=${config.inclusivePackages.size} exclusiveApps=${config.exclusivePackages.size} http=${config.proxyHttpPort} socks=${config.proxySocksPort} lan=${config.proxyAllowLan}",
+                        "vpn_call connect start attempt=$attemptId protocol=${config.protocol} ipsecAuth=${config.ipsecAuth} hasClientCert=${config.clientCertPem.isNotEmpty()} hasCustomCa=${config.caCertPem.isNotEmpty()} verifyServerCert=${config.verifyServerCert} server=${config.server} userPresent=${config.user.isNotEmpty()} pskPresent=${config.psk.isNotEmpty()} dnsMode=${if (config.dnsAutomatic) "automatic" else "manual"} dns=${config.dnsServers.joinToString(",") { "${it.host}[${it.protocol.shortLabel}]" }} mtu=${config.mtu?.toString() ?: "auto"} mode=${config.connectionMode} splitTunnelEnabled=${config.splitTunnelEnabled} splitTunnelMode=${config.splitTunnelMode} inclusiveApps=${config.inclusivePackages.size} exclusiveApps=${config.exclusivePackages.size} http=${config.proxyHttpPort} socks=${config.proxySocksPort} lan=${config.proxyAllowLan}",
                     )
                     TunnelServiceLauncher.prepareForStart(config.connectionMode)
                     val intent = TunnelServiceLauncher.buildStartIntent(this, config, attemptId)
@@ -566,6 +566,112 @@ class MainActivity : FlutterActivity() {
                         }
                     } catch (_: RejectedExecutionException) {
                         result.success(null)
+                    }
+                }
+                VpnContract.PARSE_PKCS12 -> {
+                    val args = call.arguments as? Map<*, *>
+                    val bytes = args?.get(VpnContract.ARG_CERT_BYTES) as? ByteArray
+                    val password = args?.get(VpnContract.ARG_CERT_PASSWORD) as? String
+                    if (bytes == null) {
+                        result.error(IpsecCertificateHelper.ERROR_INVALID_FORMAT, "Missing PKCS#12 bytes.", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        profileTransferExecutor.execute {
+                            try {
+                                val parsed = IpsecCertificateHelper.parsePkcs12(bytes, password)
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            VpnContract.ARG_CLIENT_CERT_PEM to parsed.clientCertPem,
+                                            VpnContract.ARG_CLIENT_KEY_PEM to parsed.clientKeyPem,
+                                            VpnContract.ARG_CA_CERT_PEM to parsed.caCertPem,
+                                            VpnContract.ARG_CLIENT_CERT_SUMMARY to parsed.clientSummary,
+                                            VpnContract.ARG_CA_CERT_SUMMARY to parsed.caSummary,
+                                        ),
+                                    )
+                                }
+                            } catch (e: CertificateImportException) {
+                                mainHandler.post { result.error(e.code, e.message, null) }
+                            } catch (_: Throwable) {
+                                mainHandler.post {
+                                    result.error(
+                                        IpsecCertificateHelper.ERROR_INVALID_FORMAT,
+                                        "Failed to parse PKCS#12 bundle.",
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        result.error("busy", "Certificate import is busy; try again.", null)
+                    }
+                }
+                VpnContract.PARSE_X509_CERT -> {
+                    val args = call.arguments as? Map<*, *>
+                    val bytes = args?.get(VpnContract.ARG_CERT_BYTES) as? ByteArray
+                    if (bytes == null) {
+                        result.error(IpsecCertificateHelper.ERROR_INVALID_FORMAT, "Missing certificate bytes.", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        profileTransferExecutor.execute {
+                            try {
+                                val parsed = IpsecCertificateHelper.parseX509Certificates(bytes)
+                                mainHandler.post {
+                                    result.success(
+                                        mapOf(
+                                            VpnContract.ARG_CERT_PEM to parsed.certPem,
+                                            VpnContract.ARG_CERT_SUMMARY to parsed.summary,
+                                        ),
+                                    )
+                                }
+                            } catch (e: CertificateImportException) {
+                                mainHandler.post { result.error(e.code, e.message, null) }
+                            } catch (_: Throwable) {
+                                mainHandler.post {
+                                    result.error(
+                                        IpsecCertificateHelper.ERROR_INVALID_FORMAT,
+                                        "Failed to parse X.509 certificate.",
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        result.error("busy", "Certificate import is busy; try again.", null)
+                    }
+                }
+                VpnContract.PARSE_PRIVATE_KEY -> {
+                    val args = call.arguments as? Map<*, *>
+                    val bytes = args?.get(VpnContract.ARG_CERT_BYTES) as? ByteArray
+                    val password = args?.get(VpnContract.ARG_CERT_PASSWORD) as? String
+                    val expectedCertPem = args?.get(VpnContract.ARG_CLIENT_CERT_PEM) as? String
+                    if (bytes == null) {
+                        result.error(IpsecCertificateHelper.ERROR_INVALID_FORMAT, "Missing private key bytes.", null)
+                        return@setMethodCallHandler
+                    }
+                    try {
+                        profileTransferExecutor.execute {
+                            try {
+                                val keyPem = IpsecCertificateHelper.parsePrivateKey(bytes, password, expectedCertPem)
+                                mainHandler.post {
+                                    result.success(mapOf(VpnContract.ARG_KEY_PEM to keyPem))
+                                }
+                            } catch (e: CertificateImportException) {
+                                mainHandler.post { result.error(e.code, e.message, null) }
+                            } catch (_: Throwable) {
+                                mainHandler.post {
+                                    result.error(
+                                        IpsecCertificateHelper.ERROR_INVALID_FORMAT,
+                                        "Failed to parse private key.",
+                                        null,
+                                    )
+                                }
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        result.error("busy", "Certificate import is busy; try again.", null)
                     }
                 }
                 VpnContract.DISCONNECT -> {

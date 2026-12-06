@@ -176,6 +176,14 @@ class TunnelFailure extends Equatable {
       'MTU too small for IPv6',
       'IPv6 requires a negotiated tunnel MTU of at least 1280 bytes, and this server rejected IPv4.',
     ),
+    '23': (
+      'Server certificate verification failed',
+      'The VPN server\'s certificate failed verification (untrusted CA, expired certificate, mismatched hostname/IP, or invalid key usage). Import the server\'s CA certificate or check the server address.',
+    ),
+    '24': (
+      'Invalid client certificate or key',
+      'The saved client certificate or RSA private key is missing, corrupted, or mismatched. Re-import the certificate in this profile\'s Security settings.',
+    ),
   };
   static const _android = <String, (String, String)>{
     '1': (
@@ -324,6 +332,8 @@ class TunnelFailure extends Equatable {
         '20' => t.tunnelFailureEngine20Title,
         '21' => t.tunnelFailureEngine21Title,
         '22' => t.tunnelFailureEngine22Title,
+        '23' => t.tunnelFailureEngine23Title,
+        '24' => t.tunnelFailureEngine24Title,
         _ => t.tunnelFailureEngineUnknownTitle,
       },
       'android' => switch (code) {
@@ -394,6 +404,8 @@ class TunnelFailure extends Equatable {
         '20' => t.tunnelFailureEngine20Explanation,
         '21' => t.tunnelFailureEngine21Explanation,
         '22' => t.tunnelFailureEngine22Explanation,
+        '23' => t.tunnelFailureEngine23Explanation,
+        '24' => t.tunnelFailureEngine24Explanation,
         _ => t.tunnelFailureEngineUnknownExplanation,
       },
       'l2tp-stopccn' || 'l2tp-cdn' => () {

@@ -82,6 +82,54 @@ enum L2tpv3Mode {
   }
 }
 
+/// IPsec authentication method selected for L2TP and L2TPv3 profiles.
+enum IpsecAuthMethod {
+  none('none', 'None'),
+  psk('psk', 'PSK'),
+  certificate('cert', 'Certificate');
+
+  const IpsecAuthMethod(this.jsonValue, this.shortLabel);
+
+  final String jsonValue;
+  final String shortLabel;
+
+  static const List<IpsecAuthMethod> orderedValues = <IpsecAuthMethod>[
+    IpsecAuthMethod.none,
+    IpsecAuthMethod.psk,
+    IpsecAuthMethod.certificate,
+  ];
+
+  String localizedDropdownLabel(AppLocalizations t) {
+    return switch (this) {
+      IpsecAuthMethod.none => t.ipsecAuthNone,
+      IpsecAuthMethod.psk => t.ipsecAuthPsk,
+      IpsecAuthMethod.certificate => t.ipsecAuthCertificate,
+    };
+  }
+
+  String localizedHelperText(AppLocalizations t) {
+    return switch (this) {
+      IpsecAuthMethod.none => t.ipsecAuthNoneHelp,
+      IpsecAuthMethod.psk => t.ipsecAuthPskHelp,
+      IpsecAuthMethod.certificate => t.ipsecAuthCertificateHelp,
+    };
+  }
+
+  static IpsecAuthMethod fromJson(Object? raw) {
+    return tryParseWire(raw) ?? IpsecAuthMethod.none;
+  }
+
+  static IpsecAuthMethod? tryParseWire(Object? raw) {
+    if (raw is! String) return null;
+    return switch (raw.trim().toLowerCase()) {
+      'none' || 'off' => IpsecAuthMethod.none,
+      'psk' => IpsecAuthMethod.psk,
+      'cert' || 'certificate' || 'rsa' => IpsecAuthMethod.certificate,
+      _ => null,
+    };
+  }
+}
+
 /// PPP authentication policy selected per saved profile.
 enum PppAuthMethod {
   auto('auto', 'Auto'),
@@ -947,7 +995,7 @@ class CandidateApp {
   }
 }
 
-/// Saved VPN identity: public fields only; password and PSK live in [ProfileStore] secrets.
+/// Saved VPN identity: public fields only; password, PSK, and certs live in [ProfileStore] secrets.
 class Profile {
   const Profile({
     required this.id,
@@ -955,6 +1003,11 @@ class Profile {
     required this.server,
     required this.user,
     this.protocol = TunnelProtocol.l2tp,
+    this.ipsecAuth = IpsecAuthMethod.psk,
+    this.verifyServerCert = true,
+    this.clientCertSummary = '',
+    this.caCertSummary = '',
+    this.legacyIpsecAuthUnset = false,
     this.pppAuth = PppAuthMethod.auto,
     this.mppeMode = MppeMode.auto,
     this.lcpExtensions = LcpExtensionsMode.auto,
@@ -996,7 +1049,27 @@ class Profile {
   final String server;
   final String user;
   final TunnelProtocol protocol;
+  final IpsecAuthMethod ipsecAuth;
+  final bool verifyServerCert;
+  final String clientCertSummary;
+  final String caCertSummary;
+
+  /// Transient marker set only when loading legacy JSON missing `ipsecAuth`.
+  final bool legacyIpsecAuthUnset;
   final PppAuthMethod pppAuth;
+
+  IpsecAuthMethod get effectiveIpsecAuth =>
+      protocol.isPptp ? IpsecAuthMethod.none : ipsecAuth;
+
+  bool get effectiveVerifyServerCert => protocol.isPptp || verifyServerCert;
+
+  String get effectiveClientCertSummary =>
+      effectiveIpsecAuth == IpsecAuthMethod.certificate
+      ? clientCertSummary
+      : '';
+
+  String get effectiveCaCertSummary =>
+      effectiveIpsecAuth == IpsecAuthMethod.certificate ? caCertSummary : '';
   final MppeMode mppeMode;
   final LcpExtensionsMode lcpExtensions;
   final PppSettingMode swCompression;
@@ -1069,6 +1142,14 @@ class Profile {
       if (previous.server != next.server) 'server',
       if (previous.user != next.user) 'user',
       if (previous.protocol != next.protocol) 'protocol',
+      if (previous.effectiveIpsecAuth != next.effectiveIpsecAuth) 'ipsecAuth',
+      if (previous.effectiveVerifyServerCert != next.effectiveVerifyServerCert)
+        'verifyServerCert',
+      if (previous.effectiveClientCertSummary !=
+          next.effectiveClientCertSummary)
+        'clientCertSummary',
+      if (previous.effectiveCaCertSummary != next.effectiveCaCertSummary)
+        'caCertSummary',
       if (previous.pppAuth != next.pppAuth) 'pppAuth',
       if (previous.mppeMode != next.mppeMode) 'mppe',
       if (previous.lcpExtensions != next.lcpExtensions) 'lcpExt',
@@ -1094,6 +1175,11 @@ class Profile {
   Profile copyWith({
     bool? favorite,
     TunnelProtocol? protocol,
+    IpsecAuthMethod? ipsecAuth,
+    bool? verifyServerCert,
+    String? clientCertSummary,
+    String? caCertSummary,
+    bool? legacyIpsecAuthUnset,
     PppAuthMethod? pppAuth,
     MppeMode? mppeMode,
     LcpExtensionsMode? lcpExtensions,
@@ -1106,12 +1192,28 @@ class Profile {
     bool? disableIpv6,
   }) {
     final nextProtocol = protocol ?? this.protocol;
+    final nextIpsecAuth = nextProtocol.isPptp
+        ? IpsecAuthMethod.none
+        : (ipsecAuth ?? this.ipsecAuth);
     return Profile(
       id: id,
       displayName: displayName,
       server: server,
       user: user,
       protocol: nextProtocol,
+      ipsecAuth: nextIpsecAuth,
+      verifyServerCert: nextProtocol.isPptp
+          ? true
+          : (verifyServerCert ?? this.verifyServerCert),
+      clientCertSummary: nextIpsecAuth == IpsecAuthMethod.certificate
+          ? (clientCertSummary ?? this.clientCertSummary)
+          : '',
+      caCertSummary: nextIpsecAuth == IpsecAuthMethod.certificate
+          ? (caCertSummary ?? this.caCertSummary)
+          : '',
+      legacyIpsecAuthUnset:
+          legacyIpsecAuthUnset ??
+          (ipsecAuth != null ? false : this.legacyIpsecAuthUnset),
       pppAuth: pppAuth ?? this.pppAuth,
       mppeMode: nextProtocol.isPptp
           ? (mppeMode ?? this.mppeMode)
@@ -1380,6 +1482,15 @@ class Profile {
     'server': server,
     'user': user,
     'protocol': protocol.jsonValue,
+    if (!protocol.isPptp) 'ipsecAuth': effectiveIpsecAuth.jsonValue,
+    if (!protocol.isPptp &&
+        (!effectiveVerifyServerCert ||
+            effectiveIpsecAuth == IpsecAuthMethod.certificate))
+      'verifyServerCert': effectiveVerifyServerCert,
+    if (effectiveClientCertSummary.isNotEmpty)
+      'clientCertSummary': effectiveClientCertSummary,
+    if (effectiveCaCertSummary.isNotEmpty)
+      'caCertSummary': effectiveCaCertSummary,
     'pppAuth': pppAuth.jsonValue,
     if (protocol.isPptp) 'mppe': mppeMode.jsonValue,
     'lcpExtensions': lcpExtensions.jsonValue,
@@ -1438,6 +1549,27 @@ class Profile {
     }
     final favorite = m['favorite'] is bool ? m['favorite'] as bool : false;
     final protocol = TunnelProtocol.fromJson(m['protocol']);
+    final hasExplicitIpsecAuth = !protocol.isPptp && m.containsKey('ipsecAuth');
+    final ipsecAuth = protocol.isPptp
+        ? IpsecAuthMethod.none
+        : (hasExplicitIpsecAuth
+              ? IpsecAuthMethod.fromJson(m['ipsecAuth'])
+              : IpsecAuthMethod.none);
+    final legacyIpsecAuthUnset = !protocol.isPptp && !hasExplicitIpsecAuth;
+    final verifyServerCert = protocol.isPptp
+        ? true
+        : (m['verifyServerCert'] is bool
+              ? m['verifyServerCert'] as bool
+              : true);
+    final clientCertSummary =
+        ipsecAuth == IpsecAuthMethod.certificate &&
+            m['clientCertSummary'] is String
+        ? (m['clientCertSummary'] as String).trim()
+        : '';
+    final caCertSummary =
+        ipsecAuth == IpsecAuthMethod.certificate && m['caCertSummary'] is String
+        ? (m['caCertSummary'] as String).trim()
+        : '';
     final pppAuth = PppAuthMethod.fromJson(m['pppAuth']);
     final mppeMode = protocol.isPptp
         ? MppeMode.fromJson(m['mppe'])
@@ -1463,6 +1595,11 @@ class Profile {
       server: normalizedServer,
       user: user,
       protocol: protocol,
+      ipsecAuth: ipsecAuth,
+      verifyServerCert: verifyServerCert,
+      clientCertSummary: clientCertSummary,
+      caCertSummary: caCertSummary,
+      legacyIpsecAuthUnset: legacyIpsecAuthUnset,
       pppAuth: pppAuth,
       mppeMode: mppeMode,
       lcpExtensions: lcpExtensions,
@@ -1490,6 +1627,10 @@ class Profile {
         server == other.server &&
         user == other.user &&
         protocol == other.protocol &&
+        effectiveIpsecAuth == other.effectiveIpsecAuth &&
+        effectiveVerifyServerCert == other.effectiveVerifyServerCert &&
+        effectiveClientCertSummary == other.effectiveClientCertSummary &&
+        effectiveCaCertSummary == other.effectiveCaCertSummary &&
         pppAuth == other.pppAuth &&
         mppeMode == other.mppeMode &&
         lcpExtensions == other.lcpExtensions &&
@@ -1515,6 +1656,10 @@ class Profile {
     server,
     user,
     protocol,
+    effectiveIpsecAuth,
+    effectiveVerifyServerCert,
+    effectiveClientCertSummary,
+    effectiveCaCertSummary,
     pppAuth,
     mppeMode,
     lcpExtensions,

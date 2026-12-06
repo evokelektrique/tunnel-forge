@@ -14,6 +14,9 @@ object VpnContract {
     const val OPEN_BATTERY_OPTIMIZATION_SETTINGS = "openBatteryOptimizationSettings"
     const val OPEN_MANUFACTURER_BACKGROUND_SETTINGS = "openManufacturerBackgroundSettings"
     const val CHECK_PROXY_PORT_AVAILABLE = "checkProxyPortAvailable"
+    const val PARSE_PKCS12 = "parsePkcs12"
+    const val PARSE_X509_CERT = "parseX509Cert"
+    const val PARSE_PRIVATE_KEY = "parsePrivateKey"
 
     /** Correlation id for one connect attempt (Flutter -> Android). */
     const val ARG_ATTEMPT_ID = "attemptId"
@@ -30,6 +33,18 @@ object VpnContract {
     const val ARG_USER = "user"
     const val ARG_PASSWORD = "password"
     const val ARG_PSK = "psk"
+    const val ARG_IPSEC_AUTH = "ipsecAuth"
+    const val ARG_VERIFY_SERVER_CERT = "verifyServerCert"
+    const val ARG_CLIENT_CERT_PEM = "clientCertPem"
+    const val ARG_CLIENT_KEY_PEM = "clientKeyPem"
+    const val ARG_CA_CERT_PEM = "caCertPem"
+    const val ARG_CERT_BYTES = "bytes"
+    const val ARG_CERT_PASSWORD = "password"
+    const val ARG_CERT_PEM = "certPem"
+    const val ARG_KEY_PEM = "keyPem"
+    const val ARG_CLIENT_CERT_SUMMARY = "clientCertSummary"
+    const val ARG_CA_CERT_SUMMARY = "caCertSummary"
+    const val ARG_CERT_SUMMARY = "summary"
     const val ARG_PROTOCOL = "protocol"
     const val ARG_PPP_AUTH = "pppAuth"
     const val ARG_MPPE = "mppe"
@@ -71,6 +86,24 @@ object VpnContract {
     const val PROTOCOL_PPTP = "pptp"
     const val L2TPV3_MODE_UDP1701 = "udp1701"
     const val L2TPV3_MODE_IP115 = "ip115"
+    const val IPSEC_AUTH_NONE = "none"
+    const val IPSEC_AUTH_PSK = "psk"
+    const val IPSEC_AUTH_CERT = "cert"
+
+    fun normalizeIpsecAuth(raw: String?, fallbackPsk: String = ""): String =
+        when (raw?.trim()?.lowercase()) {
+            IPSEC_AUTH_NONE -> IPSEC_AUTH_NONE
+            IPSEC_AUTH_PSK -> IPSEC_AUTH_PSK
+            IPSEC_AUTH_CERT -> IPSEC_AUTH_CERT
+            else -> if (fallbackPsk.isNotEmpty()) IPSEC_AUTH_PSK else IPSEC_AUTH_NONE
+        }
+
+    fun ipsecAuthCode(ipsecAuth: String): Int =
+        when (ipsecAuth.trim().lowercase()) {
+            IPSEC_AUTH_PSK -> VpnBridge.IPSEC_AUTH_PSK
+            IPSEC_AUTH_CERT -> VpnBridge.IPSEC_AUTH_CERT
+            else -> VpnBridge.IPSEC_AUTH_NONE
+        }
 
     fun normalizeProtocol(raw: String?): String =
         when (raw?.trim()?.lowercase()) {

@@ -1253,5 +1253,99 @@ void main() {
       await store.saveAutoUpdateCheckEnabled(false);
       expect(await store.loadAutoUpdateCheckEnabled(), isFalse);
     });
+
+    test(
+      'migrates legacy profiles without ipsecAuth based on stored PSK and persists certificate secrets',
+      () async {
+        final legacyJson = jsonEncode([
+          {
+            'id': 'legacy-psk',
+            'displayName': 'With PSK',
+            'server': 'psk.example.com',
+            'user': 'u1',
+            'protocol': 'l2tp',
+            'dnsAutomatic': true,
+            'dns1Host': '',
+            'dns1Protocol': 'dnsOverUdp',
+            'dns2Host': '',
+            'dns2Protocol': 'dnsOverUdp',
+          },
+          {
+            'id': 'legacy-none',
+            'displayName': 'No PSK',
+            'server': 'none.example.com',
+            'user': 'u2',
+            'protocol': 'l2tp',
+            'dnsAutomatic': true,
+            'dns1Host': '',
+            'dns1Protocol': 'dnsOverUdp',
+            'dns2Host': '',
+            'dns2Protocol': 'dnsOverUdp',
+          },
+        ]);
+        SharedPreferences.setMockInitialValues({
+          ProfileStore.prefsKeyProfilesJson: legacyJson,
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final secrets = MemorySecretStore({
+          ProfileStore.passwordKey('legacy-psk'): 'pw1',
+          ProfileStore.pskKey('legacy-psk'): 'my-secret-psk',
+          ProfileStore.passwordKey('legacy-none'): 'pw2',
+          ProfileStore.pskKey('legacy-none'): '',
+        });
+        final store = ProfileStore(
+          prefsOverride: prefs,
+          secretsOverride: secrets,
+        );
+
+        final migrated = await store.loadProfiles();
+        expect(migrated, hasLength(2));
+        expect(migrated[0].ipsecAuth, IpsecAuthMethod.psk);
+        expect(migrated[1].ipsecAuth, IpsecAuthMethod.none);
+        // Persisted JSON now contains explicit ipsecAuth values.
+        final persistedRaw = prefs.getString(
+          ProfileStore.prefsKeyProfilesJson,
+        )!;
+        expect(persistedRaw, contains('"ipsecAuth":"psk"'));
+        expect(persistedRaw, contains('"ipsecAuth":"none"'));
+
+        // Certificate profile stores and cleans up cert secrets cleanly.
+        const certProfile = Profile(
+          id: 'cert-1',
+          displayName: 'Cert VPN',
+          server: 'cert.example.com',
+          user: 'alice',
+          ipsecAuth: IpsecAuthMethod.certificate,
+          verifyServerCert: false,
+          clientCertSummary: 'alice • 2030-01-01',
+          caCertSummary: 'Private CA • 2035-01-01',
+        );
+        await store.upsertProfile(
+          certProfile,
+          password: 'pw3',
+          psk: 'ignored',
+          clientCert:
+              '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+          clientKey:
+              '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+          caCert: '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+        );
+        final row = await store.loadProfileWithSecrets('cert-1');
+        expect(row, isNotNull);
+        expect(row!.secretsMissing, isFalse);
+        expect(row.psk, isEmpty);
+        expect(row.clientCert, contains('CERT'));
+        expect(row.clientKey, contains('KEY'));
+        expect(row.caCert, contains('CA'));
+
+        await store.deleteProfile('cert-1');
+        expect(
+          await secrets.read(ProfileStore.clientCertKey('cert-1')),
+          isNull,
+        );
+        expect(await secrets.read(ProfileStore.clientKeyKey('cert-1')), isNull);
+        expect(await secrets.read(ProfileStore.caCertKey('cert-1')), isNull);
+      },
+    );
   });
 }

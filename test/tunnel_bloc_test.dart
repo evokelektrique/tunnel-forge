@@ -1044,6 +1044,101 @@ void main() {
       expect(req.proxySettings.authPassword, 'secret');
     },
   );
+
+  test(
+    'blocks connect when PSK or certificate credentials are missing and forwards valid cert config',
+    () async {
+      final repo = _CountingTunnelRepository();
+      final logs = _FakeLogsRepository();
+      final bloc = TunnelBloc(repo, logs);
+      addTearDown(bloc.close);
+
+      bloc.add(
+        const TunnelConnectRequested(
+          TunnelConnectRequest(
+            activeProfileId: 'p-psk',
+            profileName: 'Missing PSK',
+            server: 'vpn.example',
+            user: 'alice',
+            password: 'pw',
+            psk: '',
+            ipsecAuth: IpsecAuthMethod.psk,
+            dnsAutomatic: true,
+            dnsServers: [],
+            connectionMode: ConnectionMode.vpnTunnel,
+            splitTunnelSettings: SplitTunnelSettings(),
+            proxySettings: ProxySettings(),
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(repo.connectCalls, 0);
+      expect(
+        bloc.state.message?.text,
+        AppL10n.current.connectBlockedMissingPsk,
+      );
+
+      bloc.add(
+        const TunnelConnectRequested(
+          TunnelConnectRequest(
+            activeProfileId: 'p-cert-missing',
+            profileName: 'Missing Cert',
+            server: 'vpn.example',
+            user: 'alice',
+            password: 'pw',
+            psk: '',
+            ipsecAuth: IpsecAuthMethod.certificate,
+            dnsAutomatic: true,
+            dnsServers: [],
+            connectionMode: ConnectionMode.vpnTunnel,
+            splitTunnelSettings: SplitTunnelSettings(),
+            proxySettings: ProxySettings(),
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(repo.connectCalls, 0);
+      expect(
+        bloc.state.message?.text,
+        AppL10n.current.connectBlockedMissingCert,
+      );
+
+      bloc.add(
+        const TunnelConnectRequested(
+          TunnelConnectRequest(
+            activeProfileId: 'p-cert-ok',
+            profileName: 'Cert OK',
+            server: 'vpn.example',
+            user: 'alice',
+            password: 'pw',
+            psk: 'ignored-psk',
+            ipsecAuth: IpsecAuthMethod.certificate,
+            verifyServerCert: false,
+            clientCert:
+                '-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----',
+            clientKey:
+                '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
+            caCert:
+                '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+            dnsAutomatic: true,
+            dnsServers: [],
+            connectionMode: ConnectionMode.vpnTunnel,
+            splitTunnelSettings: SplitTunnelSettings(),
+            proxySettings: ProxySettings(),
+          ),
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(repo.connectCalls, 1);
+      final req = repo.lastRequest!;
+      expect(req.effectiveIpsecAuth, IpsecAuthMethod.certificate);
+      expect(req.verifyServerCert, isFalse);
+      expect(req.psk, isEmpty);
+      expect(req.clientCert, contains('BEGIN CERTIFICATE'));
+      expect(req.clientKey, contains('BEGIN PRIVATE KEY'));
+      expect(req.caCert, contains('CA'));
+    },
+  );
 }
 
 class _RaceTunnelRepository extends _FakeTunnelRepository {

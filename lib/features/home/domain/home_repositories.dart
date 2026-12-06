@@ -19,6 +19,9 @@ abstract class ProfilesRepository {
     Profile profile, {
     required String password,
     required String psk,
+    String clientCert = '',
+    String clientKey = '',
+    String caCert = '',
     bool selectAsLastProfile = true,
   });
   Future<Profile> saveImportedProfile(
@@ -40,8 +43,8 @@ abstract class ProfilesRepository {
     String? subscriptionId,
     bool filterBySubscription = false,
   });
-  Future<void> copyProfileShareLink(String id);
-  Future<void> copyProfileShareLinks(List<String> ids);
+  Future<bool> copyProfileShareLink(String id);
+  Future<bool> copyProfileShareLinks(List<String> ids);
   Future<void> exportProfileFile(String id);
   Future<void> exportProfileFiles(List<String> ids, {bool combined = false});
   Future<void> checkSecureStorageUpgrade();

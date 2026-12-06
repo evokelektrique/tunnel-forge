@@ -311,6 +311,21 @@ class TunnelReconnectPolicyTest {
     }
 
     @Test
+    fun certExitCodesAreTerminalAndMapToDisconnectNotifications() {
+        assertTrue(TunnelReconnectPolicy.isTerminalFailure(VpnBridge.EXIT_CERT_VERIFY_FAILED, null))
+        assertTrue(TunnelReconnectPolicy.isTerminalFailure(VpnBridge.EXIT_CERT_INVALID, null))
+
+        assertEquals(
+            TunnelDisconnectNotification.LocalizedReasonSpec(R.string.tunnel_reason_engine_23),
+            TunnelDisconnectNotification.resolveReasonSpec(failure = null, exitCode = VpnBridge.EXIT_CERT_VERIFY_FAILED),
+        )
+        assertEquals(
+            TunnelDisconnectNotification.LocalizedReasonSpec(R.string.tunnel_reason_engine_24),
+            TunnelDisconnectNotification.resolveReasonSpec(failure = null, exitCode = VpnBridge.EXIT_CERT_INVALID),
+        )
+    }
+
+    @Test
     fun networkLinkSnapshotHandles464XlatStackedInterface() {
         val xlat =
             NetworkLinkSnapshot(

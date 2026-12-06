@@ -1171,5 +1171,67 @@
   "checkConnectivityAction": "Check connectivity",
   "checkIpAction": "Check IP address",
   "dismissNotification": "Dismiss notification",
-  "loading": "Loading"
+  "loading": "Loading",
+  "ipsecAuthentication": "IPsec authentication",
+  "ipsecAuthNone": "None",
+  "ipsecAuthPsk": "Pre-shared key",
+  "ipsecAuthCertificate": "Certificate",
+  "ipsecAuthNoneHelp": "Send L2TP traffic without IPsec encryption.",
+  "ipsecAuthPskHelp": "Authenticate IPsec with a pre-shared key (PSK).",
+  "ipsecAuthCertificateHelp": "Authenticate IPsec with an X.509 RSA client certificate and private key.",
+  "ipsecPskRequired": "Enter a pre-shared key",
+  "ipsecClientCertRequired": "Import a client certificate and private key",
+  "ipsecClientKeyRequired": "Import the matching RSA private key",
+  "importPkcs12Bundle": "Import .p12 / .pfx bundle",
+  "importPkcs12BundleHelp": "Extracts client certificate, private key, and CA if bundled.",
+  "clientCertificateTitle": "Client certificate & key",
+  "clientCertificateNotImported": "No client certificate imported",
+  "clientCertificateImportedFallback": "X.509 certificate imported",
+  "clientKeyPresent": "RSA private key imported",
+  "clientKeyMissing": "Private key required",
+  "importClientCert": "Import cert",
+  "importPrivateKey": "Import key",
+  "clearAction": "Clear",
+  "caCertificateTitle": "CA certificate (optional)",
+  "caCertificateSystemFallback": "Using Android system & user CA store",
+  "caCertificateImportedFallback": "Custom CA certificate imported",
+  "importCaCert": "Import CA",
+  "verifyServerCertTitle": "Verify server certificate name and usage",
+  "verifyServerCertHelp": "Check that the server's certificate matches the server address and allows IPsec/server authentication (RFC 4945).",
+  "certPassphraseTitle": "Certificate passphrase",
+  "certPassphraseBody": "Enter the passphrase to unlock this certificate or private key.",
+  "certPassphraseLabel": "Passphrase",
+  "certImportUnlock": "Unlock",
+  "certImportWrongPassword": "Incorrect passphrase. Try again.",
+  "certImportNoRsaKey": "Only RSA certificates and private keys are supported for IKEv1 IPsec.",
+  "certImportKeyMismatch": "The private key does not match the client certificate.",
+  "certImportInvalidFormat": "Could not read certificate or key file. Check the file format.",
+  "certImportSuccess": "Certificate imported",
+  "certKeyImportSuccess": "Private key imported",
+  "caCertImportSuccess": "CA certificate imported",
+  "shareLinkCopiedCertOmitted": "Share link copied. Certificates are omitted from tf:// links; export a .tfp file to include them.",
+  "shareLinksCopiedCertOmittedCount": "{count, plural, =1{1 share link copied} other{{count} share links copied}}. Certificates are omitted from tf:// links; export a .tfp file to include them.",
+  "@shareLinksCopiedCertOmittedCount": {
+    "placeholders": {
+      "count": {
+        "type": "int"
+      }
+    }
+  },
+  "profileTransferUnsupportedIpsecAuth": "Unsupported IPsec authentication mode: {ipsecAuth}",
+  "@profileTransferUnsupportedIpsecAuth": {
+    "placeholders": {
+      "ipsecAuth": {
+        "type": "String"
+      }
+    }
+  },
+  "profileTransferPskRequired": "IPsec pre-shared key is required when IPsec authentication is set to PSK",
+  "profileTransferClientCertRequired": "Client certificate and RSA private key are required when IPsec authentication is set to Certificate",
+  "tunnelFailureEngine23Title": "Server certificate verification failed",
+  "tunnelFailureEngine23Explanation": "The VPN server's certificate failed verification (untrusted CA, expired certificate, mismatched hostname/IP, or invalid key usage). Import the server's CA certificate or check the server address.",
+  "tunnelFailureEngine24Title": "Invalid client certificate or key",
+  "tunnelFailureEngine24Explanation": "The saved client certificate or RSA private key is missing, corrupted, or mismatched. Re-import the certificate in this profile's Security settings.",
+  "connectBlockedMissingPsk": "Enter an IPsec pre-shared key in this profile before connecting.",
+  "connectBlockedMissingCert": "Import a client certificate and RSA private key in this profile before connecting."
 }

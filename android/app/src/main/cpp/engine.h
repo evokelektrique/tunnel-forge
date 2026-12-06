@@ -42,6 +42,11 @@
 #define TUNNEL_PPP_POLICY_ON 1
 #define TUNNEL_PPP_POLICY_OFF 2
 
+/** IPsec Phase 1 authentication method passed from Kotlin/JNI. */
+#define TUNNEL_IPSEC_AUTH_NONE 0
+#define TUNNEL_IPSEC_AUTH_PSK 1
+#define TUNNEL_IPSEC_AUTH_CERT 2
+
 /** RFC 3948 four-byte prefix value before ISAKMP on UDP 4500 (zero = non-ESP / IKE). */
 #define ESP_UDP_NON_ESP_MARKER 0u
 
@@ -69,6 +74,8 @@
 #define TUNNEL_EXIT_IPV6_NATT_REQUIRED 20
 #define TUNNEL_EXIT_PPTP_IPV6_UNSUPPORTED 21
 #define TUNNEL_EXIT_IPV6_MTU_TOO_SMALL 22
+#define TUNNEL_EXIT_CERT_VERIFY_FAILED 23
+#define TUNNEL_EXIT_CERT_INVALID 24
 
 /** Structured failure namespaces for tunnel_set_failure(). */
 #define TUNNEL_FAILURE_MSCHAP 1
@@ -86,6 +93,8 @@ void engine_set_socket_protection_enabled(int enabled);
 void engine_set_pptp_runtime_config(const char *helper_path, const char *bind_iface);
 void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, const char *bind_iface_v6,
                                     int use_root, int v3_ip_encap);
+void engine_set_ipsec_cert_config(int auth_mode, const char *client_cert_pem, const char *client_key_pem,
+                                  const char *ca_cert_pem, int has_custom_ca, int verify_server_cert);
 int engine_probe_root_access(int timeout_ms);
 
 int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,

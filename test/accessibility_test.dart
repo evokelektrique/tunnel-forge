@@ -689,6 +689,72 @@ void main() {
     });
 
     testWidgets(
+      'ProfileEditorSheet certificate auth UI meets guidelines at 2.0x scale and RTL',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          final store = ProfileStore(secretsOverride: MemorySecretStore());
+          await store.upsertProfile(
+            const Profile(
+              id: 'p-cert',
+              displayName: 'Cert VPN',
+              server: 'vpn.cert.example',
+              user: 'alice',
+              ipsecAuth: IpsecAuthMethod.certificate,
+              verifyServerCert: true,
+              clientCertSummary: 'alice • 2030-01-01',
+              caCertSummary: 'Private Root CA • 2035-01-01',
+            ),
+            password: 'pw',
+            psk: '',
+            clientCert:
+                '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+            clientKey:
+                '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+            caCert:
+                '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+          );
+          for (final config in [
+            (locale: const Locale('en'), theme: appTheme(Brightness.light)),
+            (locale: const Locale('fa'), theme: appTheme(Brightness.dark)),
+            (
+              locale: const Locale('en'),
+              theme: appTheme(Brightness.dark, highContrast: true),
+            ),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                locale: config.locale,
+                theme: config.theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: Scaffold(
+                  body: ProfileEditorSheet(profileId: 'p-cert', store: store),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(
+              find.byKey(const Key('profile_editor_tab_security')),
+            );
+            await tester.pumpAndSettle();
+            expect(tester.takeException(), isNull);
+            expect(
+              find.byKey(const Key('import_pkcs12_button')),
+              findsOneWidget,
+            );
+            expect(find.byKey(const Key('client_cert_card')), findsOneWidget);
+            expect(find.byKey(const Key('ca_cert_card')), findsOneWidget);
+            expect(
+              find.byKey(const Key('verify_server_cert_switch')),
+              findsOneWidget,
+            );
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
+    testWidgets(
       'SubscriptionEditorView and AppUpdateDialog meet guidelines at 2.0x text scale',
       (tester) async {
         await _withSemantics(tester, () async {

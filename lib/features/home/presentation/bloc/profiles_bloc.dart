@@ -849,16 +849,19 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
     if (ids.isEmpty) return;
     final t = AppL10n.current;
     try {
-      await _profilesRepository.copyProfileShareLinks(ids);
-      _log(LogLevel.debug, 'Copied share links count=${ids.length}');
-      final count = ids.length;
-      emit(
-        state.copyWith(
-          message: _nextMessage(
-            count == 1 ? t.shareLinkCopied : t.shareLinksCopiedCount(count),
-          ),
-        ),
+      final omittedCertificates = await _profilesRepository
+          .copyProfileShareLinks(ids);
+      _log(
+        LogLevel.debug,
+        'Copied share links count=${ids.length}${omittedCertificates ? ' omittedCertificates=true' : ''}',
       );
+      final count = ids.length;
+      final message = omittedCertificates
+          ? (count == 1
+                ? t.shareLinkCopiedCertOmitted
+                : t.shareLinksCopiedCertOmittedCount(count))
+          : (count == 1 ? t.shareLinkCopied : t.shareLinksCopiedCount(count));
+      emit(state.copyWith(message: _nextMessage(message)));
     } on ProfileRepositoryException catch (error) {
       _log(
         LogLevel.warning,
@@ -994,6 +997,9 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
               profile: profile,
               password: currentActiveRow.password,
               psk: currentActiveRow.psk,
+              clientCert: currentActiveRow.clientCert,
+              clientKey: currentActiveRow.clientKey,
+              caCert: currentActiveRow.caCert,
               secretsMissing: currentActiveRow.secretsMissing,
             );
             break;

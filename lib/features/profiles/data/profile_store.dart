@@ -231,11 +231,20 @@ class ProfileStore {
       'tunnel_forge/profile/$profileId/password';
   static String pskKey(String profileId) =>
       'tunnel_forge/profile/$profileId/psk';
+  static String clientCertKey(String profileId) =>
+      'tunnel_forge/profile/$profileId/client_cert';
+  static String clientKeyKey(String profileId) =>
+      'tunnel_forge/profile/$profileId/client_key';
+  static String caCertKey(String profileId) =>
+      'tunnel_forge/profile/$profileId/ca_cert';
   static String subscriptionUrlKey(String subscriptionId) =>
       'tunnel_forge/subscription/$subscriptionId/url';
 
   String _passwordKey(String profileId) => passwordKey(profileId);
   String _pskKey(String profileId) => pskKey(profileId);
+  String _clientCertKey(String profileId) => clientCertKey(profileId);
+  String _clientKeyKey(String profileId) => clientKeyKey(profileId);
+  String _caCertKey(String profileId) => caCertKey(profileId);
 
   Future<SharedPreferences> _prefs() async =>
       _prefsOverride ?? SharedPreferences.getInstance();
@@ -331,7 +340,32 @@ class ProfileStore {
           _onLog?.call(LogLevel.error, 'Dropped profile row index=$i $detail');
         }
       }
-      return normalizeProfiles(out);
+      var migratedAny = false;
+      for (var i = 0; i < out.length; i++) {
+        final row = out[i];
+        if (!row.legacyIpsecAuthUnset || row.protocol.isPptp) continue;
+        try {
+          final storedPsk = await _secrets.read(_pskKey(row.id));
+          final migratedAuth = (storedPsk != null && storedPsk.isNotEmpty)
+              ? IpsecAuthMethod.psk
+              : IpsecAuthMethod.none;
+          out[i] = row.copyWith(
+            ipsecAuth: migratedAuth,
+            legacyIpsecAuthUnset: false,
+          );
+          migratedAny = true;
+        } catch (e) {
+          _onLog?.call(
+            LogLevel.warning,
+            'Legacy ipsecAuth migration deferred profile=${row.id} error=${e.runtimeType}',
+          );
+        }
+      }
+      final normalized = normalizeProfiles(out);
+      if (migratedAny) {
+        await _saveProfileList(normalized);
+      }
+      return normalized;
     } catch (e) {
       await _backupProfilesJsonIfAbsent(p, raw);
       _onLog?.call(
@@ -571,29 +605,79 @@ class ProfileStore {
     );
   }
 
+  Future<void> _writeProfileSecrets(
+    Profile profile, {
+    required String password,
+    required String psk,
+    required String clientCert,
+    required String clientKey,
+    required String caCert,
+  }) async {
+    final effectiveAuth = profile.effectiveIpsecAuth;
+    await _secrets.write(_passwordKey(profile.id), password);
+    await _secrets.write(
+      _pskKey(profile.id),
+      effectiveAuth == IpsecAuthMethod.psk ? psk : '',
+    );
+    if (effectiveAuth == IpsecAuthMethod.certificate) {
+      await _secrets.write(_clientCertKey(profile.id), clientCert);
+      await _secrets.write(_clientKeyKey(profile.id), clientKey);
+      if (caCert.isNotEmpty) {
+        await _secrets.write(_caCertKey(profile.id), caCert);
+      } else {
+        await _secrets.delete(_caCertKey(profile.id));
+      }
+    } else {
+      await _secrets.delete(_clientCertKey(profile.id));
+      await _secrets.delete(_clientKeyKey(profile.id));
+      await _secrets.delete(_caCertKey(profile.id));
+    }
+  }
+
+  Future<void> _deleteProfileSecrets(String id) async {
+    await _secrets.delete(_passwordKey(id));
+    await _secrets.delete(_pskKey(id));
+    await _secrets.delete(_clientCertKey(id));
+    await _secrets.delete(_clientKeyKey(id));
+    await _secrets.delete(_caCertKey(id));
+  }
+
   Future<void> upsertProfile(
     Profile profile, {
     required String password,
     required String psk,
+    String clientCert = '',
+    String clientKey = '',
+    String caCert = '',
     bool selectAsLastProfile = true,
   }) {
     return _runSerialized(() async {
+      final normalizedProfile = profile.copyWith(
+        ipsecAuth: profile.effectiveIpsecAuth,
+        verifyServerCert: profile.effectiveVerifyServerCert,
+        clientCertSummary: profile.effectiveClientCertSummary,
+        caCertSummary: profile.effectiveCaCertSummary,
+        legacyIpsecAuthUnset: false,
+      );
       final list = await loadProfiles();
-      final idx = list.indexWhere((e) => e.id == profile.id);
+      final idx = list.indexWhere((e) => e.id == normalizedProfile.id);
       if (idx >= 0) {
-        list[idx] = profile;
+        list[idx] = normalizedProfile;
       } else {
-        list.add(profile);
+        list.add(normalizedProfile);
       }
       // Write secrets before the profile list so a failed secret write never leaves a secretless profile.
-      await _secrets.write(_passwordKey(profile.id), password);
-      await _secrets.write(
-        _pskKey(profile.id),
-        profile.protocol.isPptp ? '' : psk,
+      await _writeProfileSecrets(
+        normalizedProfile,
+        password: password,
+        psk: psk,
+        clientCert: clientCert,
+        clientKey: clientKey,
+        caCert: caCert,
       );
       await _saveProfileList(list);
       if (selectAsLastProfile) {
-        await setLastProfileId(profile.id);
+        await setLastProfileId(normalizedProfile.id);
       }
     });
   }
@@ -691,10 +775,13 @@ class ProfileStore {
           fallbackDisplayName: fallbackName,
         );
         usedNames.add(profile.displayName.trim().toLowerCase());
-        await _secrets.write(_passwordKey(profile.id), envelope.password);
-        await _secrets.write(
-          _pskKey(profile.id),
-          profile.protocol.isPptp ? '' : envelope.psk,
+        await _writeProfileSecrets(
+          profile,
+          password: envelope.password,
+          psk: envelope.psk,
+          clientCert: envelope.clientCert,
+          clientKey: envelope.clientKey,
+          caCert: envelope.caCert,
         );
         list.add(profile);
         imported.add(profile);
@@ -717,8 +804,7 @@ class ProfileStore {
       list.removeWhere((e) => idSet.contains(e.id));
       await _saveProfileList(list);
       for (final id in idSet) {
-        await _secrets.delete(_passwordKey(id));
-        await _secrets.delete(_pskKey(id));
+        await _deleteProfileSecrets(id);
       }
       final last = await loadLastProfileId();
       if (last != null && idSet.contains(last)) await setLastProfileId(null);
@@ -754,7 +840,33 @@ class ProfileStore {
     }
   }
 
-  Future<({Profile profile, String password, String psk, bool secretsMissing})?>
+  Future<String?> _readOptionalSecret(
+    String key,
+    String id,
+    String label,
+  ) async {
+    try {
+      return await _secrets.read(key);
+    } catch (e) {
+      _onLog?.call(
+        LogLevel.error,
+        'Secret read failed profile=$id field=$label error=${e.runtimeType}',
+      );
+      return null;
+    }
+  }
+
+  Future<
+    ({
+      Profile profile,
+      String password,
+      String psk,
+      String clientCert,
+      String clientKey,
+      String caCert,
+      bool secretsMissing,
+    })?
+  >
   loadProfileWithSecrets(String id) async {
     final list = await loadProfiles();
     Profile? profile;
@@ -766,12 +878,41 @@ class ProfileStore {
     }
     if (profile == null) return null;
     final passwordRaw = await _readSecret(_passwordKey(id), id, 'password');
-    if (profile.protocol.isPptp) {
+    final effectiveAuth = profile.effectiveIpsecAuth;
+    if (effectiveAuth == IpsecAuthMethod.none) {
       return (
         profile: profile,
         password: passwordRaw ?? '',
         psk: '',
+        clientCert: '',
+        clientKey: '',
+        caCert: '',
         secretsMissing: passwordRaw == null,
+      );
+    }
+    if (effectiveAuth == IpsecAuthMethod.certificate) {
+      final clientCertRaw = await _readSecret(
+        _clientCertKey(id),
+        id,
+        'clientCert',
+      );
+      final clientKeyRaw = await _readSecret(
+        _clientKeyKey(id),
+        id,
+        'clientKey',
+      );
+      final caCertRaw = await _readOptionalSecret(_caCertKey(id), id, 'caCert');
+      return (
+        profile: profile,
+        password: passwordRaw ?? '',
+        psk: '',
+        clientCert: clientCertRaw ?? '',
+        clientKey: clientKeyRaw ?? '',
+        caCert: caCertRaw ?? '',
+        secretsMissing:
+            passwordRaw == null ||
+            clientCertRaw == null ||
+            clientKeyRaw == null,
       );
     }
     final pskRaw = await _readSecret(_pskKey(id), id, 'psk');
@@ -779,6 +920,9 @@ class ProfileStore {
       profile: profile,
       password: passwordRaw ?? '',
       psk: pskRaw ?? '',
+      clientCert: '',
+      clientKey: '',
+      caCert: '',
       secretsMissing: passwordRaw == null || pskRaw == null,
     );
   }
@@ -796,6 +940,10 @@ class ProfileStore {
             Profile.normalizeServer(b.server).toLowerCase() &&
         a.user == b.user &&
         a.protocol == b.protocol &&
+        a.effectiveIpsecAuth == b.effectiveIpsecAuth &&
+        a.effectiveVerifyServerCert == b.effectiveVerifyServerCert &&
+        a.effectiveClientCertSummary == b.effectiveClientCertSummary &&
+        a.effectiveCaCertSummary == b.effectiveCaCertSummary &&
         a.pppAuth == b.pppAuth &&
         a.mppeMode == b.mppeMode &&
         a.lcpExtensions == b.lcpExtensions &&
@@ -979,37 +1127,67 @@ class ProfileStore {
         final matched = (queue != null && queue.isNotEmpty)
             ? queue.removeFirst()
             : null;
-        final desiredPsk = envelope.protocol.isPptp ? '' : envelope.psk;
+        final desiredAuth = envelope.effectiveIpsecAuth;
+        final desiredPsk = desiredAuth == IpsecAuthMethod.psk
+            ? envelope.psk
+            : '';
 
         if (matched != null) {
           final fallbackName = envelope.displayName.trim().isEmpty
               ? matched.displayName
               : null;
-          final candidate = envelope.toProfile(
+          final rawCandidate = envelope.toProfile(
             matched.id,
             fallbackDisplayName: fallbackName,
             subscriptionId: subscription.id,
             favorite: matched.favorite,
           );
+          final preserveLocalCerts =
+              desiredAuth == IpsecAuthMethod.certificate &&
+              matched.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+              envelope.clientCert.isEmpty &&
+              envelope.clientKey.isEmpty;
+          final candidate = preserveLocalCerts
+              ? rawCandidate.copyWith(
+                  clientCertSummary: matched.effectiveClientCertSummary,
+                  caCertSummary: matched.effectiveCaCertSummary,
+                )
+              : rawCandidate;
           usedNames.add(candidate.displayName.trim().toLowerCase());
           final existingPassword = await _readSecret(
             _passwordKey(matched.id),
             matched.id,
             'password',
           );
-          final existingPsk = matched.protocol.isPptp
+          final existingPsk = matched.effectiveIpsecAuth != IpsecAuthMethod.psk
               ? ''
               : await _readSecret(_pskKey(matched.id), matched.id, 'psk');
           final passwordChanged =
               existingPassword == null || existingPassword != envelope.password;
           final pskChanged =
-              !candidate.protocol.isPptp &&
+              desiredAuth == IpsecAuthMethod.psk &&
               (existingPsk == null || existingPsk != desiredPsk);
-          final secretsChanged = passwordChanged || pskChanged;
+          final certAuthTransition =
+              matched.effectiveIpsecAuth != desiredAuth ||
+              (desiredAuth == IpsecAuthMethod.certificate &&
+                  !preserveLocalCerts);
+          final secretsChanged =
+              passwordChanged || pskChanged || certAuthTransition;
           final fieldsChanged = !_sameProfileFields(matched, candidate);
           if (secretsChanged) {
-            await _secrets.write(_passwordKey(matched.id), envelope.password);
-            await _secrets.write(_pskKey(matched.id), desiredPsk);
+            if (preserveLocalCerts) {
+              await _secrets.write(_passwordKey(matched.id), envelope.password);
+              await _secrets.write(_pskKey(matched.id), '');
+            } else {
+              await _writeProfileSecrets(
+                candidate,
+                password: envelope.password,
+                psk: desiredPsk,
+                clientCert: envelope.clientCert,
+                clientKey: envelope.clientKey,
+                caCert: envelope.caCert,
+              );
+            }
           }
           if (fieldsChanged || secretsChanged) {
             final changedFields = <String>[
@@ -1039,8 +1217,14 @@ class ProfileStore {
           );
           usedNames.add(newProfile.displayName.trim().toLowerCase());
           // Write secrets before saving profile list so a failed keystore write never leaves a secretless profile.
-          await _secrets.write(_passwordKey(newProfile.id), envelope.password);
-          await _secrets.write(_pskKey(newProfile.id), desiredPsk);
+          await _writeProfileSecrets(
+            newProfile,
+            password: envelope.password,
+            psk: desiredPsk,
+            clientCert: envelope.clientCert,
+            clientKey: envelope.clientKey,
+            caCert: envelope.caCert,
+          );
           _onLog?.call(
             LogLevel.debug,
             'Subscription profile added sub=${subscription.id} '
@@ -1065,8 +1249,7 @@ class ProfileStore {
 
       await _saveProfileList(<Profile>[...otherProfiles, ...nextSubProfiles]);
       for (final id in removedIds) {
-        await _secrets.delete(_passwordKey(id));
-        await _secrets.delete(_pskKey(id));
+        await _deleteProfileSecrets(id);
       }
       if (removedIds.isNotEmpty) {
         _onLog?.call(
@@ -1128,8 +1311,7 @@ class ProfileStore {
       await _saveProfileList(profiles);
 
       for (final id in removedIds) {
-        await _secrets.delete(_passwordKey(id));
-        await _secrets.delete(_pskKey(id));
+        await _deleteProfileSecrets(id);
       }
       final lastId = await loadLastProfileId();
       if (lastId != null && removedIds.contains(lastId)) {

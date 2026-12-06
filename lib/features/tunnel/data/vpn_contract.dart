@@ -19,6 +19,9 @@ abstract final class VpnContract {
   static const String openManufacturerBackgroundSettings =
       'openManufacturerBackgroundSettings';
   static const String checkProxyPortAvailable = 'checkProxyPortAvailable';
+  static const String parsePkcs12 = 'parsePkcs12';
+  static const String parseX509Cert = 'parseX509Cert';
+  static const String parsePrivateKey = 'parsePrivateKey';
 
   /// Correlates one connect attempt across Dart UI, logs, and Android logcat.
   static const String argAttemptId = 'attemptId';
@@ -35,6 +38,18 @@ abstract final class VpnContract {
   static const String argUser = 'user';
   static const String argPassword = 'password';
   static const String argPsk = 'psk';
+  static const String argIpsecAuth = 'ipsecAuth';
+  static const String argVerifyServerCert = 'verifyServerCert';
+  static const String argClientCertPem = 'clientCertPem';
+  static const String argClientKeyPem = 'clientKeyPem';
+  static const String argCaCertPem = 'caCertPem';
+  static const String argCertBytes = 'bytes';
+  static const String argCertPassword = 'password';
+  static const String argCertPem = 'certPem';
+  static const String argKeyPem = 'keyPem';
+  static const String argClientCertSummary = 'clientCertSummary';
+  static const String argCaCertSummary = 'caCertSummary';
+  static const String argCertSummary = 'summary';
   static const String argProtocol = 'protocol';
   static const String argPppAuth = 'pppAuth';
   static const String argMppe = 'mppe';
@@ -79,6 +94,9 @@ abstract final class VpnContract {
   static const String protocolPptp = 'pptp';
   static const String l2tpv3ModeUdp1701 = 'udp1701';
   static const String l2tpv3ModeIp115 = 'ip115';
+  static const String ipsecAuthNone = 'none';
+  static const String ipsecAuthPsk = 'psk';
+  static const String ipsecAuthCert = 'cert';
   static const String pppAuthAuto = 'auto';
   static const String pppAuthMschapV2 = 'mschapv2';
   static const String pppAuthChapMd5 = 'chap-md5';
