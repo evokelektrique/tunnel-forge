@@ -134,7 +134,7 @@ void tunnel_engine_log(int prio, const char *tag, const char *fmt, ...) {
 }
 int main(void) {
   uint8_t sa[512];
-  size_t n = build_p1_sa(sa, sizeof(sa), 0);
+  size_t n = build_p1_sa_for_auth(sa, sizeof(sa), 0, IKE_AUTH_PSK);
   assert(n == 204u && sa[15] == 7);
   size_t off = 16;
   const unsigned groups[] = {14, 14, 14, 14, 14, 2, 2};
@@ -160,7 +160,7 @@ int main(void) {
   assert(off == n_rsa);
 
   uint8_t sa_compat[512];
-  size_t n_compat = build_p1_sa(sa_compat, sizeof(sa_compat), 1);
+  size_t n_compat = build_p1_sa_for_auth(sa_compat, sizeof(sa_compat), 1, IKE_AUTH_PSK);
   assert(n_compat == 288u && sa_compat[15] == 7);
   off = 16u;
   for (unsigned i = 0; i < 7; i++) {
@@ -204,12 +204,12 @@ int main(void) {
   uint8_t key[24] = {1}, iv[16] = {0}, plain[36] = {1}, encrypted[64], decoded[64], tail[16];
   plain[34] = 0x5e;
   size_t encrypted_len, decoded_len;
-  assert(isakmp_aes128_encrypt(key, iv, plain, sizeof(plain), encrypted, &encrypted_len) == 0);
+  assert(isakmp_aes_encrypt(key, 128, iv, plain, sizeof(plain), encrypted, sizeof(encrypted), &encrypted_len) == 0);
   memset(iv, 0, sizeof(iv));
-  assert(isakmp_aes128_decrypt(key, iv, encrypted, encrypted_len, decoded, sizeof(decoded), &decoded_len, tail) == 0);
+  assert(isakmp_aes_decrypt(key, 128, iv, encrypted, encrypted_len, decoded, sizeof(decoded), &decoded_len, tail) == 0);
   assert(decoded_len >= sizeof(plain) && memcmp(decoded, plain, sizeof(plain)) == 0);
   memset(iv, 0, sizeof(iv));
-  assert(isakmp_3des_encrypt(key, iv, plain, sizeof(plain), encrypted, &encrypted_len) == 0);
+  assert(isakmp_3des_encrypt_cap(key, iv, plain, sizeof(plain), encrypted, sizeof(encrypted), &encrypted_len) == 0);
   memset(iv, 0, sizeof(iv));
   assert(isakmp_3des_decrypt(key, iv, encrypted, encrypted_len, decoded, sizeof(decoded), &decoded_len, tail) == 0);
   assert(decoded_len >= sizeof(plain) && memcmp(decoded, plain, sizeof(plain)) == 0);
@@ -224,21 +224,25 @@ int main(void) {
                                   0x07, 0x03, 0x58, 0x45, 0x5c, 0x57, 0x28, 0xf2, 0x0e, 0x95, 0x45, 0x2f};
   uint8_t sa2[256];
   size_t sa2_len = 0;
-  int p1_aes = 0;
+  int p1_aes_bits = 0;
+  int p1_sha256 = 0;
   unsigned dh_group = 0;
-  assert(extract_mm2_p1_selection(yamaha_mm2, sizeof(yamaha_mm2), sa2, sizeof(sa2), &sa2_len, &p1_aes, &dh_group) == 0);
-  assert(sa2_len == 44 && p1_aes == 1 && dh_group == 14);
+  assert(extract_mm2_p1_selection_ex(yamaha_mm2, sizeof(yamaha_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
+                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
+  assert(sa2_len == 44 && p1_aes_bits == 128 && p1_sha256 == 0 && dh_group == 14);
 
   uint8_t std_mm2[72] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
                          0x18, 0x01, 0x10, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x48, 0x00, 0x00,
                          0x00, 0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x20, 0x01,
                          0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x04, 0x01, 0x00, 0x00, 0x80, 0x01, 0x00, 0x05,
                          0x80, 0x02, 0x00, 0x02, 0x80, 0x03, 0x00, 0x01, 0x80, 0x04, 0x00, 0x02};
-  assert(extract_mm2_p1_selection(std_mm2, sizeof(std_mm2), sa2, sizeof(sa2), &sa2_len, &p1_aes, &dh_group) == 0);
-  assert(sa2_len == 40 && p1_aes == 0 && dh_group == 2);
+  assert(extract_mm2_p1_selection_ex(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
+                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
+  assert(sa2_len == 40 && p1_aes_bits == 0 && p1_sha256 == 0 && dh_group == 2);
 
   std_mm2[48] = 0x99;
-  assert(extract_mm2_p1_selection(std_mm2, sizeof(std_mm2), sa2, sizeof(sa2), &sa2_len, &p1_aes, &dh_group) == -1);
+  assert(extract_mm2_p1_selection_ex(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
+                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == -1);
 
   /* MM2 with AES-256 + SHA-256 + RSA_SIG + MODP2048 + Cisco/MS fragmentation VID. */
   {
@@ -379,13 +383,15 @@ int main(void) {
   assert(p2_raw[48] == 0x80u && p2_raw[49] == 0x04u && p2_raw[51] == 0x02u);
   assert(p2_natt[48] == 0x80u && p2_natt[49] == 0x04u && p2_natt[51] == 0x04u);
 
-  /* 34-byte IPv6 natd_hash_ip differs from 22-byte IPv4 natd_hash_ip and is deterministic. */
-  uint8_t natd_v4[20], natd_v6_a[20], natd_v6_b[20];
+  /* 34-byte IPv6 natd_hash_ip_alg differs from 22-byte IPv4 natd_hash_ip_alg and is deterministic. */
+  uint8_t natd_v4[32], natd_v6_a[32], natd_v6_b[32];
+  size_t natd_v4_len = 0u, natd_v6_a_len = 0u, natd_v6_b_len = 0u;
   uint8_t rcookie[8] = {9, 10, 11, 12, 13, 14, 15, 16};
   uint8_t v6_addr[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
-  natd_hash_ip(icookie, rcookie, v6_addr, 4u, htons(500u), natd_v4);
-  natd_hash_ip(icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_a);
-  natd_hash_ip(icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_b);
+  natd_hash_ip_alg(0, icookie, rcookie, v6_addr, 4u, htons(500u), natd_v4, &natd_v4_len);
+  natd_hash_ip_alg(0, icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_a, &natd_v6_a_len);
+  natd_hash_ip_alg(0, icookie, rcookie, v6_addr, 16u, htons(500u), natd_v6_b, &natd_v6_b_len);
+  assert(natd_v4_len == 20u && natd_v6_a_len == 20u && natd_v6_b_len == 20u);
   assert(memcmp(natd_v6_a, natd_v6_b, 20u) == 0);
   assert(memcmp(natd_v4, natd_v6_a, 20u) != 0);
 
@@ -404,8 +410,8 @@ int main(void) {
   size_t dec_out_len = 0;
   uint8_t dec_iv_out[16];
   memset(dec_buf, 0xA5, sizeof(dec_buf));
-  assert(isakmp_aes128_decrypt(key, iv, oversized_ct, sizeof(oversized_ct), dec_buf, 256u, &dec_out_len, dec_iv_out) !=
-         0);
+  assert(isakmp_aes_decrypt(key, 128, iv, oversized_ct, sizeof(oversized_ct), dec_buf, 256u, &dec_out_len,
+                            dec_iv_out) != 0);
   assert(dec_buf[256] == 0xA5);
   memset(dec_buf, 0xA5, sizeof(dec_buf));
   assert(isakmp_3des_decrypt(key, iv, oversized_ct, 264u, dec_buf, 256u, &dec_out_len, dec_iv_out) != 0);
@@ -417,13 +423,13 @@ int main(void) {
   uint8_t skd[20] = {1, 2, 3, 4};
   uint8_t ni[16] = {5}, nr[16] = {6};
   uint8_t ip_us[16] = {192, 0, 2, 1}, ip_peer[16] = {192, 0, 2, 2};
-  assert(ike_install_esp_keymat(&esp_out, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr, sizeof(nr),
-                                ESP_CIPHER_AES_CBC, 16u, AF_INET, ip_us, ip_peer) == 0);
+  assert(ike_install_esp_keymat_alg(&esp_out, 0, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr,
+                                    sizeof(nr), ESP_CIPHER_AES_CBC, 16u, AF_INET, ip_us, ip_peer) == 0);
   assert(esp_out.ip_af == AF_INET);
   uint8_t ip6_us[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2};
   uint8_t ip6_peer[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1};
-  assert(ike_install_esp_keymat(&esp_out, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr, sizeof(nr),
-                                ESP_CIPHER_AES_CBC, 16u, AF_INET6, ip6_us, ip6_peer) == 0);
+  assert(ike_install_esp_keymat_alg(&esp_out, 0, skd, sizeof(skd), 0x11223344u, 0x55667788u, ni, sizeof(ni), nr,
+                                    sizeof(nr), ESP_CIPHER_AES_CBC, 16u, AF_INET6, ip6_us, ip6_peer) == 0);
   assert(esp_out.ip_af == AF_INET6 && memcmp(esp_out.ip_src, ip6_us, 16u) == 0 &&
          memcmp(esp_out.ip_dst, ip6_peer, 16u) == 0);
 #if defined(TUNNEL_FORGE_DEBUG_ESP_KEYMAT) && TUNNEL_FORGE_DEBUG_ESP_KEYMAT
@@ -496,11 +502,11 @@ int main(void) {
     uint8_t aeskey[16];
     uint8_t iv[16];
     uint8_t iv_out[16];
-    derive_aes128_key(ike.skeyid_e, aeskey);
-    qm_first_iv_aes(ike.iv_phase1, mid, iv);
+    assert(derive_p1_key(0, ike.skeyid_e, 20u, aeskey, sizeof(aeskey)) == 0);
+    qm_first_iv_alg(0, ike.iv_phase1, 16u, mid, iv);
     uint8_t plain[256];
     size_t plain_len = 0u;
-    assert(isakmp_aes128_decrypt(aeskey, iv, hdr + 28, hdr_len - 28u, plain, sizeof(plain), &plain_len, iv_out) == 0);
+    assert(isakmp_aes_decrypt(aeskey, 128, iv, hdr + 28, hdr_len - 28u, plain, sizeof(plain), &plain_len, iv_out) == 0);
     assert(plain_len >= 24u + 16u + 28u);
     assert(plain[0] == IKE_PT_DELETE && util_read_be16(plain + 2) == 24u);
     assert(plain[24] == IKE_PT_DELETE && util_read_be16(plain + 26) == 16u && plain[32] == 3u &&
