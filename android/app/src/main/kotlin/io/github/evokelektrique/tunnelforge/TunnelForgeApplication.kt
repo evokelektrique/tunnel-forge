@@ -13,6 +13,7 @@ class TunnelForgeApplication : Application() {
         super.onCreate()
         lastConfigLocales = resources.configuration.locales
         DiagnosticLog.init(this)
+        RuntimeEnvironmentInfo.writeStartup(this)
         RootAccessDetector.startAsyncProbe()
         QuickSettingsTileController.init(this)
         installUncaughtHandler()

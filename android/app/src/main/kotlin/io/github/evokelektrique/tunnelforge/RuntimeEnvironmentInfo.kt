@@ -6,7 +6,9 @@ import android.os.Build
 import android.util.Log
 
 internal object RuntimeEnvironmentInfo {
-    fun emit(context: Context, tag: String, attemptPrefix: String, mode: String) {
+    internal const val TAG = "RuntimeEnvironment"
+
+    fun describe(context: Context, mode: String): String {
         val packageInfo =
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -22,21 +24,34 @@ internal object RuntimeEnvironmentInfo {
                 null
             }
         val buildNumber = packageInfo?.longVersionCode?.toString().orEmpty()
+        return format(
+            mode = mode,
+            packageName = context.packageName,
+            versionName = packageInfo?.versionName?.trim().orEmpty(),
+            buildNumber = buildNumber,
+            androidSdk = Build.VERSION.SDK_INT,
+            androidRelease = Build.VERSION.RELEASE.orEmpty(),
+            manufacturer = Build.MANUFACTURER.orEmpty(),
+            model = Build.MODEL.orEmpty(),
+            device = Build.DEVICE.orEmpty(),
+            supportedAbis = Build.SUPPORTED_ABIS.joinToString(","),
+        )
+    }
+
+    fun writeStartup(context: Context, tag: String = TAG) {
+        DiagnosticLog.write(
+            priority = Log.INFO,
+            source = VpnContract.LOG_SOURCE_KOTLIN,
+            tag = tag,
+            message = describe(context, mode = "startup"),
+        )
+    }
+
+    fun emit(context: Context, tag: String, attemptPrefix: String, mode: String) {
         VpnTunnelEvents.emitEngineLog(
             Log.INFO,
             tag,
-            attemptPrefix + format(
-                mode = mode,
-                packageName = context.packageName,
-                versionName = packageInfo?.versionName?.trim().orEmpty(),
-                buildNumber = buildNumber,
-                androidSdk = Build.VERSION.SDK_INT,
-                androidRelease = Build.VERSION.RELEASE.orEmpty(),
-                manufacturer = Build.MANUFACTURER.orEmpty(),
-                model = Build.MODEL.orEmpty(),
-                device = Build.DEVICE.orEmpty(),
-                supportedAbis = Build.SUPPORTED_ABIS.joinToString(","),
-            ),
+            attemptPrefix + describe(context, mode = mode),
         )
     }
 

@@ -5,6 +5,7 @@ import android.util.Log
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -130,5 +131,63 @@ class DiagnosticLogTest {
         assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_ANR))
         assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_LOW_MEMORY))
         assertEquals(Log.WARN, ExitReasonFormatter.priorityForReason(ApplicationExitInfo.REASON_SIGNALED))
+    }
+
+    @Test
+    fun exportToPrependsSanitizedHeaderBeforeLogSegments() {
+        val dir = Files.createTempDirectory("diag_log_export_header").toFile()
+        val cacheDir = Files.createTempDirectory("diag_export_header_out").toFile()
+        try {
+            val store =
+                DiagnosticLogStore(
+                    logsDir = dir,
+                    clock = { 1_700_000_000_123L },
+                    zoneId = ZoneOffset.UTC,
+                )
+            store.write(
+                priority = Log.INFO,
+                source = "kotlin",
+                tag = "Test",
+                message = "body-entry",
+            )
+            store.close()
+
+            val exported =
+                store.exportTo(
+                    cacheDir = cacheDir,
+                    headerTag = RuntimeEnvironmentInfo.TAG,
+                    headerMessage = "runtime info mode=export appVersion=1.0.0 token=secretvalue",
+                )
+            assertNotNull(exported)
+            val lines = exported!!.readText().trimEnd('\n').lines()
+            assertEquals(2, lines.size)
+            assertEquals(
+                "2023-11-14T22:13:20.123+0000 INFO kotlin/RuntimeEnvironment runtime info mode=export appVersion=1.0.0 token=[REDACTED]",
+                lines[0],
+            )
+            assertTrue(lines[1].endsWith("INFO kotlin/Test body-entry"))
+        } finally {
+            dir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun exportToReturnsNullWhenEmptyEvenWithHeader() {
+        val dir = Files.createTempDirectory("diag_log_export_empty").toFile()
+        val cacheDir = Files.createTempDirectory("diag_export_empty_out").toFile()
+        try {
+            val store = DiagnosticLogStore(logsDir = dir, zoneId = ZoneOffset.UTC)
+            val exported =
+                store.exportTo(
+                    cacheDir = cacheDir,
+                    headerTag = RuntimeEnvironmentInfo.TAG,
+                    headerMessage = "runtime info mode=export appVersion=1.0.0",
+                )
+            assertNull(exported)
+        } finally {
+            dir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
     }
 }

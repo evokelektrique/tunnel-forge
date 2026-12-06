@@ -381,8 +381,16 @@ class MainActivity : FlutterActivity() {
                     val args = call.arguments as? Map<*, *>
                     val includeTombstone = args?.get(DiagnosticsContract.ARG_INCLUDE_TOMBSTONE) == true
                     val targetCacheDir = cacheDir
+                    val appContext = applicationContext
                     diagnosticsExecutor.execute {
-                        val paths = DiagnosticLog.exportPaths(targetCacheDir, includeTombstone)
+                        val headerMessage = RuntimeEnvironmentInfo.describe(appContext, mode = "export")
+                        val paths =
+                            DiagnosticLog.exportPaths(
+                                cacheDir = targetCacheDir,
+                                includeTombstone = includeTombstone,
+                                headerTag = RuntimeEnvironmentInfo.TAG,
+                                headerMessage = headerMessage,
+                            )
                         mainHandler.post { result.success(paths) }
                     }
                 }

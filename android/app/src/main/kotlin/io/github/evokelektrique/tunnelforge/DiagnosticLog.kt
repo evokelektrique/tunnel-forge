@@ -127,13 +127,31 @@ internal class DiagnosticLogStore(
     }
 
     @Synchronized
-    fun exportTo(cacheDir: File): File? {
+    fun exportTo(
+        cacheDir: File,
+        headerTag: String? = null,
+        headerMessage: String? = null,
+    ): File? {
         return try {
             val segments = listOf(backupFile, primaryFile).filter { it.isFile && it.length() > 0L }
             if (segments.isEmpty()) return null
             cacheDir.mkdirs()
-            val outFile = File(cacheDir, "tunnel_forge_logs_${clock()}.txt")
+            val now = clock()
+            val outFile = File(cacheDir, "tunnel_forge_logs_${now}.txt")
             FileOutputStream(outFile, false).use { out ->
+                val header = headerMessage?.takeIf { it.isNotBlank() }
+                if (header != null) {
+                    val headerLine =
+                        DiagnosticLogFormatter.formatEntry(
+                            priority = Log.INFO,
+                            source = VpnContract.LOG_SOURCE_KOTLIN,
+                            tag = headerTag?.takeIf { it.isNotBlank() } ?: TAG,
+                            sanitizedMessage = sanitizeLogMessage(header),
+                            timestampMs = now,
+                            zoneId = zoneId,
+                        )
+                    out.write(headerLine.toByteArray(StandardCharsets.UTF_8))
+                }
                 for (segment in segments) {
                     segment.inputStream().use { input -> input.copyTo(out) }
                 }
@@ -160,9 +178,14 @@ internal class DiagnosticLogStore(
     }
 
     @Synchronized
-    fun exportPaths(cacheDir: File, includeTombstone: Boolean): List<String> {
+    fun exportPaths(
+        cacheDir: File,
+        includeTombstone: Boolean,
+        headerTag: String? = null,
+        headerMessage: String? = null,
+    ): List<String> {
         val paths = mutableListOf<String>()
-        exportTo(cacheDir)?.let { paths.add(it.absolutePath) }
+        exportTo(cacheDir, headerTag = headerTag, headerMessage = headerMessage)?.let { paths.add(it.absolutePath) }
         if (includeTombstone) {
             val tombstone = latestTombstone()
             if (tombstone != null) {
@@ -277,10 +300,24 @@ object DiagnosticLog {
 
     fun readTail(maxLines: Int): String = store?.readTail(maxLines) ?: ""
 
-    fun exportTo(cacheDir: File): File? = store?.exportTo(cacheDir)
+    fun exportTo(
+        cacheDir: File,
+        headerTag: String? = null,
+        headerMessage: String? = null,
+    ): File? = store?.exportTo(cacheDir, headerTag = headerTag, headerMessage = headerMessage)
 
-    fun exportPaths(cacheDir: File, includeTombstone: Boolean): List<String> =
-        store?.exportPaths(cacheDir, includeTombstone) ?: emptyList()
+    fun exportPaths(
+        cacheDir: File,
+        includeTombstone: Boolean,
+        headerTag: String? = null,
+        headerMessage: String? = null,
+    ): List<String> =
+        store?.exportPaths(
+            cacheDir,
+            includeTombstone,
+            headerTag = headerTag,
+            headerMessage = headerMessage,
+        ) ?: emptyList()
 
     fun hasTombstone(): Boolean = store?.latestTombstone() != null
 
