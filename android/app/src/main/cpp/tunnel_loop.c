@@ -418,6 +418,7 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
   const int multilink_mode = cfg->multilink_mode;
   const int disable_ipv6 = cfg->disable_ipv6 ? 1 : 0;
 
+  /* Validate enum bounds and PPTP MPPE/auth compatibility before allocating state. */
   if (ppp_auth < TUNNEL_PPP_AUTH_AUTO || ppp_auth > TUNNEL_PPP_AUTH_PAP || mppe_mode < TUNNEL_MPPE_AUTO ||
       mppe_mode > TUNNEL_MPPE_OFF || lcp_extensions_mode < TUNNEL_PPP_POLICY_AUTO ||
       lcp_extensions_mode > TUNNEL_PPP_POLICY_OFF || sw_compression_mode < TUNNEL_PPP_POLICY_AUTO ||
@@ -443,6 +444,7 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
              tunnel_mppe_mode_name(mppe_mode), tunnel_ppp_policy_name(lcp_extensions_mode),
              tunnel_ppp_policy_name(sw_compression_mode), tunnel_ppp_policy_name(multilink_mode));
 
+  /* PPTP negotiates GRE+PPP directly and bypasses the IKEv1+L2TP setup path below. */
   if (protocol == TUNNEL_PROTOCOL_PPTP) {
     int rc = tunnel_negotiate_pptp(&g_session, cfg, tun_mtu, lcp_extensions_mode);
     tunnel_fill_negotiated(&g_session, rc, out);
@@ -475,6 +477,7 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
   auth_cfg.psk = cfg->psk;
   auth_cfg.has_custom_ca = cfg->has_custom_ca ? 1 : 0;
   auth_cfg.verify_server_cert = cfg->verify_server_cert ? 1 : 0;
+  /* Treat empty PEM strings as absent so cert loaders fail cleanly on missing credentials. */
   if (auth_cfg.auth_mode == TUNNEL_IPSEC_AUTH_CERT) {
     auth_cfg.client_cert_pem =
         (cfg->client_cert_pem != NULL && cfg->client_cert_pem[0] != '\0') ? cfg->client_cert_pem : NULL;
@@ -529,6 +532,7 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
   memset(&g_session.ppp, 0, sizeof(g_session.ppp));
   int effective_tun_mtu = tun_mtu;
   int outer_is_v6 = (g_session.ike.peer.ss_family == AF_INET6) ? 1 : 0;
+  /* Honor kernel XFRM path-MTU ceiling while preserving IPv6's 1280B floor when enabled. */
   if (g_session.ike.xfrm_max_tun_mtu > 0) {
     int xfrm_cap = g_session.ike.xfrm_max_tun_mtu;
     if (protocol == TUNNEL_PROTOCOL_L2TPV3) {
@@ -1004,6 +1008,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
   loop_dns_cfg.intercept_v4_enabled = atomic_load(&g_vpn_dns_v4_enabled) ? 1 : 0;
   loop_dns_cfg.intercept_v6_enabled = atomic_load(&g_vpn_dns_v6_enabled) ? 1 : 0;
 
+  /* Snapshot DNS intercept flags per loop run so mid-session setting edits cannot race. */
   int vpn_dns_enabled_for_loop = 0;
   packet_endpoint_t vpn_dns_endpoint;
   if (tun_fd >= 0 && (loop_dns_cfg.intercept_v4_enabled || loop_dns_cfg.intercept_v6_enabled)) {
@@ -1041,6 +1046,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
   const char *close_reason = "tunnel stopped";
 
   while (!atomic_load(&g_stop)) {
+    /* Flush buffered DNS responses before arming POLLOUT so TUN writes never stall reads. */
     if (vpn_dns_enabled_for_loop && vpn_dns_pending_response_len > 0u) {
       vpn_dns_try_write_pending_response(endpoint, vpn_dns_pending_response, &vpn_dns_pending_response_len);
     }
@@ -1081,6 +1087,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
       break;
     }
 
+    /* Idle poll timeouts drive protocol keepalives without waking the loop on traffic. */
     if (pr == 0 && carrier->on_idle_tick != NULL) {
       int outbound_sent = 0;
       if (carrier->on_idle_tick(carrier->ctx, time(NULL), last_outbound_to_peer, &outbound_sent) < 0) {
@@ -1104,6 +1111,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
 
     if (pr > 0 && (fds[0].revents & POLLIN)) {
       int egress_failed = 0;
+      /* Drain at most 64 TUN packets per wakeup to bound latency before inbound RX. */
       for (int burst = 0; burst < 64; burst++) {
         if (burst > 0 && endpoint_fd >= 0) {
           struct pollfd tpfd = {.fd = endpoint_fd, .events = POLLIN};
@@ -1152,6 +1160,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
       }
     }
 
+    /* Drain reordered multilink/MPPE frames even when the socket had no new POLLIN event. */
     if (carrier->has_pending_rx != NULL && carrier->flush_pending_rx != NULL && carrier->has_pending_rx(carrier->ctx)) {
       int frc =
           carrier->flush_pending_rx(carrier->ctx, monotonic_ms(), endpoint, &exit_code, &close_reason, &send_teardown);
@@ -1162,6 +1171,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
       }
     }
 
+    /* Liveness clock resets only on authenticated inbound frames to catch blackholed peers. */
     tunnel_liveness_action_t action = tunnel_liveness_check(&liveness, monotonic_ms());
     if (action == TUNNEL_LIVENESS_SEND_PROBE) {
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "peer inbound silent >= 15s; sending liveness probe #%d",
@@ -1184,6 +1194,7 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
     }
   }
 
+  /* Close the carrier before tearing down the DNS queue so final packets can drain. */
   if (carrier->close != NULL)
     carrier->close(carrier->ctx, close_reason, send_teardown);
   if (vpn_dns_enabled_for_loop) {

@@ -125,6 +125,7 @@ static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
     return build_negotiated_result(env, &neg);
   }
 
+  /* Pin all JNI string buffers upfront so cleanup releases every non-null pointer uniformly. */
   jstring jserver = get_string_field(env, cfg_cls, jcfg, "server");
   jstring juser = get_string_field(env, cfg_cls, jcfg, "user");
   jstring jpassword = get_string_field(env, cfg_cls, jcfg, "password");
@@ -149,6 +150,7 @@ static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
   const char *client_key = jclient_key != NULL ? (*env)->GetStringUTFChars(env, jclient_key, NULL) : NULL;
   const char *ca_cert = jca_cert != NULL ? (*env)->GetStringUTFChars(env, jca_cert, NULL) : NULL;
 
+  /* Bail before touching tunnel_negotiate if required strings failed or JNI threw. */
   if (server == NULL || user == NULL || password == NULL || psk == NULL || (*env)->ExceptionCheck(env)) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: invalid config fields");
     goto cleanup;
@@ -182,11 +184,13 @@ static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
   cfg.has_custom_ca = get_bool_field(env, cfg_cls, jcfg, "hasCustomCa") == JNI_TRUE ? 1 : 0;
   cfg.verify_server_cert = get_bool_field(env, cfg_cls, jcfg, "verifyServerCert") == JNI_TRUE ? 1 : 0;
 
+  /* Guard against pending JNI exceptions from primitive reads before entering C logic. */
   if (!(*env)->ExceptionCheck(env)) {
     (void)tunnel_negotiate(&cfg, &neg);
   }
 
 cleanup:
+  /* Always release UTF chars before deleting local refs so JNI tables stay balanced. */
   if (server != NULL)
     (*env)->ReleaseStringUTFChars(env, jserver, server);
   if (user != NULL)
@@ -233,6 +237,7 @@ cleanup:
     (*env)->DeleteLocalRef(env, jca_cert);
   (*env)->DeleteLocalRef(env, cfg_cls);
 
+  /* Return NULL when a Java exception is pending so JNI propagates instead of masking it. */
   if ((*env)->ExceptionCheck(env)) {
     return NULL;
   }

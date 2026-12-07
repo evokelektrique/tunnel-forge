@@ -1461,6 +1461,7 @@ static int l2tp_recv_ppp(l2tp_session_t *l2tp, uint8_t *out, size_t cap, int ms)
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp recv canceled before poll");
       return -1;
     }
+    /* Clamp each recv slice to the caller's deadline across spurious/control frames. */
     struct timeval now;
     gettimeofday(&now, NULL);
     int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
@@ -1485,6 +1486,7 @@ static int l2tp_recv_ppp(l2tp_session_t *l2tp, uint8_t *out, size_t cap, int ms)
       }
       n = (ssize_t)nr;
     } else {
+      /* Poll in <=200ms slices so tunnel_should_stop() cancels without blocking on recv. */
       struct pollfd pfd = {.fd = esp_fd, .events = POLLIN};
       int waited = 0;
       int pr = 0;
@@ -1543,6 +1545,7 @@ static int l2tp_recv_ppp(l2tp_session_t *l2tp, uint8_t *out, size_t cap, int ms)
     }
     const uint8_t *ppp_ptr = NULL;
     size_t ppp_len = 0;
+    /* Process L2TP control frames inline so peer teardown aborts PPP setup immediately. */
     if (l2tp_is_control_packet(l2tp, plain, plen)) {
       int dr = l2tp_dispatch_incoming(esp_fd, esp, l2tp->peer, l2tp->peer_len, l2tp, plain, plen, NULL, NULL, NULL);
       if (dr == L2TP_DISPATCH_REMOTE_CLOSED) {
