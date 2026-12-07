@@ -3820,6 +3820,7 @@ static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size
     return -1;
 
   size_t pq = 0u;
+  /* Reserve HASH(1) slot first; filled below after serializing all post-HASH payloads. */
   out[pq++] = IKE_PT_SA;
   out[pq++] = 0u;
   util_write_be16(out + pq, (uint16_t)hash_plen);
@@ -3827,6 +3828,7 @@ static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size
   memset(out + pq, 0, hlen);
   pq += hlen;
 
+  /* SA and Ni payloads follow HASH(1) per RFC 2409 §5.5 Quick Mode order. */
   out[pq++] = IKE_PT_NONCE;
   out[pq++] = 0u;
   util_write_be16(out + pq, (uint16_t)sa_plen);
@@ -3841,6 +3843,7 @@ static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size
   memcpy(out + pq, ni_qm, ni_qm_len);
   pq += ni_qm_len;
 
+  /* IDci and IDcr bind ESP transport mode to the client/server L2TP UDP endpoints. */
   out[pq++] = IKE_PT_ID;
   out[pq++] = 0u;
   util_write_be16(out + pq, (uint16_t)id_plen);
@@ -3863,6 +3866,7 @@ static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size
   memcpy(out + pq, ip_peer, addr_len);
   pq += addr_len;
 
+  /* Append RFC 3947 NAT-OAi/NAT-OAr (reserved bytes zero) for transport-mode NAT-T peers. */
   if (include_nat_oa) {
     out[pq++] = IKE_PT_NAT_OA;
     out[pq++] = 0u;
@@ -3887,6 +3891,7 @@ static int ike_build_qm1_plaintext(int use_sha256, const uint8_t *skeyid_a, size
     pq += addr_len;
   }
 
+  /* Compute HASH(1) = prf(SKEYID_a, M-ID | SA | Ni | IDci | IDcr [| NAT-OAi | NAT-OAr]). */
   uint8_t hash_in[4u + 512u];
   util_write_be32(hash_in, qm_mid);
   memcpy(hash_in + 4u, out + hash_plen, after_hash_len);
@@ -4080,6 +4085,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen, int can_retry_legacy)
       size_t hash_pl_len = 4u + s->hlen;
       if (info_plain_len < hash_pl_len || s->in[16] != IKE_PT_HASH || util_read_be16(info_plain + 2) != hash_pl_len)
         return -1;
+      /* Walk payload boundaries strictly to exclude trailing CBC padding from Informational HASH. */
       uint8_t hash_input[516], expected_hash[32];
       size_t payload_end = hash_pl_len;
       uint8_t np_check = info_plain[0];
@@ -4092,6 +4098,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen, int can_retry_legacy)
         np_check = info_plain[payload_end];
         payload_end += pl;
       }
+      /* Reject unauthenticated Informational replies before inspecting notify or delete payloads. */
       util_write_be32(hash_input, info_mid);
       memcpy(hash_input + 4, info_plain + hash_pl_len, payload_end - hash_pl_len);
       if (ike_prf(s->p1_sha256, s->skeyid_a, s->hlen, hash_input, 4u + payload_end - hash_pl_len, expected_hash) != 0 ||
@@ -4126,6 +4133,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen, int can_retry_legacy)
           break;
       }
     }
+    /* Skip up to 4 benign status notifies (e.g. INITIAL-CONTACT/DPD) while awaiting QM2. */
     if (!info_fatal && info_status && qm_info_skips < 4) {
       qm_info_skips++;
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
@@ -4141,6 +4149,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen, int can_retry_legacy)
       }
       continue;
     }
+    /* Signal single fallback retry to legacy QM1 when a peer rejects NAT-OA or port 1701 selectors. */
     if (!tunnel_should_stop() && can_retry_legacy) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                         "Quick Mode: server rejected QM1 with Informational; retrying legacy QM1 (port=0, no NAT-OA)");
