@@ -1,12 +1,14 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
+import 'package:tunnel_forge/core/platform/app_info_contract.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_session_config.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -106,34 +108,76 @@ void main() {
     });
 
     test('getBatteryOptimizationStatus maps native snapshot', () async {
-      final status = await VpnClient().getBatteryOptimizationStatus();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(AppInfoContract.channel),
+            (call) async {
+              calls.add(call);
+              return <String, Object?>{
+                VpnContract.argBatteryOptimizationState: 'restricted',
+                VpnContract.argBatteryOptimizationPowerSaveMode: true,
+                VpnContract.argBatteryOptimizationManufacturer: 'Google',
+                VpnContract.argBatteryOptimizationAndroidSdkInt: 35,
+              };
+            },
+          );
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(AppInfoContract.channel),
+              null,
+            );
+      });
+      final bridge = AppInfoBridge();
+      final status = await bridge.getBatteryOptimizationStatus();
+      bridge.dispose();
       expect(status.state, BatteryOptimizationState.restricted);
       expect(status.powerSaveMode, isTrue);
       expect(status.manufacturer, 'Google');
       expect(status.androidSdkInt, 35);
-      expect(calls.single.method, VpnContract.getBatteryOptimizationStatus);
+      expect(calls.single.method, AppInfoContract.getBatteryOptimizationStatus);
     });
 
     test('requestIgnoreBatteryOptimizations maps outcome', () async {
-      final result = await VpnClient().requestIgnoreBatteryOptimizations();
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(AppInfoContract.channel),
+            (call) async {
+              calls.add(call);
+              return <String, Object?>{
+                VpnContract.argBatteryOptimizationOutcome: 'settingsOpened',
+              };
+            },
+          );
+      addTearDown(() {
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(AppInfoContract.channel),
+              null,
+            );
+      });
+      final bridge = AppInfoBridge();
+      final result = await bridge.requestIgnoreBatteryOptimizations();
+      bridge.dispose();
       expect(result.outcome, BatteryOptimizationRequestOutcome.settingsOpened);
       expect(
         calls.single.method,
-        VpnContract.requestIgnoreBatteryOptimizations,
+        AppInfoContract.requestIgnoreBatteryOptimizations,
       );
     });
 
     test('connect map', () async {
       final client = VpnClient();
       await client.connect(
-        server: '10.0.0.1',
-        user: 'u',
-        password: 'p',
-        psk: 's',
-        dnsAutomatic: false,
-        dnsServers: const [
-          DnsServerConfig(host: '1.1.1.1', protocol: DnsProtocol.dnsOverUdp),
-        ],
+        const TunnelSessionConfig(
+          server: '10.0.0.1',
+          user: 'u',
+          dnsAutomatic: false,
+          dnsServers: [
+            DnsServerConfig(host: '1.1.1.1', protocol: DnsProtocol.dnsOverUdp),
+          ],
+          secrets: ProfileSecrets(password: 'p', psk: 's'),
+        ),
       );
       expect(calls.single.method, VpnContract.connect);
       final args = calls.single.arguments as Map;
@@ -187,7 +231,9 @@ void main() {
       expect(args[VpnContract.argProxyAllowLan], isFalse);
       calls.clear();
 
-      await client.connect(server: '10.0.0.1', mtu: 1400);
+      await client.connect(
+        const TunnelSessionConfig(server: '10.0.0.1', mtu: 1400),
+      );
       final explicitArgs = calls.single.arguments as Map;
       expect(explicitArgs[VpnContract.argMtu], 1400);
     });
@@ -195,12 +241,16 @@ void main() {
     test('connect map includes split-tunnel settings', () async {
       final client = VpnClient();
       await client.connect(
-        server: '10.0.0.1',
-        splitTunnelSettings: const SplitTunnelSettings(
-          enabled: true,
-          mode: SplitTunnelMode.exclusive,
-          inclusivePackages: ['com.example.a'],
-          exclusivePackages: ['com.example.b'],
+        const TunnelSessionConfig(
+          server: '10.0.0.1',
+          runtime: TunnelRuntimeSettings(
+            splitTunnelSettings: SplitTunnelSettings(
+              enabled: true,
+              mode: SplitTunnelMode.exclusive,
+              inclusivePackages: ['com.example.a'],
+              exclusivePackages: ['com.example.b'],
+            ),
+          ),
         ),
       );
       final args = calls.single.arguments as Map;
@@ -220,12 +270,16 @@ void main() {
     test('connect map includes proxy-only settings', () async {
       final client = VpnClient();
       await client.connect(
-        server: '10.0.0.1',
-        connectionMode: ConnectionMode.proxyOnly,
-        proxySettings: const ProxySettings(
-          httpPort: 18080,
-          socksPort: 11080,
-          allowLanConnections: true,
+        const TunnelSessionConfig(
+          server: '10.0.0.1',
+          runtime: TunnelRuntimeSettings(
+            connectionMode: ConnectionMode.proxyOnly,
+            proxySettings: ProxySettings(
+              httpPort: 18080,
+              socksPort: 11080,
+              allowLanConnections: true,
+            ),
+          ),
         ),
       );
       final args = calls.single.arguments as Map;
@@ -241,13 +295,17 @@ void main() {
     test('connect map includes proxy auth independently of LAN', () async {
       final client = VpnClient();
       await client.connect(
-        server: '10.0.0.1',
-        connectionMode: ConnectionMode.proxyOnly,
-        proxySettings: const ProxySettings(
-          allowLanConnections: false,
-          authEnabled: true,
-          authUsername: ' alice ',
-          authPassword: 'secret',
+        const TunnelSessionConfig(
+          server: '10.0.0.1',
+          runtime: TunnelRuntimeSettings(
+            connectionMode: ConnectionMode.proxyOnly,
+            proxySettings: ProxySettings(
+              allowLanConnections: false,
+              authEnabled: true,
+              authUsername: ' alice ',
+              authPassword: 'secret',
+            ),
+          ),
         ),
       );
       final args = calls.single.arguments as Map;
@@ -520,15 +578,14 @@ void main() {
 
     test('battery optimization status callback parses native update', () async {
       BatteryOptimizationStatus? seenStatus;
-      final client = VpnClient(
-        onBatteryOptimizationStatusChanged: (status) {
-          seenStatus = status;
-        },
-      );
+      final bridge = AppInfoBridge(listenForHostUpdates: true);
+      final sub = bridge.batteryOptimizationStatuses.listen((status) {
+        seenStatus = status;
+      });
       const codec = StandardMethodCodec();
       final data = codec.encodeMethodCall(
         const MethodCall(
-          VpnContract.onBatteryOptimizationStatusChanged,
+          AppInfoContract.onBatteryOptimizationStatusChanged,
           <String, Object?>{
             VpnContract.argBatteryOptimizationState: 'allowed',
             VpnContract.argBatteryOptimizationPowerSaveMode: false,
@@ -538,9 +595,14 @@ void main() {
         ),
       );
       await TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
-          .handlePlatformMessage(VpnContract.channel, data, (ByteData? _) {});
+          .handlePlatformMessage(
+            AppInfoContract.channel,
+            data,
+            (ByteData? _) {},
+          );
       await Future<void>.delayed(Duration.zero);
-      client.dispose();
+      await sub.cancel();
+      bridge.dispose();
 
       expect(
         seenStatus,
@@ -622,7 +684,8 @@ void main() {
             return null;
           });
       expect(
-        () => VpnClient().connect(server: 'x.example'),
+        () =>
+            VpnClient().connect(const TunnelSessionConfig(server: 'x.example')),
         throwsA(
           isA<PlatformException>().having(
             (e) => e.code,
@@ -637,17 +700,18 @@ void main() {
       'connect clears PSK for PPTP and normalizes mppeMode for L2TP',
       () async {
         await VpnClient().connect(
-          server: 'pptp.example',
-          protocol: TunnelProtocol.pptp,
-          user: 'alice',
-          password: 'pw',
-          psk: 'ignored',
-          pppAuth: PppAuthMethod.mschapV2,
-          mppeMode: MppeMode.off,
-          lcpExtensions: LcpExtensionsMode.off,
-          swCompression: PppSettingMode.on,
-          multilink: PppSettingMode.off,
-          forceUserspaceVpn: true,
+          const TunnelSessionConfig(
+            server: 'pptp.example',
+            protocol: TunnelProtocol.pptp,
+            user: 'alice',
+            secrets: ProfileSecrets(password: 'pw', psk: 'ignored'),
+            pppAuth: PppAuthMethod.mschapV2,
+            mppeMode: MppeMode.off,
+            lcpExtensions: LcpExtensionsMode.off,
+            swCompression: PppSettingMode.on,
+            multilink: PppSettingMode.off,
+            forceUserspaceVpn: true,
+          ),
         );
         var args = Map<Object?, Object?>.from(calls.last.arguments as Map);
         expect(args[VpnContract.argProtocol], VpnContract.protocolPptp);
@@ -660,14 +724,16 @@ void main() {
         expect(args[VpnContract.argForceUserspaceVpn], isFalse);
 
         await VpnClient().connect(
-          server: 'l2tp.example',
-          protocol: TunnelProtocol.l2tp,
-          pppAuth: PppAuthMethod.pap,
-          mppeMode: MppeMode.on,
-          lcpExtensions: LcpExtensionsMode.off,
-          swCompression: PppSettingMode.off,
-          multilink: PppSettingMode.on,
-          forceUserspaceVpn: true,
+          const TunnelSessionConfig(
+            server: 'l2tp.example',
+            protocol: TunnelProtocol.l2tp,
+            pppAuth: PppAuthMethod.pap,
+            mppeMode: MppeMode.on,
+            lcpExtensions: LcpExtensionsMode.off,
+            swCompression: PppSettingMode.off,
+            multilink: PppSettingMode.on,
+            forceUserspaceVpn: true,
+          ),
         );
         args = Map<Object?, Object?>.from(calls.last.arguments as Map);
         expect(args[VpnContract.argPppAuth], VpnContract.pppAuthPap);
@@ -676,6 +742,33 @@ void main() {
         expect(args[VpnContract.argSwCompression], VpnContract.pppSettingOff);
         expect(args[VpnContract.argMultilink], VpnContract.pppSettingOn);
         expect(args[VpnContract.argForceUserspaceVpn], isTrue);
+      },
+    );
+
+    test(
+      'TunnelSessionConfig derives certificate auth when ipsecAuth is omitted and cert/key are provided',
+      () async {
+        await VpnClient().connect(
+          const TunnelSessionConfig(
+            server: 'cert-fallback.example',
+            protocol: TunnelProtocol.l2tp,
+            secrets: ProfileSecrets(
+              psk: 'ignored-psk',
+              clientCert:
+                  '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+              clientKey:
+                  '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
+            ),
+          ),
+        );
+        final args = Map<Object?, Object?>.from(calls.last.arguments as Map);
+        expect(
+          args[VpnContract.argIpsecAuth],
+          IpsecAuthMethod.certificate.jsonValue,
+        );
+        expect(args[VpnContract.argPsk], isEmpty);
+        expect(args[VpnContract.argClientCertPem], contains('CERT'));
+        expect(args[VpnContract.argClientKeyPem], contains('KEY'));
       },
     );
   });

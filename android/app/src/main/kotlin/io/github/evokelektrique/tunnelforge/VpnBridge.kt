@@ -2,6 +2,82 @@ package io.github.evokelektrique.tunnelforge
 
 import androidx.annotation.Keep
 
+@Keep
+data class NativeTunnelConfig(
+    @JvmField val server: String,
+    @JvmField val user: String,
+    @JvmField val password: String,
+    @JvmField val psk: String,
+    @JvmField val tunMtu: Int,
+    @JvmField val protocol: Int,
+    @JvmField val pppAuth: Int,
+    @JvmField val mppeMode: Int,
+    @JvmField val lcpExtensionsMode: Int,
+    @JvmField val swCompressionMode: Int,
+    @JvmField val multilinkMode: Int,
+    @JvmField val disableIpv6: Boolean,
+    @JvmField val socketProtectionEnabled: Boolean,
+    @JvmField val pptpHelperPath: String = "",
+    @JvmField val l2tpHelperPath: String = "",
+    @JvmField val bindInterface: String = "",
+    @JvmField val bindInterfaceV6: String = "",
+    @JvmField val l2tpUseRoot: Boolean = false,
+    @JvmField val l2tpV3IpEncap: Boolean = false,
+    @JvmField val ipsecAuthMode: Int = VpnBridge.IPSEC_AUTH_NONE,
+    @JvmField val clientCertPem: String = "",
+    @JvmField val clientKeyPem: String = "",
+    @JvmField val caCertPem: String = "",
+    @JvmField val hasCustomCa: Boolean = false,
+    @JvmField val verifyServerCert: Boolean = true,
+)
+
+@Keep
+class NativeNegotiatedTunnel(
+    @JvmField val exitCode: Int,
+    @JvmField val haveIpv4: Boolean,
+    @JvmField val haveIpv6: Boolean,
+    @JvmField val clientIpv4: IntArray,
+    @JvmField val primaryDnsIpv4: IntArray,
+    @JvmField val secondaryDnsIpv4: IntArray,
+    @JvmField val clientIpv6: ByteArray,
+    @JvmField val clientIpv6PrefixLen: Int,
+    @JvmField val primaryDnsIpv6: ByteArray,
+    @JvmField val secondaryDnsIpv6: ByteArray,
+    @JvmField val peerIpAf: Int,
+    @JvmField val peerIp: ByteArray,
+    @JvmField val negotiatedMtu: Int,
+    @JvmField val failureKind: Int,
+    @JvmField val failureCode: Int,
+    @JvmField val failureGeneralError: Int,
+) {
+    fun failureMap(fallbackExitCode: Int? = exitCode): Map<String, Any>? =
+        formatNativeFailure(failureKind, failureCode, failureGeneralError, fallbackExitCode)
+}
+
+internal fun formatNativeFailure(
+    kind: Int,
+    code: Int,
+    generalError: Int,
+    exitCode: Int? = null,
+): Map<String, Any>? {
+    val namespace = when (kind) {
+        1 -> "mschap"
+        2 -> "l2tp-stopccn"
+        3 -> "l2tp-cdn"
+        4 -> "chap"
+        5 -> "pap"
+        6 -> "pptp-ctrl"
+        7 -> "pptp-call"
+        8 -> "pptp-cdn"
+        else -> if (exitCode != null) "engine" else return null
+    }
+    return mapOf(
+        "namespace" to namespace,
+        "code" to (if (namespace == "engine") exitCode!! else code),
+        "generalError" to generalError,
+    )
+}
+
 /** JNI `tunnel_engine`. TUN fd owned by [TunnelVpnService] (do not close from native). UDP: [TunnelVpnService.protectSocketFd] before I/O. */
 @Keep
 object VpnBridge {
@@ -63,59 +139,8 @@ object VpnBridge {
         System.loadLibrary("tunnel_engine")
     }
 
-    /**
-     * On success, fills [outClientIpv4] with four octets 0–255 (PPP IPCP local IPv4) when non-null and length ≥ 4,
-     * and [outNegotiatedMtu] index 0 with the negotiated link MTU when non-null and length ≥ 1.
-     */
     @JvmStatic
-    external fun nativeNegotiate(
-        server: String,
-        user: String,
-        password: String,
-        psk: String,
-        tunMtu: Int,
-        protocol: Int,
-        pppAuth: Int,
-        mppeMode: Int,
-        lcpExtensionsMode: Int,
-        swCompressionMode: Int,
-        multilinkMode: Int,
-        disableIpv6: Boolean,
-        outClientIpv4: IntArray,
-        outPrimaryDnsIpv4: IntArray,
-        outSecondaryDnsIpv4: IntArray,
-        outMtu: IntArray,
-        outIpFlags: IntArray,
-        outClientIpv6: ByteArray,
-        outPrimaryDnsIpv6: ByteArray,
-        outSecondaryDnsIpv6: ByteArray,
-        outPeerIp: ByteArray,
-    ): Int
-
-    @JvmStatic
-    external fun nativeSetSocketProtectionEnabled(enabled: Boolean)
-
-    @JvmStatic
-    external fun nativeSetPptpRuntimeConfig(helperPath: String, bindInterface: String)
-
-    @JvmStatic
-    external fun nativeSetL2tpRuntimeConfig(
-        helperPath: String,
-        bindInterface: String,
-        bindInterfaceV6: String,
-        useRoot: Boolean,
-        v3IpEncap: Boolean,
-    )
-
-    @JvmStatic
-    external fun nativeSetIpsecCertConfig(
-        authMode: Int,
-        clientCertPem: String,
-        clientKeyPem: String,
-        caCertPem: String,
-        hasCustomCa: Boolean,
-        verifyServerCert: Boolean,
-    )
+    external fun nativeNegotiate(config: NativeTunnelConfig): NativeNegotiatedTunnel
 
     @JvmStatic
     external fun nativeNormalizePrivateKeyPem(
@@ -127,25 +152,17 @@ object VpnBridge {
     @JvmStatic
     external fun nativeFailure(): IntArray
 
-    /** Read on the same worker that negotiated/ran the native tunnel. */
+    internal fun formatFailure(
+        kind: Int,
+        code: Int,
+        generalError: Int,
+        exitCode: Int? = null,
+    ): Map<String, Any>? = formatNativeFailure(kind, code, generalError, exitCode)
+
+    /** Read on the same worker that ran the native tunnel loop. */
     fun failure(exitCode: Int? = null): Map<String, Any>? {
         val values = nativeFailure()
-        val namespace = when (values[0]) {
-            1 -> "mschap"
-            2 -> "l2tp-stopccn"
-            3 -> "l2tp-cdn"
-            4 -> "chap"
-            5 -> "pap"
-            6 -> "pptp-ctrl"
-            7 -> "pptp-call"
-            8 -> "pptp-cdn"
-            else -> if (exitCode != null) "engine" else return null
-        }
-        return mapOf(
-            "namespace" to namespace,
-            "code" to (if (namespace == "engine") exitCode!! else values[1]),
-            "generalError" to values[2],
-        )
+        return formatFailure(values[0], values[1], values[2], exitCode)
     }
 
     @JvmStatic

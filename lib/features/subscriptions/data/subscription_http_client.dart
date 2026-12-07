@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/dual_stack_http_probe.dart';
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';

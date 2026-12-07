@@ -1,25 +1,16 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/main.dart';
 
 import 'support/vpn_channel_mock.dart';
-
-class _AcceptedOnboardingRepository implements OnboardingRepository {
-  const _AcceptedOnboardingRepository();
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => kCurrentL2tpDisclosureVersion;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
 
 class _TestSubscriptionBridge extends SubscriptionBridge {
   @override
@@ -49,7 +40,9 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   setUp(() {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
+    });
     installVpnChannelMock(<String>[]);
   });
 
@@ -66,6 +59,7 @@ void main() {
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
       );
+      final subStore = SubscriptionStore(profileStore: store);
       await store.upsertProfile(
         const Profile(
           id: 'local-1',
@@ -80,8 +74,9 @@ void main() {
 
       await tester.pumpWidget(
         TunnelForgeApp(
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          skipOnboardingDisclosure: true,
           profileStore: store,
+          subscriptionStore: subStore,
           subscriptionBridge: _TestSubscriptionBridge(),
           subscriptionHttpClient: http,
         ),
@@ -163,7 +158,7 @@ void main() {
       expect(find.text('Netherlands'), findsOneWidget);
       expect(find.textContaining('Updated '), findsOneWidget);
 
-      final subId = (await store.loadSubscriptions()).single.id;
+      final subId = (await subStore.loadSubscriptions()).single.id;
 
       // Manual refresh with NO changes shows dismissible dialog saying "No changes.".
       await tester.tap(

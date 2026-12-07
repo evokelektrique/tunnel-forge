@@ -1,7 +1,7 @@
 #ifndef TUNNEL_FORGE_ENGINE_H
 #define TUNNEL_FORGE_ENGINE_H
 
-/* Public C API for the Android tunnel: ports, exit codes, tunnel phases, logging, JavaVM. */
+/* Public C API for the Android tunnel: ports, exit codes, config/result structs, logging, JavaVM. */
 
 #include <jni.h>
 #include <stdarg.h>
@@ -50,7 +50,7 @@
 /** RFC 3948 four-byte prefix value before ISAKMP on UDP 4500 (zero = non-ESP / IKE). */
 #define ESP_UDP_NON_ESP_MARKER 0u
 
-/** Return values from [tunnel_loop_run] to Kotlin / JNI. */
+/** Return values from tunnel_negotiate() / tunnel_run_loop() / tunnel_run_proxy_loop() to Kotlin / JNI. */
 #define TUNNEL_EXIT_OK 0
 #define TUNNEL_EXIT_IKE_FAILED 1
 #define TUNNEL_EXIT_L2TP_FAILED 2
@@ -87,40 +87,69 @@
 #define TUNNEL_FAILURE_PPTP_CALL 7
 #define TUNNEL_FAILURE_PPTP_CDN 8
 
+/** Immutable input configuration passed to tunnel_negotiate(). */
+typedef struct {
+  const char *server;
+  const char *user;
+  const char *password;
+  const char *psk;
+  int tun_mtu;
+  int protocol;
+  int ppp_auth;
+  int mppe_mode;
+  int lcp_extensions_mode;
+  int sw_compression_mode;
+  int multilink_mode;
+  int disable_ipv6;
+  int socket_protection_enabled;
+  const char *pptp_helper_path;
+  const char *l2tp_helper_path;
+  const char *bind_iface;
+  const char *bind_iface_v6;
+  int l2tp_use_root;
+  int l2tp_v3_ip_encap;
+  int ipsec_auth_mode;
+  const char *client_cert_pem;
+  const char *client_key_pem;
+  const char *ca_cert_pem;
+  int has_custom_ca;
+  int verify_server_cert;
+} tunnel_config_t;
+
+/** Negotiated link parameters and structured failure details returned by tunnel_negotiate(). */
+typedef struct {
+  int exit_code;
+  int have_ipv4;
+  int have_ipv6;
+  uint8_t client_ipv4[4];
+  uint8_t dns_primary_ipv4[4];
+  uint8_t dns_secondary_ipv4[4];
+  uint8_t client_ipv6[16];
+  int client_ipv6_prefix_len;
+  uint8_t dns_primary_ipv6[16];
+  uint8_t dns_secondary_ipv6[16];
+  int peer_ip_af;
+  uint8_t peer_ip[16];
+  int negotiated_mtu;
+  int failure_kind;
+  int failure_code;
+  int failure_general_error;
+} tunnel_negotiated_t;
+
 /** Require VPN protection in VPN mode and attempt physical network binding in proxy mode. */
 int util_protect_fd(int fd);
 void engine_set_socket_protection_enabled(int enabled);
-void engine_set_pptp_runtime_config(const char *helper_path, const char *bind_iface);
-void engine_set_l2tp_runtime_config(const char *helper_path, const char *bind_iface, const char *bind_iface_v6,
-                                    int use_root, int v3_ip_encap);
-void engine_set_ipsec_cert_config(int auth_mode, const char *client_cert_pem, const char *client_key_pem,
-                                  const char *ca_cert_pem, int has_custom_ca, int verify_server_cert);
 int engine_probe_root_access(int timeout_ms);
 
-int tunnel_loop_run(int tun_fd, const char *server, const char *user, const char *password, const char *psk,
-                    int tun_mtu, int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode,
-                    int sw_compression_mode, int multilink_mode, int disable_ipv6);
-
 /** Phase 1: L2TP (IKE+L2TP+PPP) or PPTP (TCP 1723+GRE+PPP/MPPE) negotiation (no TUN fd needed). */
-int tunnel_negotiate(const char *server, const char *user, const char *password, const char *psk, int tun_mtu,
-                     int protocol, int ppp_auth, int mppe_mode, int lcp_extensions_mode, int sw_compression_mode,
-                     int multilink_mode, int disable_ipv6);
+int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out);
 
-/* Worker-local failure: kind 1=MS-CHAP, 2=StopCCN, 3=CDN, 4=CHAP, 5=PAP.
+/* Worker-local failure: kind 1=MS-CHAP, 2=StopCCN, 3=CDN, 4=CHAP, 5=PAP, 6=PPTP-ctrl, 7=PPTP-call, 8=PPTP-cdn.
  * No peer-provided text or credentials cross this diagnostic boundary. */
 void tunnel_set_failure(int kind, int code, int general_error);
 void tunnel_get_failure(int out[3]);
 
-/** After successful tunnel_negotiate(), copies negotiated IP state, addresses, DNS, MTU, and connected peer IP. */
-void tunnel_negotiated_ip_state(int *have_ipv4, int *have_ipv6);
-void tunnel_negotiated_client_ipv4(uint8_t out[4]);
-void tunnel_negotiated_dns_ipv4(uint8_t primary_out[4], uint8_t secondary_out[4]);
-void tunnel_negotiated_client_ipv6(uint8_t out[16], int *prefix_len_out);
-void tunnel_negotiated_dns_ipv6(uint8_t primary_out[16], uint8_t secondary_out[16]);
-void tunnel_negotiated_peer_ip(int *af_out, uint8_t out[16]);
-int tunnel_negotiated_mtu(void);
-
-/** Phase 2: poll loop over TUN + ESP. Call after VPN establish(). Requires prior tunnel_negotiate() success. */
+/** Phase 2: poll loop over TUN + carrier. Call after VPN establish(). Requires prior tunnel_negotiate() success. */
 int tunnel_run_loop(int tun_fd);
 
 /** Proxy-only packet bridge. Requires prior tunnel_negotiate(). */
@@ -137,6 +166,7 @@ ssize_t tunnel_vpn_dns_dequeue_query_wait(uint8_t *packet, size_t len, int timeo
 /** Inject DNS response bytes toward TUN via tunnel loop. */
 int tunnel_vpn_dns_write_response_packet(const uint8_t *packet, size_t len);
 /** Cooperative stop flag (set from JNI); poll in native loops. */
+void tunnel_loop_stop(void);
 int tunnel_should_stop(void);
 
 /* Do not pass secrets as format args. */

@@ -144,6 +144,19 @@ if(TUNNEL_FORGE_NATIVE_PROTOCOL_TESTS OR TUNNEL_FORGE_MBEDTLS_INCLUDE_DIR)
   add_executable(test_ppp_comp test_ppp_comp.c)
   target_link_libraries(test_ppp_comp PRIVATE tf_native_ppp_crypto mbedcrypto)
   add_test(NAME ppp_comp COMMAND test_ppp_comp)
+
+  add_executable(
+    test_vpn_dns_intercept
+    test_vpn_dns_intercept.c
+    ../../android/app/src/main/cpp/vpn_dns_intercept.c
+    ../../android/app/src/main/cpp/packet_endpoint.c
+  )
+  target_include_directories(test_vpn_dns_intercept PRIVATE stubs ../../android/app/src/main/cpp)
+  target_link_libraries(test_vpn_dns_intercept PRIVATE tf_native_common Threads::Threads)
+  if(WIN32)
+    target_link_libraries(test_vpn_dns_intercept PRIVATE tf_win32_compat)
+  endif()
+  add_test(NAME vpn_dns_intercept COMMAND test_vpn_dns_intercept)
 endif()
 
 add_executable(test_ppp_vj test_ppp_vj.c)

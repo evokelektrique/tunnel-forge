@@ -1,25 +1,25 @@
-import 'dart:async';
-
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 import 'support/fake_diagnostics_bridge.dart';
+import 'support/fake_profile_transfer_bridge.dart';
 
 class _FakeSubBridge extends SubscriptionBridge {
   @override
@@ -42,28 +42,13 @@ class _FakeSubHttpClient implements SubscriptionHttpClient {
       'tf://sub.secret.example?displayName=SubNode&user=alice&password=pw&psk=k';
 }
 
-class _FakeProfileTransferRepository implements ProfileTransferRepository {
-  final StreamController<IncomingProfileTransfer> _controller =
-      StreamController<IncomingProfileTransfer>.broadcast();
-
-  @override
-  Stream<IncomingProfileTransfer> get incomingTransfers => _controller.stream;
-
-  @override
-  Future<List<IncomingProfileTransfer>> start() async => const [];
-
-  @override
-  Future<void> dispose() => _controller.close();
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   late SharedPreferences prefs;
   late ProfileStore store;
-  late ProfilesRepositoryImpl profilesRepository;
-  late LogsRepositoryImpl logsRepository;
-  late _FakeProfileTransferRepository transferRepository;
+  late DiagnosticsLogStore logsRepository;
+  late FakeProfileTransferBridge transferRepository;
 
   setUp(() async {
     SharedPreferences.setMockInitialValues({});
@@ -72,12 +57,11 @@ void main() {
       prefsOverride: prefs,
       secretsOverride: MemorySecretStore(),
     );
-    profilesRepository = ProfilesRepositoryImpl(store);
-    logsRepository = LogsRepositoryImpl(
+    logsRepository = DiagnosticsLogStore(
       prefsOverride: prefs,
       bridgeOverride: FakeDiagnosticsBridge(),
     );
-    transferRepository = _FakeProfileTransferRepository();
+    transferRepository = FakeProfileTransferBridge();
   });
 
   tearDown(() async {
@@ -88,16 +72,13 @@ void main() {
   test(
     'ProfileFormBloc logs redacted create, update, and validation blocks',
     () async {
-      final createBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final createBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(createBloc.close);
 
       createBloc.add(const ProfileFormStarted(null));
       await Future<void>.delayed(Duration.zero);
 
-      createBloc.add(const ProfileFormServerChanged(''));
+      createBloc.add(const ProfileFormDraftUpdated(server: ''));
       createBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(
@@ -105,11 +86,15 @@ void main() {
         contains('Profile save blocked: empty server'),
       );
 
-      createBloc.add(const ProfileFormDisplayNameChanged('Secret "Home" VPN'));
-      createBloc.add(const ProfileFormServerChanged('vpn.secret-home.example'));
-      createBloc.add(const ProfileFormUserChanged('alice'));
-      createBloc.add(const ProfileFormPasswordChanged('hunter2'));
-      createBloc.add(const ProfileFormPskChanged('psk-secret'));
+      createBloc.add(
+        const ProfileFormDraftUpdated(
+          displayName: 'Secret "Home" VPN',
+          server: 'vpn.secret-home.example',
+          user: 'alice',
+          password: 'hunter2',
+          psk: 'psk-secret',
+        ),
+      );
       createBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
 
@@ -126,15 +111,14 @@ void main() {
       expect(createdLog.message, isNot(contains('psk-secret')));
 
       final createdId = createBloc.state.profileId;
-      final editBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final editBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(editBloc.close);
 
       editBloc.add(ProfileFormStarted(createdId));
       await Future<void>.delayed(Duration.zero);
-      editBloc.add(const ProfileFormDisplayNameChanged('Updated Office'));
+      editBloc.add(
+        const ProfileFormDraftUpdated(displayName: 'Updated Office'),
+      );
       editBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
 
@@ -176,9 +160,9 @@ void main() {
       }
 
       final bloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
       );
       addTearDown(bloc.close);
 
@@ -323,19 +307,20 @@ void main() {
   test(
     'ProfileFormBloc assigns lowest unused Profile #N and falls back on blank save',
     () async {
-      final firstBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final firstBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(firstBloc.close);
 
       firstBloc.add(const ProfileFormStarted(null));
       await Future<void>.delayed(Duration.zero);
       expect(firstBloc.state.displayName, 'Profile #1');
 
-      firstBloc.add(const ProfileFormServerChanged('one.example.com'));
-      firstBloc.add(const ProfileFormPskChanged('psk-one'));
-      firstBloc.add(const ProfileFormDisplayNameChanged('   '));
+      firstBloc.add(
+        const ProfileFormDraftUpdated(
+          server: 'one.example.com',
+          psk: 'psk-one',
+          displayName: '   ',
+        ),
+      );
       firstBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(firstBloc.state.saved, isTrue);
@@ -344,32 +329,30 @@ void main() {
       expect(afterFirst.map((p) => p.displayName), ['Profile #1']);
       final firstId = afterFirst.single.id;
 
-      final secondBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final secondBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(secondBloc.close);
 
       secondBloc.add(const ProfileFormStarted(null));
       await Future<void>.delayed(Duration.zero);
       expect(secondBloc.state.displayName, 'Profile #2');
 
-      secondBloc.add(const ProfileFormServerChanged('two.example.com'));
-      secondBloc.add(const ProfileFormPskChanged('psk-two'));
+      secondBloc.add(
+        const ProfileFormDraftUpdated(
+          server: 'two.example.com',
+          psk: 'psk-two',
+        ),
+      );
       secondBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(secondBloc.state.saved, isTrue);
 
       // Editing Profile #1 with a blank name keeps Profile #1 instead of bumping to #3.
-      final editFirstBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final editFirstBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(editFirstBloc.close);
 
       editFirstBloc.add(ProfileFormStarted(firstId));
       await Future<void>.delayed(Duration.zero);
-      editFirstBloc.add(const ProfileFormDisplayNameChanged(''));
+      editFirstBloc.add(const ProfileFormDraftUpdated(displayName: ''));
       editFirstBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(editFirstBloc.state.saved, isTrue);
@@ -380,15 +363,12 @@ void main() {
       // Delete Profile #1, then edit Profile #2 with blank name -> reuses Profile #1.
       await store.deleteProfile(firstId);
       final secondId = profiles.last.id;
-      final editSecondBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
-      );
+      final editSecondBloc = ProfileFormBloc(store, logStore: logsRepository);
       addTearDown(editSecondBloc.close);
 
       editSecondBloc.add(ProfileFormStarted(secondId));
       await Future<void>.delayed(Duration.zero);
-      editSecondBloc.add(const ProfileFormDisplayNameChanged('  '));
+      editSecondBloc.add(const ProfileFormDraftUpdated(displayName: '  '));
       editSecondBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
       expect(editSecondBloc.state.saved, isTrue);
@@ -413,9 +393,9 @@ void main() {
       });
 
       final bloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
       );
       addTearDown(bloc.close);
 
@@ -479,16 +459,17 @@ void main() {
     expect(await store.loadLastProfileId(), 'p1');
 
     final bloc = ProfileFormBloc(
-      profilesRepository,
-      logsRepository: logsRepository,
+      store,
+      logStore: logsRepository,
       canSelectAsLastProfile: () => false,
     );
     addTearDown(bloc.close);
 
     bloc.add(const ProfileFormStarted(null));
     await Future<void>.delayed(Duration.zero);
-    bloc.add(const ProfileFormServerChanged('other.example'));
-    bloc.add(const ProfileFormPskChanged('other-psk'));
+    bloc.add(
+      const ProfileFormDraftUpdated(server: 'other.example', psk: 'other-psk'),
+    );
     bloc.add(const ProfileFormSaveRequested());
     await Future<void>.delayed(Duration.zero);
 
@@ -522,9 +503,9 @@ void main() {
       await store.setLastProfileId('p1');
 
       final bloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
       );
       addTearDown(bloc.close);
 
@@ -581,20 +562,24 @@ void main() {
     'ProfileFormBloc logs l2tpv3Mode, changed fields on update, and unrooted ip115 coercion',
     () async {
       final bloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
+        store,
+        logStore: logsRepository,
         isRootDetected: () async => false,
       );
       addTearDown(bloc.close);
 
       bloc.add(const ProfileFormStarted(null));
       await Future<void>.delayed(Duration.zero);
-      bloc.add(const ProfileFormDisplayNameChanged('Secret V3'));
-      bloc.add(const ProfileFormProtocolChanged(TunnelProtocol.l2tpv3));
-      bloc.add(const ProfileFormL2tpv3ModeChanged(L2tpv3Mode.ip115));
-      bloc.add(const ProfileFormServerChanged('v3.secret.example'));
-      bloc.add(const ProfileFormPasswordChanged('pw1'));
-      bloc.add(const ProfileFormPskChanged('v3-psk'));
+      bloc.add(
+        const ProfileFormDraftUpdated(
+          displayName: 'Secret V3',
+          protocol: TunnelProtocol.l2tpv3,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+          server: 'v3.secret.example',
+          password: 'pw1',
+          psk: 'v3-psk',
+        ),
+      );
       bloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
 
@@ -620,17 +605,21 @@ void main() {
       logsRepository.clear();
 
       final editBloc = ProfileFormBloc(
-        profilesRepository,
-        logsRepository: logsRepository,
+        store,
+        logStore: logsRepository,
         isRootDetected: () async => true,
       );
       addTearDown(editBloc.close);
 
       editBloc.add(ProfileFormStarted(savedProfile.id));
       await Future<void>.delayed(Duration.zero);
-      editBloc.add(const ProfileFormL2tpv3ModeChanged(L2tpv3Mode.ip115));
-      editBloc.add(const ProfileFormMtuChanged('1360'));
-      editBloc.add(const ProfileFormPasswordChanged('pw2'));
+      editBloc.add(
+        const ProfileFormDraftUpdated(
+          l2tpv3Mode: L2tpv3Mode.ip115,
+          mtu: '1360',
+          password: 'pw2',
+        ),
+      );
       editBloc.add(const ProfileFormSaveRequested());
       await Future<void>.delayed(Duration.zero);
 
@@ -680,9 +669,9 @@ void main() {
       );
 
       final unrootedBloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
         isRootDetected: () async => false,
       );
       addTearDown(unrootedBloc.close);
@@ -798,9 +787,9 @@ void main() {
 
       // 5. Rooted device preserves ip115 and shows normal toast.
       final rootedBloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
         isRootDetected: () async => true,
       );
       addTearDown(rootedBloc.close);
@@ -837,23 +826,25 @@ void main() {
   test(
     'ProfilesBloc logs subscription add and edit without leaking URLs or names',
     () async {
+      final subStore = SubscriptionStore(profileStore: store);
       final subBridge = _FakeSubBridge();
       final subHttp = _FakeSubHttpClient();
       final syncService = SubscriptionSyncService(
-        profileStore: store,
+        subscriptionStore: subStore,
+        settingsStore: AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: MemorySecretStore(),
+        ),
         bridge: subBridge,
         httpClient: subHttp,
       );
-      final subsRepo = SubscriptionsRepositoryImpl(
-        profileStore: store,
-        bridge: subBridge,
-        syncService: syncService,
-      );
       final bloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        subscriptionsRepository: subsRepo,
-        logsRepository: logsRepository,
+        subscriptionStore: subStore,
+        subscriptionSyncService: syncService,
+        subscriptionBridge: subBridge,
+        logStore: logsRepository,
       );
       addTearDown(bloc.close);
 
@@ -882,7 +873,7 @@ void main() {
         isTrue,
       );
 
-      final savedSub = (await store.loadSubscriptions()).single;
+      final savedSub = (await subStore.loadSubscriptions()).single;
       bloc.add(
         ProfilesSubscriptionEditRequested(
           subscription: savedSub.copyWith(
@@ -920,9 +911,9 @@ void main() {
     'ProfilesBloc best-effort tfpFiles batch imports single and bundled files, reports partial failures, and handles total failure',
     () async {
       final bloc = ProfilesBloc(
-        profilesRepository,
+        store,
         transferRepository,
-        logsRepository: logsRepository,
+        logStore: logsRepository,
         isRootDetected: () async => false,
       );
       addTearDown(bloc.close);

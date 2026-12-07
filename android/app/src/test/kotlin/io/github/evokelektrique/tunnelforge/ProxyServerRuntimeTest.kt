@@ -277,7 +277,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -325,7 +325,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -544,7 +544,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -601,7 +601,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -654,7 +654,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -705,7 +705,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -755,7 +755,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -809,7 +809,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -866,7 +866,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -964,7 +964,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(9, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1023,7 +1023,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1073,7 +1073,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1117,7 +1117,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(7, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -1210,7 +1210,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1254,7 +1254,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1345,7 +1345,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1398,7 +1398,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(7, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1568,7 +1568,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -1612,7 +1612,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
                         override fun awaitConnected(timeoutMs: Long) = Unit
                         override fun pumpBidirectional(client: ProxyClientConnection) = Unit
@@ -1707,7 +1707,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -1817,7 +1817,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) {
@@ -1884,7 +1884,7 @@ class ProxyServerRuntimeTest {
         val transport =
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                    object : ProxyTransportSession {
+                    object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                         override fun awaitConnected(timeoutMs: Long) = Unit
@@ -1949,7 +1949,7 @@ class ProxyServerRuntimeTest {
             object : ProxyTransport {
                 override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
                     requests.add(request)
-                    return object : ProxyTransportSession {
+                    return object : StubProxyTransportSession() {
                         override val descriptor = ProxySessionDescriptor(1, request, 0)
                         override fun awaitConnected(timeoutMs: Long) = Unit
                         override fun pumpBidirectional(client: ProxyClientConnection) = Unit
@@ -2530,7 +2530,7 @@ class ProxyServerRuntimeTest {
                 transport =
                     object : ProxyTransport {
                         override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                            object : ProxyTransportSession {
+                            object : StubProxyTransportSession() {
                                 override val descriptor = ProxySessionDescriptor(1, request, 0)
 
                                 override fun awaitConnected(timeoutMs: Long) {
@@ -2720,7 +2720,7 @@ class ProxyServerRuntimeTest {
     }
 
     private fun successfulSession(request: ProxyConnectRequest): ProxyTransportSession =
-        object : ProxyTransportSession {
+        object : StubProxyTransportSession() {
             override val descriptor = ProxySessionDescriptor(1, request, 0)
 
             override fun awaitConnected(timeoutMs: Long) = Unit
@@ -2731,7 +2731,7 @@ class ProxyServerRuntimeTest {
         }
 
     private fun blockingSession(request: ProxyConnectRequest, releasePump: CountDownLatch): ProxyTransportSession =
-        object : ProxyTransportSession {
+        object : StubProxyTransportSession() {
             override val descriptor = ProxySessionDescriptor(1, request, 0)
 
             override fun awaitConnected(timeoutMs: Long) = Unit

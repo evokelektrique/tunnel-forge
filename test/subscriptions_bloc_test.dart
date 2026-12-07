@@ -1,30 +1,15 @@
-import 'dart:async';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 
-class _EmptyTransferRepo implements ProfileTransferRepository {
-  final StreamController<IncomingProfileTransfer> _controller =
-      StreamController<IncomingProfileTransfer>.broadcast();
-
-  @override
-  Stream<IncomingProfileTransfer> get incomingTransfers => _controller.stream;
-
-  @override
-  Future<List<IncomingProfileTransfer>> start() async => const [];
-
-  @override
-  Future<void> dispose() => _controller.close();
-}
+import 'support/fake_profile_transfer_bridge.dart';
 
 class _RecordingBridge extends SubscriptionBridge {
   final List<List<Subscription>> syncedSchedules = [];
@@ -89,30 +74,32 @@ void main() {
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
       );
+      final subscriptionStore = SubscriptionStore(profileStore: store);
       final bridge = _RecordingBridge();
       final http = _StubHttpClient();
       var now = DateTime.utc(2026, 11, 20, 10, 0);
       final syncService = SubscriptionSyncService(
-        profileStore: store,
+        subscriptionStore: subscriptionStore,
+        settingsStore: AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: MemorySecretStore(),
+        ),
         bridge: bridge,
         httpClient: http,
         clock: () => now,
       );
-      final subsRepo = SubscriptionsRepositoryImpl(
-        profileStore: store,
-        syncService: syncService,
-        bridge: bridge,
-      );
-      final transferRepo = _EmptyTransferRepo();
+      final transferBridge = FakeProfileTransferBridge();
       final bloc = ProfilesBloc(
-        ProfilesRepositoryImpl(store),
-        transferRepo,
-        subscriptionsRepository: subsRepo,
+        store,
+        transferBridge,
+        subscriptionStore: subscriptionStore,
+        subscriptionSyncService: syncService,
+        subscriptionBridge: bridge,
         clock: () => now,
       );
       addTearDown(() async {
         await bloc.close();
-        await transferRepo.dispose();
+        await transferBridge.dispose();
       });
 
       bloc.add(const ProfilesStarted());
@@ -197,6 +184,7 @@ void main() {
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
       );
+      final subscriptionStore = SubscriptionStore(profileStore: store);
       final bridge = _RecordingBridge();
       final http = _StubHttpClient()
         ..body =
@@ -204,26 +192,27 @@ void main() {
             'tf://b.example.com?displayName=Node+B&user=u&password=p2&psk=k2';
       final now = DateTime.utc(2026, 11, 20, 10, 0);
       final syncService = SubscriptionSyncService(
-        profileStore: store,
+        subscriptionStore: subscriptionStore,
+        settingsStore: AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: MemorySecretStore(),
+        ),
         bridge: bridge,
         httpClient: http,
         clock: () => now,
       );
-      final subsRepo = SubscriptionsRepositoryImpl(
-        profileStore: store,
-        syncService: syncService,
-        bridge: bridge,
-      );
-      final transferRepo = _EmptyTransferRepo();
+      final transferBridge = FakeProfileTransferBridge();
       final bloc = ProfilesBloc(
-        ProfilesRepositoryImpl(store),
-        transferRepo,
-        subscriptionsRepository: subsRepo,
+        store,
+        transferBridge,
+        subscriptionStore: subscriptionStore,
+        subscriptionSyncService: syncService,
+        subscriptionBridge: bridge,
         clock: () => now,
       );
       addTearDown(() async {
         await bloc.close();
-        await transferRepo.dispose();
+        await transferBridge.dispose();
       });
 
       bloc.add(const ProfilesStarted());

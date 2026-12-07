@@ -4,7 +4,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
 import 'package:tunnel_forge/core/platform/app_update_contract.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
 
 class AppUpdateBridge {
   AppUpdateBridge({MethodChannel? channel})

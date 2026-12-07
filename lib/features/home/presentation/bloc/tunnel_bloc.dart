@@ -4,15 +4,17 @@ import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/services.dart';
 
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
-import 'package:tunnel_forge/l10n/app_localizations.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
-import '../../../home/domain/home_models.dart';
-import '../../../home/domain/home_repositories.dart';
-import '../../../home/domain/log_redaction.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_session_config.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 sealed class TunnelEvent extends Equatable {
   const TunnelEvent();
@@ -26,21 +28,21 @@ final class TunnelStarted extends TunnelEvent {
 }
 
 final class TunnelConnectRequested extends TunnelEvent {
-  const TunnelConnectRequested(this.request);
+  const TunnelConnectRequested(this.config);
 
-  final TunnelConnectRequest request;
+  final TunnelSessionConfig config;
 
   @override
-  List<Object?> get props => [request];
+  List<Object?> get props => [config];
 }
 
 final class TunnelReconnectRequested extends TunnelEvent {
-  const TunnelReconnectRequested(this.request);
+  const TunnelReconnectRequested(this.config);
 
-  final TunnelConnectRequest request;
+  final TunnelSessionConfig config;
 
   @override
-  List<Object?> get props => [request];
+  List<Object?> get props => [config];
 }
 
 final class TunnelDisconnectRequested extends TunnelEvent {
@@ -127,6 +129,14 @@ class TunnelState extends Equatable {
   final ProxyExposure? proxyExposure;
   final HomeMessage? message;
 
+  /// True when a tunnel or pending connect is running and accepting actions.
+  bool get isActiveForAction =>
+      (tunnelUp || awaitingTunnel) && !busy && !stopRequested;
+
+  /// True when tunnel activity locks routing/mode edits and auto-select on import.
+  bool get isBusyOrActive =>
+      busy || stopRequested || tunnelUp || awaitingTunnel;
+
   TunnelState copyWith({
     bool? busy,
     bool? tunnelUp,
@@ -185,8 +195,7 @@ class TunnelState extends Equatable {
 }
 
 class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
-  TunnelBloc(this._tunnelRepository, this._logsRepository)
-    : super(const TunnelState()) {
+  TunnelBloc(this._vpnClient, this._logStore) : super(const TunnelState()) {
     on<TunnelStarted>(_onStarted);
     on<TunnelRuntimeSyncRequested>(_onRuntimeSyncRequested);
     on<TunnelConnectRequested>(_onConnectRequested);
@@ -199,8 +208,8 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     on<TunnelDisconnectTimedOut>(_onDisconnectTimedOut);
   }
 
-  final TunnelRepository _tunnelRepository;
-  final LogsRepository _logsRepository;
+  final VpnClient _vpnClient;
+  final DiagnosticsLogStore _logStore;
   StreamSubscription<TunnelHostUpdate>? _tunnelStatesSub;
   StreamSubscription<EngineLogMessage>? _engineLogsSub;
   StreamSubscription<ProxyExposure>? _proxyExposureSub;
@@ -216,13 +225,13 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     _tunnelStatesSub?.cancel();
     _engineLogsSub?.cancel();
     _proxyExposureSub?.cancel();
-    _tunnelStatesSub = _tunnelRepository.tunnelStates.listen((update) {
+    _tunnelStatesSub = _vpnClient.tunnelStates.listen((update) {
       add(TunnelHostStateReceived(update));
     });
-    _engineLogsSub = _tunnelRepository.engineLogs.listen((message) {
+    _engineLogsSub = _vpnClient.engineLogs.listen((message) {
       add(TunnelEngineLogReceived(message));
     });
-    _proxyExposureSub = _tunnelRepository.proxyExposures.listen((exposure) {
+    _proxyExposureSub = _vpnClient.proxyExposures.listen((exposure) {
       add(TunnelProxyExposureReceived(exposure));
     });
     await _runRuntimeBootstrap(emit);
@@ -264,7 +273,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         (state.awaitingTunnel && !state.tunnelUp)) {
       return;
     }
-    await _startConnect(event.request, emit);
+    await _startConnect(event.config, emit);
   }
 
   Future<void> _onReconnectRequested(
@@ -280,100 +289,21 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     }
     final hadActiveSession = state.tunnelUp || state.awaitingTunnel;
     await _startConnect(
-      event.request,
+      event.config,
       emit,
       replaceActiveSession: hadActiveSession,
     );
   }
 
-  bool _validateConnectRequest(
-    TunnelConnectRequest request,
-    Emitter<TunnelState> emit,
-  ) {
-    final t = AppL10n.current;
-    final proxyMode = request.connectionMode == ConnectionMode.proxyOnly;
-    final host = request.server.trim();
-    if (!proxyMode && host.isEmpty) {
-      _toast(emit, t.enterServerHostname, error: true);
-      _logWarning('Connect blocked: empty server', tag: 'tunnel');
-      return false;
-    }
-    if (proxyMode && request.activeProfileId == null) {
-      _toast(emit, t.selectSavedProfileForProxy, error: true);
-      _logWarning(
-        'Connect blocked: proxy mode requires a saved profile',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    if (!ProxySettings.isAllowedPort(request.proxySettings.httpPort) ||
-        !ProxySettings.isAllowedPort(request.proxySettings.socksPort)) {
-      _toast(emit, t.proxyPortsInvalidRange, error: true);
-      _logWarning(
-        'Connect blocked: invalid proxy ports http=${request.proxySettings.httpPort} socks=${request.proxySettings.socksPort}',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    if (request.proxySettings.httpPort == request.proxySettings.socksPort) {
-      _toast(emit, t.proxyPortsDifferentShort, error: true);
-      _logWarning(
-        'Connect blocked: proxy ports collide http=${request.proxySettings.httpPort} socks=${request.proxySettings.socksPort}',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    if (request.proxySettings.requiresAuthCredentials) {
-      _toast(emit, t.proxyAuthCredentialsRequired, error: true);
-      _logWarning(
-        'Connect blocked: proxy authentication enabled without credentials',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    final effectiveIpsecAuth = request.effectiveIpsecAuth;
-    if (!request.protocol.isPptp &&
-        effectiveIpsecAuth == IpsecAuthMethod.psk &&
-        request.psk.isEmpty) {
-      _toast(emit, t.connectBlockedMissingPsk, error: true);
-      _logWarning(
-        'Connect blocked: IPsec PSK auth selected without a pre-shared key',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    if (!request.protocol.isPptp &&
-        effectiveIpsecAuth == IpsecAuthMethod.certificate &&
-        (request.clientCert.trim().isEmpty ||
-            request.clientKey.trim().isEmpty)) {
-      _toast(emit, t.connectBlockedMissingCert, error: true);
-      _logWarning(
-        'Connect blocked: IPsec certificate auth selected without client certificate or key',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    final splitTunnelSettings = request.splitTunnelSettings;
-    if (!proxyMode &&
-        splitTunnelSettings.enabled &&
-        splitTunnelSettings.mode == SplitTunnelMode.inclusive &&
-        splitTunnelSettings.inclusivePackages.isEmpty) {
-      _toast(emit, t.selectAppsForInclusiveSplitTunnel, error: true);
-      _logWarning(
-        'Connect blocked: inclusive split tunneling is enabled with an empty app list',
-        tag: 'tunnel',
-      );
-      return false;
-    }
-    return true;
-  }
-
   Future<void> _startConnect(
-    TunnelConnectRequest request,
+    TunnelSessionConfig config,
     Emitter<TunnelState> emit, {
     bool replaceActiveSession = false,
   }) async {
-    if (!_validateConnectRequest(request, emit)) {
+    final validationError = config.validateForConnect(AppL10n.current);
+    if (validationError != null) {
+      _toast(emit, validationError.userMessage, error: true);
+      _logWarning(validationError.logReason, tag: 'tunnel');
       return;
     }
     final previousAttemptId = state.activeAttemptId ?? '';
@@ -382,9 +312,9 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       _cancelAwaitTimer();
       _cancelDisconnectTimer();
     }
-    final proxyMode = request.connectionMode == ConnectionMode.proxyOnly;
-    final host = request.server.trim();
-    final splitTunnelSettings = request.splitTunnelSettings;
+    final proxyMode = config.connectionMode == ConnectionMode.proxyOnly;
+    final host = config.server.trim();
+    final splitTunnelSettings = config.splitTunnelSettings;
 
     final attemptId = _newAttemptId();
     emit(
@@ -393,7 +323,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         tunnelUp: replaceActiveSession ? false : null,
         awaitingTunnel: replaceActiveSession ? false : null,
         recoveryPhase: replaceActiveSession ? TunnelRecoveryPhase.none : null,
-        connectionMode: request.connectionMode,
+        connectionMode: config.connectionMode,
         tunnelIpStack: TunnelIpStack.unknown,
         activeAttemptId: attemptId,
         connectStartedAt: DateTime.now(),
@@ -410,7 +340,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           'Requesting VPN permission (if needed)... attempt=$attemptId',
           tag: 'tunnel',
         );
-        final ok = await _tunnelRepository.prepareVpn();
+        final ok = await _vpnClient.prepareVpn();
         if (!ok) {
           _logWarning(
             'VPN permission denied or cancelled attempt=$attemptId',
@@ -418,7 +348,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           );
           if (replaceActiveSession) {
             try {
-              await _tunnelRepository.disconnect(
+              await _vpnClient.disconnect(
                 connectionMode: previousConnectionMode,
                 attemptId: previousAttemptId,
               );
@@ -445,26 +375,26 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         );
       }
 
-      final dnsLog = request.dnsAutomatic
+      final dnsLog = config.dnsAutomatic
           ? 'automatic(ppp)'
-          : request.dnsServers
+          : config.dnsServers
                 .map((entry) => '${entry.host}[${entry.protocol.shortLabel}]')
                 .join(', ');
-      final effectiveIpsecAuth = request.effectiveIpsecAuth;
-      final pskSummary = request.protocol.isPptp
+      final effectiveIpsecAuth = config.effectiveIpsecAuth;
+      final pskSummary = config.protocol.isPptp
           ? 'n/a (PPTP)'
           : switch (effectiveIpsecAuth) {
               IpsecAuthMethod.none => 'off (cleartext L2TP if server allows)',
               IpsecAuthMethod.psk => 'on',
               IpsecAuthMethod.certificate =>
-                'cert (verifyServer=${request.verifyServerCert} customCa=${request.caCert.isNotEmpty})',
+                'cert (verifyServer=${config.verifyServerCert} customCa=${config.caCert.isNotEmpty})',
             };
       _logDebug(
-        'Profile: protocol=${request.protocol.jsonValue} pppAuth=${request.pppAuth.jsonValue} mppe=${request.mppeMode.jsonValue} lcpExt=${request.lcpExtensions.jsonValue} swComp=${request.swCompression.jsonValue} multilink=${request.multilink.jsonValue} server=$host user=${request.user.isEmpty ? '(empty)' : request.user} dns=$dnsLog mtu=${request.mtu?.toString() ?? 'auto'} '
+        'Profile: protocol=${config.protocol.jsonValue} pppAuth=${config.pppAuth.jsonValue} mppe=${config.mppeMode.jsonValue} lcpExt=${config.lcpExtensions.jsonValue} swComp=${config.swCompression.jsonValue} multilink=${config.multilink.jsonValue} server=$host user=${config.user.isEmpty ? '(empty)' : config.user} dns=$dnsLog mtu=${config.mtu?.toString() ?? 'auto'} '
         'psk=$pskSummary '
-        'mode=${request.connectionMode.jsonValue} splitTunnelEnabled=${splitTunnelSettings.enabled} splitTunnelMode=${splitTunnelSettings.mode.jsonValue} '
+        'mode=${config.connectionMode.jsonValue} splitTunnelEnabled=${splitTunnelSettings.enabled} splitTunnelMode=${splitTunnelSettings.mode.jsonValue} '
         'inclusiveApps=${splitTunnelSettings.inclusivePackages.length} exclusiveApps=${splitTunnelSettings.exclusivePackages.length} '
-        'http=${request.proxySettings.httpPort} socks=${request.proxySettings.socksPort} lan=${request.proxySettings.allowLanConnections ? 'on' : 'off'} auth=${request.proxySettings.authEnabled ? 'on' : 'off'} '
+        'http=${config.proxySettings.httpPort} socks=${config.proxySettings.socksPort} lan=${config.proxySettings.allowLanConnections ? 'on' : 'off'} auth=${config.proxySettings.authEnabled ? 'on' : 'off'} '
         'attempt=$attemptId',
         tag: 'tunnel',
       );
@@ -480,46 +410,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         emit,
         proxyMode ? AppL10n.current.startingProxy : AppL10n.current.connecting,
       );
-      await _tunnelRepository.connect(
-        TunnelConnectRequest(
-          activeProfileId: request.activeProfileId,
-          profileName: request.profileName,
-          server: request.server,
-          user: request.user,
-          password: request.password,
-          psk: effectiveIpsecAuth == IpsecAuthMethod.psk ? request.psk : '',
-          ipsecAuth: effectiveIpsecAuth,
-          verifyServerCert: request.protocol.isPptp || request.verifyServerCert,
-          clientCert: effectiveIpsecAuth == IpsecAuthMethod.certificate
-              ? request.clientCert
-              : '',
-          clientKey: effectiveIpsecAuth == IpsecAuthMethod.certificate
-              ? request.clientKey
-              : '',
-          caCert: effectiveIpsecAuth == IpsecAuthMethod.certificate
-              ? request.caCert
-              : '',
-          protocol: request.protocol,
-          pppAuth: request.pppAuth,
-          mppeMode: request.protocol.isPptp ? request.mppeMode : MppeMode.auto,
-          lcpExtensions: request.lcpExtensions,
-          swCompression: request.swCompression,
-          multilink: request.multilink,
-          disableIpv6: request.disableIpv6,
-          forceUserspaceVpn:
-              !request.protocol.isPptp && request.forceUserspaceVpn,
-          l2tpv3Mode: request.protocol == TunnelProtocol.l2tpv3
-              ? request.l2tpv3Mode
-              : L2tpv3Mode.udp1701,
-          dnsAutomatic: request.dnsAutomatic,
-          dnsServers: request.dnsServers,
-          mtu: request.mtu,
-          connectionMode: request.connectionMode,
-          splitTunnelSettings: request.splitTunnelSettings,
-          proxySettings: request.proxySettings,
-          attemptId: attemptId,
-        ),
-      );
+      await _vpnClient.connect(config, attemptId: attemptId);
       _logDebug(
         'Connect acknowledged; waiting for ${proxyMode ? 'proxy readiness' : 'TUN'} from Android... attempt=$attemptId',
         tag: 'tunnel',
@@ -568,7 +459,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       tag: 'tunnel',
     );
     try {
-      await _tunnelRepository.disconnect(
+      await _vpnClient.disconnect(
         connectionMode: state.connectionMode,
         attemptId: disconnectAttemptId,
       );
@@ -830,7 +721,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     TunnelEngineLogReceived event,
     Emitter<TunnelState> emit,
   ) {
-    _logsRepository.append(
+    _logStore.append(
       LogEntry(
         timestamp: event.message.timestamp,
         level: event.message.level,
@@ -895,7 +786,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     if (!state.stopRequested || currentAttemptId != event.attemptId) {
       return;
     }
-    final runtimeState = await _tunnelRepository.getRuntimeState();
+    final runtimeState = await _vpnClient.getRuntimeState();
     if (runtimeState.state == VpnTunnelState.stopped) {
       _logWarning(
         'Android stop event did not arrive; runtime snapshot is idle${event.attemptId.isEmpty ? '' : ' attempt=${event.attemptId}'}',
@@ -948,7 +839,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
 
   Future<void> _bootstrapRuntimeState(Emitter<TunnelState> emit) async {
     if (state.busy || state.stopRequested) return;
-    final runtimeState = await _tunnelRepository.getRuntimeState();
+    final runtimeState = await _vpnClient.getRuntimeState();
     if (state.busy || state.stopRequested) return;
     if (runtimeState.state == VpnTunnelState.stopped) {
       if (state.tunnelUp ||
@@ -1107,7 +998,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
     required LogSource source,
     required String tag,
   }) {
-    _logsRepository.append(
+    _logStore.append(
       LogEntry(
         timestamp: DateTime.now(),
         level: level,

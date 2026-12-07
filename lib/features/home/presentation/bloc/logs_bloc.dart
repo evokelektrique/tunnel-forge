@@ -3,8 +3,10 @@ import 'dart:async';
 import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import '../../../home/domain/home_repositories.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
 
 sealed class LogsEvent extends Equatable {
   const LogsEvent();
@@ -99,11 +101,8 @@ class LogsState extends Equatable {
 }
 
 class LogsBloc extends Bloc<LogsEvent, LogsState> {
-  LogsBloc(
-    this._logsRepository,
-    this._settingsRepository,
-    this._tunnelRepository,
-  ) : super(const LogsState()) {
+  LogsBloc(this._logStore, this._settingsStore, this._vpnClient)
+    : super(const LogsState()) {
     on<LogsStarted>(_onStarted);
     on<LogsEntriesChanged>(_onEntriesChanged);
     on<LogsLevelChangeRequested>(_onLevelChangeRequested);
@@ -111,20 +110,20 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
     on<LogsCleared>(_onCleared);
   }
 
-  final LogsRepository _logsRepository;
-  final SettingsRepository _settingsRepository;
-  final TunnelRepository _tunnelRepository;
+  final DiagnosticsLogStore _logStore;
+  final AppSettingsStore _settingsStore;
+  final VpnClient _vpnClient;
   StreamSubscription<List<LogEntry>>? _entriesSub;
 
   Future<void> _onStarted(LogsStarted event, Emitter<LogsState> emit) async {
-    final level = await _settingsRepository.loadLogDisplayLevel();
+    final level = await _settingsStore.loadLogDisplayLevel();
     _entriesSub?.cancel();
-    _entriesSub = _logsRepository.entriesStream.listen((entries) {
+    _entriesSub = _logStore.entriesStream.listen((entries) {
       add(LogsEntriesChanged(entries));
     });
-    await _tunnelRepository.setLogLevel(LogDisplayLevel.debug);
-    await _logsRepository.loadPersisted();
-    final initialEntries = _logsRepository.entries;
+    await _vpnClient.setLogLevel(LogDisplayLevel.debug);
+    await _logStore.loadPersisted();
+    final initialEntries = _logStore.entries;
     emit(
       state.copyWith(
         level: level,
@@ -145,8 +144,8 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
     if (state.level == event.level) return;
     final previous = state.level;
     emit(state.copyWith(level: event.level));
-    await _settingsRepository.saveLogDisplayLevel(event.level);
-    _logsRepository.logDart(
+    await _settingsStore.saveLogDisplayLevel(event.level);
+    _logStore.logDart(
       LogLevel.debug,
       'logs',
       'Log level changed previous=${previous.storageValue} to=${event.level.storageValue}',
@@ -158,7 +157,7 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
   }
 
   void _onCleared(LogsCleared event, Emitter<LogsState> emit) {
-    _logsRepository.clear();
+    _logStore.clear();
   }
 
   @override

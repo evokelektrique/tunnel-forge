@@ -51,23 +51,8 @@ typedef struct {
 } ike_session_t;
 
 /**
- * Establishes transport for L2TP/UDP to @p server.
- * If @p psk is empty, skips IKE/IPsec and uses plaintext UDP.
- * Otherwise: IKEv1 Main Mode (PSK) with AES-128-CBC or 3DES phase-1 (MODP2048), Quick Mode ESP-UDP
- * (AES-128-CBC or 3DES-CBC / HMAC-SHA1-96). Without NAT-T, ESP+L2TP use UDP 1701 after IKE completes.
- * Returns 0 on success; fills @p esp with SPI/keys when IPsec is used.
- */
-int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp);
-
-/**
- * Root-capable L2TP IKEv1 connect with Kernel XFRM -> raw ESP / UDP4500 -> userspace VPN fallback.
- * When @p root_cfg is NULL or !root_cfg->use_root, behaves identically to ikev1_connect().
- */
-int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                     const l2tp_root_config_t *root_cfg, int disable_ipv6);
-
-/**
- * Full IKEv1 connect supporting None, PSK, and X.509 RSA Signature authentication.
+ * Full IKEv1 connect supporting None, PSK, and X.509 RSA Signature authentication,
+ * with optional Kernel XFRM / root helper backend when @p root_cfg->use_root is set.
  */
 int ikev1_connect_auth(const char *server, const ike_auth_config_t *auth_cfg, ike_session_t *ike, esp_keys_t *esp,
                        const l2tp_root_config_t *root_cfg, int disable_ipv6);

@@ -36,6 +36,8 @@ extern "C" {
 #define PPP_MP_MIN_MRRU 576u
 #define PPP_MP_MAX_MRRU 4096u
 #define PPP_MP_MAX_RX_SLOTS 16u
+#define PPP_MP_REORDER_GAP_FLUSH 4u
+#define PPP_MP_GAP_TIMEOUT_MS 50LL
 #define PPP_MP_MAX_FRAG_PAYLOAD 2048u
 
 typedef struct {
@@ -57,6 +59,7 @@ typedef struct {
   uint32_t rx_next_seq;
   int rx_seq_initialized;
   int rx_waiting_initial_begin;
+  int64_t rx_gap_since_ms;
   ppp_mp_rx_slot_t *rx_slots;
 } ppp_mp_state_t;
 
@@ -98,6 +101,25 @@ int ppp_mp_fragment_send(ppp_mp_state_t *s, const uint8_t *inner_pkt, size_t inn
  */
 int ppp_mp_reassemble(ppp_mp_state_t *s, const uint8_t *mp_payload, size_t mp_len, uint8_t *out, size_t cap,
                       size_t *out_len);
+
+/**
+ * Drain the next already-buffered complete PPP packet starting at `rx_next_seq` without feeding new wire bytes.
+ * Returns 1 when a complete packet is emitted into `out` (`*out_len` set), 0 when none is ready, -1 on error.
+ */
+int ppp_mp_drain(ppp_mp_state_t *s, uint8_t *out, size_t cap, size_t *out_len);
+
+/**
+ * Return 1 when inbound MP reassembly has buffered out-of-order or incomplete fragments waiting on a missing seq,
+ * 0 otherwise.
+ */
+int ppp_mp_has_pending_rx(const ppp_mp_state_t *s);
+
+/**
+ * Track elapsed wait time for an active RX gap and force-skip stale missing fragments once `timeout_ms` elapses.
+ * Returns 1 if a buffered complete packet becomes ready and is emitted into `out`, 0 if none, -1 on error.
+ */
+int ppp_mp_flush_expired(ppp_mp_state_t *s, int64_t now_ms, int64_t timeout_ms, uint8_t *out, size_t cap,
+                         size_t *out_len);
 
 #ifdef __cplusplus
 }

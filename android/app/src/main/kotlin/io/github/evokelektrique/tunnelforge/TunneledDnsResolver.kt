@@ -15,7 +15,7 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLParameters
 
 internal class TunneledDnsResolver(
-    private val bridge: ProxyPacketBridge,
+    private val bridge: TunneledOutboundPacketSink,
     private val clientIpv4: String? = null,
     private val dnsServers: List<ResolvedDnsServerConfig>,
     private val openTunneledSocket: (ResolvedDnsServerConfig) -> Socket,

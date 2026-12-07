@@ -4,13 +4,12 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
-import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
-import 'package:tunnel_forge/l10n/app_localizations.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
+import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 /// Modal sheet to view or edit one [Profile] and its stored secrets.
 class ProfileEditorSheet extends StatelessWidget {
@@ -23,18 +22,21 @@ class ProfileEditorSheet extends StatelessWidget {
     super.key,
     required this.profileId,
     required this.store,
-    this.logsRepository,
+    this.certificateParser,
+    this.logStore,
   });
 
   final String profileId;
   final ProfileStore store;
-  final LogsRepository? logsRepository;
+  final CertificateParser? certificateParser;
+  final DiagnosticsLogStore? logStore;
 
   static Future<bool> show(
     BuildContext context, {
     required String profileId,
     required ProfileStore store,
-    LogsRepository? logsRepository,
+    CertificateParser? certificateParser,
+    DiagnosticsLogStore? logStore,
   }) {
     final theme = Theme.of(context);
     final sheetColor =
@@ -53,7 +55,8 @@ class ProfileEditorSheet extends StatelessWidget {
       builder: (ctx) => ProfileEditorSheet(
         profileId: profileId,
         store: store,
-        logsRepository: logsRepository,
+        certificateParser: certificateParser,
+        logStore: logStore,
       ),
     ).then((value) => value ?? false);
   }
@@ -62,8 +65,9 @@ class ProfileEditorSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     return BlocProvider(
       create: (_) => ProfileFormBloc(
-        ProfilesRepositoryImpl(store),
-        logsRepository: logsRepository,
+        store,
+        certificateParser: certificateParser,
+        logStore: logStore,
       )..add(ProfileFormStarted(profileId)),
       child: ProfileEditorView(
         onClose: () => Navigator.of(context).pop(false),
@@ -118,8 +122,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   bool _anyTextInputFocused = false;
   bool _passwordVisible = false;
   bool _pskVisible = false;
-  bool _importingCert = false;
   int _lastMessageId = 0;
+  int _lastPassphraseRequestId = 0;
   String? _hydratedProfileId;
 
   @override
@@ -451,10 +455,12 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           hint: t.dns1Hint,
           errorText: state.dns1ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns1Changed(value),
+            ProfileFormDraftUpdated(dns1: value),
           ),
           onProtocolChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns1ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
+            ProfileFormDraftUpdated(
+              dns1Protocol: value ?? DnsProtocol.dnsOverUdp,
+            ),
           ),
         ),
         const SizedBox(height: 14),
@@ -468,10 +474,12 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           hint: t.dns2Hint,
           errorText: state.dns2ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns2Changed(value),
+            ProfileFormDraftUpdated(dns2: value),
           ),
           onProtocolChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns2ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
+            ProfileFormDraftUpdated(
+              dns2Protocol: value ?? DnsProtocol.dnsOverUdp,
+            ),
           ),
         ),
       ],
@@ -580,7 +588,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                   focusNode: _displayNameFocusNode,
                   textInputAction: TextInputAction.next,
                   onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormDisplayNameChanged(value),
+                    ProfileFormDraftUpdated(displayName: value),
                   ),
                   decoration: InputDecoration(
                     labelText: t.name,
@@ -597,7 +605,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (value) => value.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormProtocolChanged(value),
+                  ProfileFormDraftUpdated(protocol: value),
                 ),
               ),
               if (state.protocol == TunnelProtocol.l2tpv3 &&
@@ -612,7 +620,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                   labelOf: (value) => value.localizedDropdownLabel(t),
                   enabled: enabled,
                   onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormL2tpv3ModeChanged(value),
+                    ProfileFormDraftUpdated(l2tpv3Mode: value),
                   ),
                 ),
               ],
@@ -625,7 +633,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                   textInputAction: TextInputAction.next,
                   keyboardType: TextInputType.url,
                   onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormServerChanged(value),
+                    ProfileFormDraftUpdated(server: value),
                   ),
                   decoration: InputDecoration(
                     labelText: t.server,
@@ -640,18 +648,6 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         ),
       ],
     );
-  }
-
-  String _localizedCertParseError(
-    AppLocalizations t,
-    CertificateParseException error,
-  ) {
-    return switch (error.code) {
-      CertificateParseException.wrongPassword => t.certImportWrongPassword,
-      CertificateParseException.noRsaKey => t.certImportNoRsaKey,
-      CertificateParseException.keyMismatch => t.certImportKeyMismatch,
-      _ => t.certImportInvalidFormat,
-    };
   }
 
   Future<String?> _promptCertPassphrase(
@@ -730,70 +726,35 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     }
   }
 
-  Future<Uint8List?> _pickCertFileBytes(BuildContext context) async {
-    final file = await FilePicker.pickFile(type: FileType.any);
-    if (!mounted || file == null) return null;
-    final bytes = await file.readAsBytes();
-    if (!mounted) return null;
-    if (bytes.isEmpty) {
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).couldNotReadSelectedFile,
-        error: true,
-      );
-      return null;
+  Future<void> _handlePassphrasePrompt(
+    BuildContext context,
+    PendingCertPassphrase prompt,
+  ) async {
+    final bloc = context.read<ProfileFormBloc>();
+    final password = await _promptCertPassphrase(
+      context,
+      errorText: prompt.errorText,
+    );
+    if (!mounted) return;
+    if (password == null) {
+      bloc.add(const ProfileFormCertPassphraseCancelled());
+    } else {
+      bloc.add(ProfileFormCertPassphraseSubmitted(password));
     }
-    return bytes;
   }
 
-  Future<void> _importPkcs12(BuildContext context) async {
-    if (_importingCert) return;
+  Future<void> _pickAndDispatchCert(
+    BuildContext context,
+    ProfileFormEvent Function(Uint8List bytes) eventBuilder,
+  ) async {
     final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
+    if (bloc.state.importingCert) return;
     try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      String? password = '';
-      String? dialogError;
-      while (mounted) {
-        try {
-          final parsed = await VpnClient.parsePkcs12(bytes, password: password);
-          if (!mounted) return;
-          bloc.add(
-            ProfileFormPkcs12Imported(
-              clientCert: parsed.clientCertPem,
-              clientKey: parsed.clientKeyPem,
-              caCert: parsed.caCertPem,
-              clientCertSummary: parsed.clientCertSummary,
-              caCertSummary: parsed.caCertSummary,
-            ),
-          );
-          showAppSnackBar(
-            this.context,
-            AppL10n.of(this.context).certImportSuccess,
-          );
-          return;
-        } on CertificateParseException catch (error) {
-          if (!mounted) return;
-          final t = AppL10n.of(this.context);
-          if (error.code == CertificateParseException.wrongPassword) {
-            final nextPassword = await _promptCertPassphrase(
-              this.context,
-              errorText: dialogError,
-            );
-            if (nextPassword == null) return;
-            password = nextPassword;
-            dialogError = t.certImportWrongPassword;
-            continue;
-          }
-          showAppSnackBar(
-            this.context,
-            _localizedCertParseError(t, error),
-            error: true,
-          );
-          return;
-        }
-      }
+      final file = await FilePicker.pickFile(type: FileType.any);
+      if (!mounted || file == null) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      bloc.add(eventBuilder(bytes));
     } catch (_) {
       if (!mounted) return;
       showAppSnackBar(
@@ -801,120 +762,6 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         AppL10n.of(this.context).certImportInvalidFormat,
         error: true,
       );
-    } finally {
-      if (mounted) setState(() => _importingCert = false);
-    }
-  }
-
-  Future<void> _importX509Cert(
-    BuildContext context, {
-    required bool isCa,
-  }) async {
-    if (_importingCert) return;
-    final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
-    try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      final parsed = await VpnClient.parseX509Cert(bytes);
-      if (!mounted) return;
-      if (isCa) {
-        bloc.add(
-          ProfileFormCaCertImported(
-            caCert: parsed.certPem,
-            summary: parsed.summary,
-          ),
-        );
-        showAppSnackBar(
-          this.context,
-          AppL10n.of(this.context).caCertImportSuccess,
-        );
-      } else {
-        bloc.add(
-          ProfileFormClientCertImported(
-            clientCert: parsed.certPem,
-            summary: parsed.summary,
-          ),
-        );
-        showAppSnackBar(
-          this.context,
-          AppL10n.of(this.context).certImportSuccess,
-        );
-      }
-    } on CertificateParseException catch (error) {
-      if (!mounted) return;
-      final t = AppL10n.of(this.context);
-      showAppSnackBar(
-        this.context,
-        _localizedCertParseError(t, error),
-        error: true,
-      );
-    } catch (_) {
-      if (!mounted) return;
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).certImportInvalidFormat,
-        error: true,
-      );
-    } finally {
-      if (mounted) setState(() => _importingCert = false);
-    }
-  }
-
-  Future<void> _importPrivateKey(BuildContext context) async {
-    if (_importingCert) return;
-    final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
-    try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      final expectedCertPem = bloc.state.clientCert;
-      String? password;
-      String? dialogError;
-      while (mounted) {
-        try {
-          final keyPem = await VpnClient.parsePrivateKey(
-            bytes,
-            password: password,
-            expectedCertPem: expectedCertPem.isEmpty ? null : expectedCertPem,
-          );
-          if (!mounted) return;
-          bloc.add(ProfileFormClientKeyImported(keyPem));
-          showAppSnackBar(
-            this.context,
-            AppL10n.of(this.context).certKeyImportSuccess,
-          );
-          return;
-        } on CertificateParseException catch (error) {
-          if (!mounted) return;
-          final t = AppL10n.of(this.context);
-          if (error.code == CertificateParseException.wrongPassword) {
-            final nextPassword = await _promptCertPassphrase(
-              this.context,
-              errorText: dialogError,
-            );
-            if (nextPassword == null) return;
-            password = nextPassword;
-            dialogError = t.certImportWrongPassword;
-            continue;
-          }
-          showAppSnackBar(
-            this.context,
-            _localizedCertParseError(t, error),
-            error: true,
-          );
-          return;
-        }
-      }
-    } catch (_) {
-      if (!mounted) return;
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).certImportInvalidFormat,
-        error: true,
-      );
-    } finally {
-      if (mounted) setState(() => _importingCert = false);
     }
   }
 
@@ -1009,7 +856,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     final hasClientCert = state.clientCert.trim().isNotEmpty;
     final hasClientKey = state.clientKey.trim().isNotEmpty;
     final hasCaCert = state.caCert.trim().isNotEmpty;
-    final buttonsEnabled = enabled && !_importingCert;
+    final buttonsEnabled = enabled && !state.importingCert;
 
     return Padding(
       padding: _kSectionPadding,
@@ -1027,7 +874,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
             labelOf: (value) => value.localizedDropdownLabel(t),
             enabled: enabled,
             onChanged: (value) => context.read<ProfileFormBloc>().add(
-              ProfileFormIpsecAuthChanged(value),
+              ProfileFormDraftUpdated(ipsecAuth: value),
             ),
           ),
           if (state.ipsecAuth == IpsecAuthMethod.psk) ...[
@@ -1044,7 +891,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
               hideTooltip: t.hideIpsecPsk,
               onToggle: () => setState(() => _pskVisible = !_pskVisible),
               onChanged: (value) => context.read<ProfileFormBloc>().add(
-                ProfileFormPskChanged(value),
+                ProfileFormDraftUpdated(psk: value),
               ),
             ),
           ] else if (state.ipsecAuth == IpsecAuthMethod.certificate) ...[
@@ -1052,7 +899,12 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
             FilledButton.tonalIcon(
               key: const Key('import_pkcs12_button'),
               style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
-              onPressed: buttonsEnabled ? () => _importPkcs12(context) : null,
+              onPressed: buttonsEnabled
+                  ? () => _pickAndDispatchCert(
+                      context,
+                      ProfileFormPkcs12Picked.new,
+                    )
+                  : null,
               icon: const Icon(Icons.file_open_outlined),
               label: Text(t.importPkcs12Bundle),
             ),
@@ -1099,7 +951,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                     minimumSize: const Size(48, 48),
                   ),
                   onPressed: buttonsEnabled
-                      ? () => _importX509Cert(context, isCa: false)
+                      ? () => _pickAndDispatchCert(
+                          context,
+                          ProfileFormClientCertPicked.new,
+                        )
                       : null,
                   icon: const Icon(Icons.description_outlined, size: 18),
                   label: Text(t.importClientCert),
@@ -1110,7 +965,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                     minimumSize: const Size(48, 48),
                   ),
                   onPressed: buttonsEnabled
-                      ? () => _importPrivateKey(context)
+                      ? () => _pickAndDispatchCert(
+                          context,
+                          ProfileFormClientKeyPicked.new,
+                        )
                       : null,
                   icon: const Icon(Icons.vpn_key_outlined, size: 18),
                   label: Text(t.importPrivateKey),
@@ -1159,7 +1017,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                     minimumSize: const Size(48, 48),
                   ),
                   onPressed: buttonsEnabled
-                      ? () => _importX509Cert(context, isCa: true)
+                      ? () => _pickAndDispatchCert(
+                          context,
+                          ProfileFormCaCertPicked.new,
+                        )
                       : null,
                   icon: const Icon(Icons.verified_outlined, size: 18),
                   label: Text(t.importCaCert),
@@ -1189,7 +1050,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
               onChanged: !enabled
                   ? null
                   : (value) => context.read<ProfileFormBloc>().add(
-                      ProfileFormVerifyServerCertChanged(value),
+                      ProfileFormDraftUpdated(verifyServerCert: value),
                     ),
             ),
           ],
@@ -1223,7 +1084,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                   focusNode: _userFocusNode,
                   textInputAction: TextInputAction.next,
                   onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormUserChanged(value),
+                    ProfileFormDraftUpdated(user: value),
                   ),
                   decoration: InputDecoration(
                     labelText: t.username,
@@ -1246,7 +1107,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 onToggle: () =>
                     setState(() => _passwordVisible = !_passwordVisible),
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormPasswordChanged(value),
+                  ProfileFormDraftUpdated(password: value),
                 ),
               ),
               const SizedBox(height: 14),
@@ -1259,7 +1120,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (value) => value.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormPppAuthChanged(value),
+                  ProfileFormDraftUpdated(pppAuth: value),
                 ),
               ),
             ],
@@ -1280,7 +1141,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
               labelOf: (value) => value.localizedDropdownLabel(t),
               enabled: enabled,
               onChanged: (value) => context.read<ProfileFormBloc>().add(
-                ProfileFormMppeModeChanged(value),
+                ProfileFormDraftUpdated(mppeMode: value),
               ),
             ),
           ),
@@ -1317,7 +1178,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 onChanged: state.loading || state.saving
                     ? null
                     : (value) => context.read<ProfileFormBloc>().add(
-                        ProfileFormDnsAutomaticChanged(value),
+                        ProfileFormDraftUpdated(dnsAutomatic: value),
                       ),
               ),
               if (!state.dnsAutomatic) ...[
@@ -1346,7 +1207,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 onChanged: !enabled
                     ? null
                     : (value) => context.read<ProfileFormBloc>().add(
-                        ProfileFormDisableIpv6Changed(value),
+                        ProfileFormDraftUpdated(disableIpv6: value),
                       ),
               ),
               if (!state.protocol.isPptp && state.rootDetected)
@@ -1359,7 +1220,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                   onChanged: !enabled
                       ? null
                       : (value) => context.read<ProfileFormBloc>().add(
-                          ProfileFormForceUserspaceVpnChanged(value),
+                          ProfileFormDraftUpdated(forceUserspaceVpn: value),
                         ),
                 ),
               Padding(
@@ -1375,7 +1236,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                       FilteringTextInputFormatter.digitsOnly,
                     ],
                     onChanged: (value) => context.read<ProfileFormBloc>().add(
-                      ProfileFormMtuChanged(value),
+                      ProfileFormDraftUpdated(mtu: value),
                     ),
                     decoration: InputDecoration(
                       labelText: 'MTU',
@@ -1408,7 +1269,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormLcpExtensionsChanged(value),
+                  ProfileFormDraftUpdated(lcpExtensions: value),
                 ),
               ),
               const SizedBox(height: 20),
@@ -1422,7 +1283,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormSwCompressionChanged(value),
+                  ProfileFormDraftUpdated(swCompression: value),
                 ),
               ),
               const SizedBox(height: 20),
@@ -1435,7 +1296,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormMultilinkChanged(value),
+                  ProfileFormDraftUpdated(multilink: value),
                 ),
               ),
             ],
@@ -1493,18 +1354,28 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
       listenWhen: (previous, current) =>
           previous.messageId != current.messageId ||
           previous.saved != current.saved ||
-          previous.secureStorageWriteFailed != current.secureStorageWriteFailed,
+          previous.secureStorageWriteFailed !=
+              current.secureStorageWriteFailed ||
+          previous.pendingPassphrase?.requestId !=
+              current.pendingPassphrase?.requestId,
       listener: (context, state) {
         if (state.message != null && state.messageId != _lastMessageId) {
           _lastMessageId = state.messageId;
-          showAppSnackBar(context, state.message!, error: true);
-          if (!state.secureStorageWriteFailed) {
+          showAppSnackBar(context, state.message!, error: state.messageIsError);
+          if (state.messageIsError &&
+              state.focusErrorTab &&
+              !state.secureStorageWriteFailed) {
             final errorTab = _firstSaveErrorTabIndex(state);
             if (errorTab != _tabController.index) {
               FocusManager.instance.primaryFocus?.unfocus();
               _tabController.animateTo(errorTab);
             }
           }
+        }
+        final prompt = state.pendingPassphrase;
+        if (prompt != null && prompt.requestId != _lastPassphraseRequestId) {
+          _lastPassphraseRequestId = prompt.requestId;
+          _handlePassphrasePrompt(context, prompt);
         }
         if (state.secureStorageWriteFailed) {
           _confirmResetSecureStorage(context);

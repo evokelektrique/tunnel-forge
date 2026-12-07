@@ -1,6 +1,8 @@
 package io.github.evokelektrique.tunnelforge
 
-/** Parsed tunnel launch parameters shared by [MainActivity] and Quick Settings. */
+import android.content.Intent
+
+/** Parsed tunnel launch parameters shared by channel handlers, Quick Settings, and tunnel services. */
 internal data class TunnelLaunchConfig(
     val profileId: String,
     val profileName: String,
@@ -44,7 +46,162 @@ internal data class TunnelLaunchConfig(
     val hasIncompleteProxyAuth: Boolean
         get() = proxyAuthEnabled && (proxyAuthUsername.isBlank() || proxyAuthPassword.isEmpty())
 
+    /** Validates launch-time invariants once before handing off to a tunnel service. Returns error detail or null. */
+    fun validationError(): String? {
+        if (server.isBlank()) return "Server host is required."
+        if (proxyHttpPort !in ProxyPortAllocator.MIN_PORT..ProxyPortAllocator.MAX_PORT ||
+            proxySocksPort !in ProxyPortAllocator.MIN_PORT..ProxyPortAllocator.MAX_PORT
+        ) {
+            return "Proxy ports must be between ${ProxyPortAllocator.MIN_PORT} and ${ProxyPortAllocator.MAX_PORT}."
+        }
+        if (proxyHttpPort == proxySocksPort) {
+            return "HTTP and SOCKS5 proxy ports must differ."
+        }
+        if (hasIncompleteProxyAuth) {
+            return "Proxy authentication requires both username and password."
+        }
+        return null
+    }
+
+    fun toProxyRuntimeConfig(
+        exposure: ProxyExposureInfo? = null,
+        maxConcurrentClients: Int? = ProxyServerRuntime.DEFAULT_MAX_CONCURRENT_CLIENTS,
+        suppressUpstreamHttpErrors: Boolean = false,
+    ): ProxyRuntimeConfig =
+        ProxyRuntimeConfig(
+            httpEnabled = true,
+            httpPort = proxyHttpPort,
+            socksEnabled = true,
+            socksPort = proxySocksPort,
+            allowLanConnections = proxyAllowLan,
+            authEnabled = proxyAuthEnabled,
+            authUsername = proxyAuthUsername,
+            authPassword = proxyAuthPassword,
+            exposure =
+                exposure ?: ProxyExposureInfo.loopback(
+                    httpPort = proxyHttpPort,
+                    socksPort = proxySocksPort,
+                    lanRequested = proxyAllowLan,
+                ),
+            maxConcurrentClients = maxConcurrentClients,
+            suppressUpstreamHttpErrors = suppressUpstreamHttpErrors,
+        )
+
+    fun toNativeConfig(
+        socketProtectionEnabled: Boolean,
+        rootConfig: NativeRootRuntimeConfig,
+        ipsecAuthConfig: NativeIpsecAuthConfig,
+    ): NativeTunnelConfig =
+        NativeTunnelConfig(
+            server = server,
+            user = user,
+            password = password,
+            psk = psk,
+            tunMtu = mtu ?: AUTO_TUN_MTU,
+            protocol = VpnContract.protocolCode(protocol),
+            pppAuth = VpnContract.pppAuthCode(pppAuth),
+            mppeMode = VpnContract.mppeModeCode(mppe),
+            lcpExtensionsMode = VpnContract.lcpExtensionsPolicyCode(lcpExtensions),
+            swCompressionMode = VpnContract.pppPolicyCode(swCompression),
+            multilinkMode = VpnContract.pppPolicyCode(multilink),
+            disableIpv6 = disableIpv6,
+            socketProtectionEnabled = socketProtectionEnabled,
+            pptpHelperPath = rootConfig.pptpHelperPath,
+            l2tpHelperPath = rootConfig.l2tpHelperPath,
+            bindInterface = rootConfig.bindInterface,
+            bindInterfaceV6 = rootConfig.bindInterfaceV6,
+            l2tpUseRoot = rootConfig.l2tpUseRoot,
+            l2tpV3IpEncap = rootConfig.l2tpV3IpEncap,
+            ipsecAuthMode = ipsecAuthConfig.authMode,
+            clientCertPem = ipsecAuthConfig.clientCertPem,
+            clientKeyPem = ipsecAuthConfig.clientKeyPem,
+            caCertPem = ipsecAuthConfig.caCertPem,
+            hasCustomCa = ipsecAuthConfig.hasCustomCa,
+            verifyServerCert = ipsecAuthConfig.verifyServerCert,
+        )
+
+    fun toMap(): HashMap<String, Any?> {
+        val dnsPayload = ArrayList<HashMap<String, String>>(dnsServers.size)
+        for (entry in dnsServers) {
+            dnsPayload.add(
+                hashMapOf(
+                    VpnContract.ARG_DNS_SERVER_HOST to entry.host,
+                    VpnContract.ARG_DNS_SERVER_PROTOCOL to entry.protocol.wireValue,
+                ),
+            )
+        }
+        return hashMapOf(
+            VpnContract.ARG_PROFILE_ID to profileId,
+            VpnContract.ARG_PROFILE_NAME to profileName,
+            VpnContract.ARG_SERVER to server,
+            VpnContract.ARG_USER to user,
+            VpnContract.ARG_PASSWORD to password,
+            VpnContract.ARG_PSK to psk,
+            VpnContract.ARG_IPSEC_AUTH to ipsecAuth,
+            VpnContract.ARG_VERIFY_SERVER_CERT to verifyServerCert,
+            VpnContract.ARG_CLIENT_CERT_PEM to clientCertPem,
+            VpnContract.ARG_CLIENT_KEY_PEM to clientKeyPem,
+            VpnContract.ARG_CA_CERT_PEM to caCertPem,
+            VpnContract.ARG_SECRETS_MISSING to secretsMissing,
+            VpnContract.ARG_DNS_AUTOMATIC to dnsAutomatic,
+            VpnContract.ARG_DNS_SERVERS to dnsPayload,
+            VpnContract.ARG_MTU to mtu,
+            VpnContract.ARG_CONNECTION_MODE to connectionMode,
+            VpnContract.ARG_SPLIT_TUNNEL_ENABLED to splitTunnelEnabled,
+            VpnContract.ARG_SPLIT_TUNNEL_MODE to splitTunnelMode,
+            VpnContract.ARG_SPLIT_TUNNEL_INCLUSIVE_PACKAGES to ArrayList(inclusivePackages),
+            VpnContract.ARG_SPLIT_TUNNEL_EXCLUSIVE_PACKAGES to ArrayList(exclusivePackages),
+            VpnContract.ARG_PROXY_HTTP_PORT to proxyHttpPort,
+            VpnContract.ARG_PROXY_SOCKS_PORT to proxySocksPort,
+            VpnContract.ARG_PROXY_ALLOW_LAN to proxyAllowLan,
+            VpnContract.ARG_PROTOCOL to protocol,
+            VpnContract.ARG_PPP_AUTH to pppAuth,
+            VpnContract.ARG_MPPE to mppe,
+            VpnContract.ARG_LCP_EXTENSIONS to lcpExtensions,
+            VpnContract.ARG_SW_COMPRESSION to swCompression,
+            VpnContract.ARG_MULTILINK to multilink,
+            VpnContract.ARG_FORCE_USERSPACE_VPN to forceUserspaceVpn,
+            VpnContract.ARG_L2TPV3_MODE to l2tpv3Mode,
+            VpnContract.ARG_DISABLE_IPV6 to disableIpv6,
+            VpnContract.ARG_PROXY_AUTH_ENABLED to proxyAuthEnabled,
+            VpnContract.ARG_PROXY_AUTH_USERNAME to proxyAuthUsername,
+            VpnContract.ARG_PROXY_AUTH_PASSWORD to proxyAuthPassword,
+        )
+    }
+
+    fun writeToIntent(intent: Intent, attemptId: String) {
+        intent.putExtra(EXTRA_ATTEMPT_ID, attemptId)
+        intent.putExtra(EXTRA_LAUNCH_CONFIG, toMap())
+    }
+
     companion object {
+        const val EXTRA_ATTEMPT_ID = "attempt_id"
+        const val EXTRA_LAUNCH_CONFIG = "launch_config"
+
+        const val AUTO_TUN_MTU = 0
+        const val MIN_TUN_MTU = 576
+        const val MAX_TUN_MTU = 1500
+        const val DEFAULT_TUN_MTU = 1450
+        const val DEFAULT_HTTP_PORT = 8080
+        const val DEFAULT_SOCKS_PORT = 1080
+
+        fun sanitizeOptionalMtu(raw: Int?): Int? {
+            if (raw == null || raw <= 0) return null
+            return raw.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
+        }
+
+        fun sanitizeMtu(raw: Int): Int =
+            if (raw <= 0) DEFAULT_TUN_MTU else raw.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
+
+        @Suppress("DEPRECATION")
+        fun fromIntent(intent: Intent?): TunnelLaunchConfig? {
+            val raw = intent?.getSerializableExtra(EXTRA_LAUNCH_CONFIG) as? Map<*, *> ?: return null
+            return fromMap(raw, requireNonBlankServer = false)
+        }
+
+        fun extractAttemptId(intent: Intent?): String =
+            intent?.getStringExtra(EXTRA_ATTEMPT_ID)?.trim().orEmpty()
+
         fun fromMap(
             args: Map<*, *>,
             requireNonBlankServer: Boolean = true,
@@ -63,7 +220,7 @@ internal data class TunnelLaunchConfig(
             val dnsAutomatic = args[VpnContract.ARG_DNS_AUTOMATIC] as? Boolean ?: true
             val dnsServers = parseDnsServers(args[VpnContract.ARG_DNS_SERVERS])
             val mtuRaw = args[VpnContract.ARG_MTU]
-            val mtu = TunnelVpnService.sanitizeOptionalMtu(
+            val mtu = sanitizeOptionalMtu(
                 when (mtuRaw) {
                     is Int -> mtuRaw
                     is Long -> mtuRaw.toInt()
@@ -137,8 +294,8 @@ internal data class TunnelLaunchConfig(
                     VpnContract.L2TPV3_MODE_UDP1701
                 }
             val disableIpv6 = args[VpnContract.ARG_DISABLE_IPV6] as? Boolean ?: false
-            val proxyHttpPort = sanitizePort(args[VpnContract.ARG_PROXY_HTTP_PORT], ProxyTunnelService.DEFAULT_HTTP_PORT)
-            val proxySocksPort = sanitizePort(args[VpnContract.ARG_PROXY_SOCKS_PORT], ProxyTunnelService.DEFAULT_SOCKS_PORT)
+            val proxyHttpPort = sanitizePort(args[VpnContract.ARG_PROXY_HTTP_PORT], DEFAULT_HTTP_PORT)
+            val proxySocksPort = sanitizePort(args[VpnContract.ARG_PROXY_SOCKS_PORT], DEFAULT_SOCKS_PORT)
             val proxyAllowLan = args[VpnContract.ARG_PROXY_ALLOW_LAN] as? Boolean ?: false
             val proxyAuthEnabled = args[VpnContract.ARG_PROXY_AUTH_ENABLED] as? Boolean ?: false
             val proxyAuthUsername = (args[VpnContract.ARG_PROXY_AUTH_USERNAME] as? String)?.trim().orEmpty()

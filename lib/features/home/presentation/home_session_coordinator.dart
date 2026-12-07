@@ -1,0 +1,357 @@
+import 'dart:async';
+
+import 'package:tunnel_forge/core/network/dual_stack_http_probe.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_session_config.dart';
+
+/// Coordinates non-visual home session workflows across [ProfilesBloc],
+/// [SettingsBloc], [TunnelBloc], [NetworkProbeBloc], and [VpnClient]:
+/// Quick Settings sync & cold-start triggers, active-profile tunnel effects,
+/// tunnel-up/down network probes, import-selection policy, haptics, and
+/// periodic due-subscription checks.
+class HomeSessionCoordinator {
+  HomeSessionCoordinator({
+    required VpnClient vpnClient,
+    required ProfilesBloc profilesBloc,
+    required SettingsBloc settingsBloc,
+    required TunnelBloc tunnelBloc,
+    required NetworkProbeBloc networkProbeBloc,
+    required void Function(ProfilesState profilesState) onMissingProfile,
+    required Future<void> Function(Profile profile) onMissingSecrets,
+    required Future<void> Function({required bool failure}) onConnectionHaptic,
+    Duration dueSubscriptionsInterval = const Duration(minutes: 1),
+  }) : _vpnClient = vpnClient,
+       _profilesBloc = profilesBloc,
+       _settingsBloc = settingsBloc,
+       _tunnelBloc = tunnelBloc,
+       _networkProbeBloc = networkProbeBloc,
+       _onMissingProfile = onMissingProfile,
+       _onMissingSecrets = onMissingSecrets,
+       _onConnectionHaptic = onConnectionHaptic,
+       _dueSubscriptionsInterval = dueSubscriptionsInterval;
+
+  final VpnClient _vpnClient;
+  final ProfilesBloc _profilesBloc;
+  final SettingsBloc _settingsBloc;
+  final TunnelBloc _tunnelBloc;
+  final NetworkProbeBloc _networkProbeBloc;
+  final void Function(ProfilesState profilesState) _onMissingProfile;
+  final Future<void> Function(Profile profile) _onMissingSecrets;
+  final Future<void> Function({required bool failure}) _onConnectionHaptic;
+  final Duration _dueSubscriptionsInterval;
+
+  bool _started = false;
+  bool _disposed = false;
+  bool _hasSyncedQuickSettings = false;
+  TunnelSessionConfig? _lastSyncedQuickSettingsConfig;
+  bool _pendingQuickSettingsConnect = false;
+  int _lastProfilesTunnelEffectId = 0;
+  int _lastTunnelMessageIdForHaptic = 0;
+  bool _lastTunnelUp = false;
+  bool _connectionAttemptActive = false;
+
+  StreamSubscription<void>? _quickSettingsConnectSub;
+  StreamSubscription<ProfilesState>? _profilesSub;
+  StreamSubscription<SettingsState>? _settingsSub;
+  StreamSubscription<TunnelState>? _tunnelSub;
+  Timer? _dueSubscriptionsTimer;
+
+  bool get isTunnelActiveForAction => _tunnelBloc.state.isActiveForAction;
+
+  void start() {
+    if (_started || _disposed) return;
+    _started = true;
+    _lastTunnelUp = _tunnelBloc.state.tunnelUp;
+
+    _quickSettingsConnectSub = _vpnClient.quickSettingsConnectRequests.listen(
+      (_) => _handleQuickSettingsConnectSignal(),
+    );
+    _profilesSub = _profilesBloc.stream.listen(_handleProfilesState);
+    _settingsSub = _settingsBloc.stream.listen(_handleSettingsState);
+    _tunnelSub = _tunnelBloc.stream.listen(_handleTunnelState);
+
+    unawaited(_consumePendingQuickSettingsConnect());
+    if (_dueSubscriptionsInterval > Duration.zero) {
+      _dueSubscriptionsTimer = Timer.periodic(_dueSubscriptionsInterval, (_) {
+        if (_disposed || _profilesBloc.isClosed) return;
+        _profilesBloc.add(const ProfilesDueSubscriptionsCheckRequested());
+      });
+    }
+    _syncQuickSettings(_profilesBloc.state, _settingsBloc.state);
+  }
+
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    _dueSubscriptionsTimer?.cancel();
+    _quickSettingsConnectSub?.cancel();
+    _profilesSub?.cancel();
+    _settingsSub?.cancel();
+    _tunnelSub?.cancel();
+  }
+
+  void onAppResumed() {
+    if (_disposed) return;
+    _tunnelBloc.add(const TunnelRuntimeSyncRequested());
+    _settingsBloc.add(const SettingsBatteryOptimizationRefreshRequested());
+    _profilesBloc.add(const ProfilesDueSubscriptionsCheckRequested());
+  }
+
+  void onViewFocused() {
+    if (_disposed) return;
+    _tunnelBloc.add(const TunnelRuntimeSyncRequested());
+    _settingsBloc.add(const SettingsBatteryOptimizationRefreshRequested());
+  }
+
+  static NetworkProbeRequest buildProbeRequest({
+    required ProbeEndpointSettings endpoint,
+    required SettingsState settingsState,
+    required TunnelState tunnelState,
+    required bool disableIpv6,
+  }) {
+    if (settingsState.connectionMode == ConnectionMode.proxyOnly) {
+      final proxySettings = settingsState.proxySettings;
+      final proxyPort = tunnelState.proxyExposure?.httpPort;
+      final useProxyAuth =
+          proxySettings.authEnabled && proxySettings.hasCompleteAuthCredentials;
+      return NetworkProbeRequest.localHttpProxy(
+        url: endpoint.url,
+        timeoutMs: endpoint.timeoutMs,
+        proxyPort: ProxySettings.normalizePort(
+          proxyPort ?? proxySettings.httpPort,
+          fallback: ProxySettings.defaultHttpPort,
+        ),
+        proxyUsername: useProxyAuth ? proxySettings.authUsername.trim() : null,
+        proxyPassword: useProxyAuth ? proxySettings.authPassword : null,
+        tunnelIpStack: tunnelState.tunnelIpStack,
+        disableIpv6: disableIpv6,
+      );
+    }
+    return NetworkProbeRequest.direct(
+      url: endpoint.url,
+      timeoutMs: endpoint.timeoutMs,
+      tunnelIpStack: tunnelState.tunnelIpStack,
+      disableIpv6: disableIpv6,
+    );
+  }
+
+  void triggerConnectivityCheck({bool retryOnTransientFailure = false}) {
+    final settingsState = _settingsBloc.state;
+    if (!settingsState.connectivityCheckSettings.enabled) return;
+    final disableIpv6 =
+        _profilesBloc.state.activeProfileRow?.profile.disableIpv6 ?? false;
+    _networkProbeBloc.add(
+      NetworkProbeConnectivityRequested(
+        buildProbeRequest(
+          endpoint: settingsState.connectivityCheckSettings,
+          settingsState: settingsState,
+          tunnelState: _tunnelBloc.state,
+          disableIpv6: disableIpv6,
+        ),
+        retryOnTransientFailure: retryOnTransientFailure,
+      ),
+    );
+  }
+
+  void triggerIpCheck({bool retryOnTransientFailure = false}) {
+    final settingsState = _settingsBloc.state;
+    if (!settingsState.ipCheckSettings.enabled) return;
+    final disableIpv6 =
+        _profilesBloc.state.activeProfileRow?.profile.disableIpv6 ?? false;
+    _networkProbeBloc.add(
+      NetworkProbeIpCheckRequested(
+        buildProbeRequest(
+          endpoint: settingsState.ipCheckSettings,
+          settingsState: settingsState,
+          tunnelState: _tunnelBloc.state,
+          disableIpv6: disableIpv6,
+        ),
+        retryOnTransientFailure: retryOnTransientFailure,
+      ),
+    );
+  }
+
+  void primaryAction() {
+    final profilesState = _profilesBloc.state;
+    final settingsState = _settingsBloc.state;
+    final tunnelState = _tunnelBloc.state;
+    if (tunnelState.busy || tunnelState.stopRequested) {
+      return;
+    }
+    if (tunnelState.tunnelUp ||
+        (tunnelState.awaitingTunnel && !tunnelState.tunnelUp)) {
+      _tunnelBloc.add(const TunnelDisconnectRequested());
+      return;
+    }
+    final row = profilesState.activeProfileRow;
+    if (row == null || !profilesState.hasActiveProfile) {
+      _onMissingProfile(profilesState);
+      return;
+    }
+    if (row.secretsMissing) {
+      unawaited(_onMissingSecrets(row.profile));
+      return;
+    }
+    if (settingsState.connectionMode == ConnectionMode.vpnTunnel) {
+      _settingsBloc.add(const SettingsBatteryOptimizationVpnConnectAttempted());
+    }
+    _tunnelBloc.add(
+      TunnelConnectRequested(
+        TunnelSessionConfig.fromProfile(row, settingsState.runtimeSettings),
+      ),
+    );
+  }
+
+  void reconnectToRow(ProfileWithSecrets row) {
+    if (row.secretsMissing) {
+      unawaited(_onMissingSecrets(row.profile));
+      return;
+    }
+    final settingsState = _settingsBloc.state;
+    if (settingsState.connectionMode == ConnectionMode.vpnTunnel) {
+      _settingsBloc.add(const SettingsBatteryOptimizationVpnConnectAttempted());
+    }
+    _tunnelBloc.add(
+      TunnelReconnectRequested(
+        TunnelSessionConfig.fromProfile(row, settingsState.runtimeSettings),
+      ),
+    );
+  }
+
+  Future<void> reconnectToProfile(String selectedId) async {
+    var resolved = _profilesBloc.state;
+    if (resolved.loading ||
+        resolved.activeProfileId != selectedId ||
+        resolved.activeProfileRow?.profile.id != selectedId) {
+      try {
+        resolved = await _profilesBloc.stream
+            .firstWhere(
+              (state) =>
+                  !state.loading &&
+                  state.activeProfileId == selectedId &&
+                  state.activeProfileRow?.profile.id == selectedId,
+            )
+            .timeout(const Duration(seconds: 5));
+      } on TimeoutException {
+        return;
+      }
+    }
+    if (_disposed) return;
+    final row = resolved.activeProfileRow;
+    if (row == null) return;
+    reconnectToRow(row);
+  }
+
+  Future<void> _consumePendingQuickSettingsConnect() async {
+    final pending = await _vpnClient.consumePendingQuickSettingsConnect();
+    if (_disposed || !pending) return;
+    _handleQuickSettingsConnectSignal();
+  }
+
+  void _handleQuickSettingsConnectSignal() {
+    _pendingQuickSettingsConnect = true;
+    _triggerPendingQuickSettingsConnectIfReady();
+  }
+
+  void _triggerPendingQuickSettingsConnectIfReady() {
+    if (_disposed || !_pendingQuickSettingsConnect) return;
+    final profilesState = _profilesBloc.state;
+    final settingsState = _settingsBloc.state;
+    if (profilesState.loading || settingsState.loading) return;
+    _pendingQuickSettingsConnect = false;
+    if (_tunnelBloc.state.isBusyOrActive) return;
+    primaryAction();
+  }
+
+  void _syncQuickSettings(
+    ProfilesState profilesState,
+    SettingsState settingsState,
+  ) {
+    if (profilesState.loading || settingsState.loading) return;
+    final row = profilesState.activeProfileRow;
+    final TunnelSessionConfig? nextConfig =
+        profilesState.hasActiveProfile && row != null
+        ? TunnelSessionConfig.fromProfile(row, settingsState.runtimeSettings)
+        : null;
+    if (_hasSyncedQuickSettings &&
+        _lastSyncedQuickSettingsConfig == nextConfig) {
+      _triggerPendingQuickSettingsConnectIfReady();
+      return;
+    }
+    _hasSyncedQuickSettings = true;
+    _lastSyncedQuickSettingsConfig = nextConfig;
+    unawaited(_vpnClient.syncQuickSettingsProfile(nextConfig));
+    _triggerPendingQuickSettingsConnectIfReady();
+  }
+
+  void _handleProfilesState(ProfilesState state) {
+    if (_disposed) return;
+    final tunnelEffect = state.pendingTunnelEffect;
+    if (tunnelEffect != null &&
+        tunnelEffect.id != _lastProfilesTunnelEffectId) {
+      _lastProfilesTunnelEffectId = tunnelEffect.id;
+      if (_tunnelBloc.state.isActiveForAction) {
+        switch (tunnelEffect.action) {
+          case ActiveProfileTunnelAction.reconnect:
+            final row = tunnelEffect.row;
+            if (row != null) {
+              reconnectToRow(row);
+            }
+          case ActiveProfileTunnelAction.disconnect:
+            _tunnelBloc.add(const TunnelDisconnectRequested());
+        }
+      }
+    }
+    _syncQuickSettings(state, _settingsBloc.state);
+  }
+
+  void _handleSettingsState(SettingsState state) {
+    if (_disposed) return;
+    if (!state.connectivityCheckSettings.enabled) {
+      _networkProbeBloc.add(const NetworkProbeConnectivityReset());
+    }
+    if (!state.ipCheckSettings.enabled) {
+      _networkProbeBloc.add(const NetworkProbeIpCheckReset());
+    }
+    _syncQuickSettings(_profilesBloc.state, state);
+  }
+
+  void _handleTunnelState(TunnelState current) {
+    if (_disposed) return;
+    if (current.busy && !_lastTunnelUp) {
+      _connectionAttemptActive = true;
+    }
+    final message = current.message;
+    if (message != null && message.id != _lastTunnelMessageIdForHaptic) {
+      _lastTunnelMessageIdForHaptic = message.id;
+      if (_connectionAttemptActive && message.error) {
+        if (_settingsBloc.state.connectionHapticsEnabled) {
+          unawaited(_onConnectionHaptic(failure: true));
+        }
+        _connectionAttemptActive = false;
+      }
+    }
+    if (!_lastTunnelUp && current.tunnelUp && !current.stopRequested) {
+      if (_connectionAttemptActive) {
+        if (_settingsBloc.state.connectionHapticsEnabled) {
+          unawaited(_onConnectionHaptic(failure: false));
+        }
+      }
+      _connectionAttemptActive = false;
+      triggerConnectivityCheck(retryOnTransientFailure: true);
+      triggerIpCheck(retryOnTransientFailure: true);
+    } else if (_lastTunnelUp && !current.tunnelUp) {
+      _networkProbeBloc.add(const NetworkProbeAllReset());
+    }
+    final selectWhenIdle = !current.isBusyOrActive;
+    if (_profilesBloc.state.selectImportedProfileWhenIdle != selectWhenIdle) {
+      _profilesBloc.add(ProfilesImportSelectionPolicyChanged(selectWhenIdle));
+    }
+    _lastTunnelUp = current.tunnelUp;
+  }
+}

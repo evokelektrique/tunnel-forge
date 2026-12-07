@@ -4,9 +4,9 @@ import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 import 'package:flutter/foundation.dart';
 
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import '../../domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 
 const int kOnboardingAgreeCountdownSeconds = 10;
 
@@ -102,11 +102,11 @@ class OnboardingState extends Equatable {
 
 class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
   OnboardingBloc(
-    this._repository, {
+    this._settingsStore, {
     bool? skipDisclosureSteps,
-    LogsRepository? logsRepository,
+    DiagnosticsLogStore? logStore,
   }) : _skipDisclosureSteps = skipDisclosureSteps ?? kDebugMode,
-       _logsRepository = logsRepository,
+       _logStore = logStore,
        super(const OnboardingState()) {
     on<OnboardingStarted>(_onStarted);
     on<OnboardingContinuePressed>(_onContinuePressed);
@@ -115,20 +115,20 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     on<_OnboardingTimerTicked>(_onTimerTicked);
   }
 
-  final OnboardingRepository _repository;
+  final AppSettingsStore _settingsStore;
   final bool _skipDisclosureSteps;
-  final LogsRepository? _logsRepository;
+  final DiagnosticsLogStore? _logStore;
   StreamSubscription<int>? _countdownSubscription;
 
   void _logDebug(String message) {
-    _logsRepository?.logDart(LogLevel.debug, 'onboarding', message);
+    _logStore?.logDart(LogLevel.debug, 'onboarding', message);
   }
 
   Future<void> _onStarted(
     OnboardingStarted event,
     Emitter<OnboardingState> emit,
   ) async {
-    final version = await _repository.loadAcknowledgedVersion();
+    final version = await _settingsStore.loadAcknowledgedDisclosureVersion();
     if (version == kCurrentL2tpDisclosureVersion) {
       emit(state.copyWith(status: OnboardingFlowStatus.accepted));
       return;
@@ -150,7 +150,7 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
   ) async {
     if (state.step == OnboardingStep.language) {
       if (_skipDisclosureSteps) {
-        await _repository.saveAcknowledgedVersion(
+        await _settingsStore.saveAcknowledgedDisclosureVersion(
           kCurrentL2tpDisclosureVersion,
         );
         _logDebug(
@@ -190,7 +190,9 @@ class OnboardingBloc extends Bloc<OnboardingEvent, OnboardingState> {
     Emitter<OnboardingState> emit,
   ) async {
     if (!state.canAgree) return;
-    await _repository.saveAcknowledgedVersion(kCurrentL2tpDisclosureVersion);
+    await _settingsStore.saveAcknowledgedDisclosureVersion(
+      kCurrentL2tpDisclosureVersion,
+    );
     await _stopCountdown();
     _logDebug(
       'Onboarding L2TP disclosure accepted version=$kCurrentL2tpDisclosureVersion',

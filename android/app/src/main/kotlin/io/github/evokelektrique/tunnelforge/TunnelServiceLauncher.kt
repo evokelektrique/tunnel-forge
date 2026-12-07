@@ -6,6 +6,29 @@ import android.content.Intent
 import android.os.Build
 import androidx.annotation.RequiresApi
 
+internal data class VpnDisconnectTargets(
+    val stopVpn: Boolean,
+    val stopProxy: Boolean,
+)
+
+internal object VpnDisconnectDispatchPolicy {
+    fun targetsForConnectionMode(connectionMode: String?): VpnDisconnectTargets =
+        when (connectionMode) {
+            VpnContract.MODE_PROXY_ONLY -> VpnDisconnectTargets(stopVpn = false, stopProxy = true)
+            VpnContract.MODE_VPN_TUNNEL -> VpnDisconnectTargets(stopVpn = true, stopProxy = false)
+            else -> VpnDisconnectTargets(stopVpn = true, stopProxy = true)
+        }
+}
+
+internal object VpnConnectModeSwitchPolicy {
+    fun cleanupTargetsForStart(connectionMode: String): VpnDisconnectTargets =
+        when (connectionMode) {
+            VpnContract.MODE_PROXY_ONLY -> VpnDisconnectTargets(stopVpn = true, stopProxy = false)
+            VpnContract.MODE_VPN_TUNNEL -> VpnDisconnectTargets(stopVpn = false, stopProxy = true)
+            else -> VpnDisconnectTargets(stopVpn = true, stopProxy = true)
+        }
+}
+
 /** Shared builder and foreground-service dispatcher for VPN and local-proxy sessions. */
 internal object TunnelServiceLauncher {
     fun buildStartIntent(
@@ -13,82 +36,21 @@ internal object TunnelServiceLauncher {
         config: TunnelLaunchConfig,
         attemptId: String,
     ): Intent {
-        return if (config.connectionMode == VpnContract.MODE_PROXY_ONLY) {
-            Intent(context, ProxyTunnelService::class.java).apply {
-                action = ProxyTunnelService.ACTION_START
-                putExtra(ProxyTunnelService.EXTRA_ATTEMPT_ID, attemptId)
-                putExtra(ProxyTunnelService.EXTRA_SERVER, config.server)
-                putExtra(ProxyTunnelService.EXTRA_USER, config.user)
-                putExtra(ProxyTunnelService.EXTRA_PASSWORD, config.password)
-                putExtra(ProxyTunnelService.EXTRA_PSK, config.psk)
-                putExtra(ProxyTunnelService.EXTRA_IPSEC_AUTH, config.ipsecAuth)
-                putExtra(ProxyTunnelService.EXTRA_VERIFY_SERVER_CERT, config.verifyServerCert)
-                putExtra(ProxyTunnelService.EXTRA_CLIENT_CERT_PEM, config.clientCertPem)
-                putExtra(ProxyTunnelService.EXTRA_CLIENT_KEY_PEM, config.clientKeyPem)
-                putExtra(ProxyTunnelService.EXTRA_CA_CERT_PEM, config.caCertPem)
-                putExtra(ProxyTunnelService.EXTRA_PROTOCOL, config.protocol)
-                putExtra(ProxyTunnelService.EXTRA_PPP_AUTH, config.pppAuth)
-                putExtra(ProxyTunnelService.EXTRA_MPPE, config.mppe)
-                putExtra(ProxyTunnelService.EXTRA_LCP_EXTENSIONS, config.lcpExtensions)
-                putExtra(ProxyTunnelService.EXTRA_SW_COMPRESSION, config.swCompression)
-                putExtra(ProxyTunnelService.EXTRA_MULTILINK, config.multilink)
-                putExtra(ProxyTunnelService.EXTRA_FORCE_USERSPACE_VPN, config.forceUserspaceVpn)
-                putExtra(ProxyTunnelService.EXTRA_L2TPV3_MODE, config.l2tpv3Mode)
-                putExtra(ProxyTunnelService.EXTRA_DISABLE_IPV6, config.disableIpv6)
-                putExtra(ProxyTunnelService.EXTRA_DNS_AUTOMATIC, config.dnsAutomatic)
-                putDnsServerExtras(this, config.dnsServers)
-                putExtra(ProxyTunnelService.EXTRA_MTU, config.mtu ?: TunnelVpnService.AUTO_TUN_MTU)
-                putExtra(ProxyTunnelService.EXTRA_PROFILE_NAME, config.profileName)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_HTTP_PORT, config.proxyHttpPort)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_SOCKS_PORT, config.proxySocksPort)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_ALLOW_LAN, config.proxyAllowLan)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_AUTH_ENABLED, config.proxyAuthEnabled)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_AUTH_USERNAME, config.proxyAuthUsername)
-                putExtra(ProxyTunnelService.EXTRA_PROXY_AUTH_PASSWORD, config.proxyAuthPassword)
+        val targetClass =
+            if (config.connectionMode == VpnContract.MODE_PROXY_ONLY) {
+                ProxyTunnelService::class.java
+            } else {
+                TunnelVpnService::class.java
             }
-        } else {
-            Intent(context, TunnelVpnService::class.java).apply {
-                action = TunnelVpnService.ACTION_START
-                putExtra(TunnelVpnService.EXTRA_ATTEMPT_ID, attemptId)
-                putExtra(TunnelVpnService.EXTRA_SERVER, config.server)
-                putExtra(TunnelVpnService.EXTRA_USER, config.user)
-                putExtra(TunnelVpnService.EXTRA_PASSWORD, config.password)
-                putExtra(TunnelVpnService.EXTRA_PSK, config.psk)
-                putExtra(TunnelVpnService.EXTRA_IPSEC_AUTH, config.ipsecAuth)
-                putExtra(TunnelVpnService.EXTRA_VERIFY_SERVER_CERT, config.verifyServerCert)
-                putExtra(TunnelVpnService.EXTRA_CLIENT_CERT_PEM, config.clientCertPem)
-                putExtra(TunnelVpnService.EXTRA_CLIENT_KEY_PEM, config.clientKeyPem)
-                putExtra(TunnelVpnService.EXTRA_CA_CERT_PEM, config.caCertPem)
-                putExtra(TunnelVpnService.EXTRA_PROTOCOL, config.protocol)
-                putExtra(TunnelVpnService.EXTRA_PPP_AUTH, config.pppAuth)
-                putExtra(TunnelVpnService.EXTRA_MPPE, config.mppe)
-                putExtra(TunnelVpnService.EXTRA_LCP_EXTENSIONS, config.lcpExtensions)
-                putExtra(TunnelVpnService.EXTRA_SW_COMPRESSION, config.swCompression)
-                putExtra(TunnelVpnService.EXTRA_MULTILINK, config.multilink)
-                putExtra(TunnelVpnService.EXTRA_FORCE_USERSPACE_VPN, config.forceUserspaceVpn)
-                putExtra(TunnelVpnService.EXTRA_L2TPV3_MODE, config.l2tpv3Mode)
-                putExtra(TunnelVpnService.EXTRA_DISABLE_IPV6, config.disableIpv6)
-                putExtra(TunnelVpnService.EXTRA_DNS_AUTOMATIC, config.dnsAutomatic)
-                putDnsServerExtras(this, config.dnsServers)
-                putExtra(TunnelVpnService.EXTRA_MTU, config.mtu ?: TunnelVpnService.AUTO_TUN_MTU)
-                putExtra(TunnelVpnService.EXTRA_PROFILE_NAME, config.profileName)
-                putExtra(TunnelVpnService.EXTRA_SPLIT_TUNNEL_ENABLED, config.splitTunnelEnabled)
-                putExtra(TunnelVpnService.EXTRA_SPLIT_TUNNEL_MODE, config.splitTunnelMode)
-                putExtra(TunnelVpnService.EXTRA_PROXY_HTTP_PORT, config.proxyHttpPort)
-                putExtra(TunnelVpnService.EXTRA_PROXY_SOCKS_PORT, config.proxySocksPort)
-                putExtra(TunnelVpnService.EXTRA_PROXY_ALLOW_LAN, config.proxyAllowLan)
-                putExtra(TunnelVpnService.EXTRA_PROXY_AUTH_ENABLED, config.proxyAuthEnabled)
-                putExtra(TunnelVpnService.EXTRA_PROXY_AUTH_USERNAME, config.proxyAuthUsername)
-                putExtra(TunnelVpnService.EXTRA_PROXY_AUTH_PASSWORD, config.proxyAuthPassword)
-                putStringArrayListExtra(
-                    TunnelVpnService.EXTRA_SPLIT_TUNNEL_INCLUSIVE_PACKAGES,
-                    ArrayList(config.inclusivePackages),
-                )
-                putStringArrayListExtra(
-                    TunnelVpnService.EXTRA_SPLIT_TUNNEL_EXCLUSIVE_PACKAGES,
-                    ArrayList(config.exclusivePackages),
-                )
+        val startAction =
+            if (config.connectionMode == VpnContract.MODE_PROXY_ONLY) {
+                ProxyTunnelService.ACTION_START
+            } else {
+                TunnelVpnService.ACTION_START
             }
+        return Intent(context, targetClass).apply {
+            action = startAction
+            config.writeToIntent(this, attemptId)
         }
     }
 
@@ -124,7 +86,7 @@ internal object TunnelServiceLauncher {
                 Intent(context, TunnelVpnService::class.java).apply {
                     action = TunnelVpnService.ACTION_STOP
                     if (attemptId.isNotEmpty()) {
-                        putExtra(TunnelVpnService.EXTRA_ATTEMPT_ID, attemptId)
+                        putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
                     }
                 },
             )
@@ -134,25 +96,10 @@ internal object TunnelServiceLauncher {
                 Intent(context, ProxyTunnelService::class.java).apply {
                     action = ProxyTunnelService.ACTION_STOP
                     if (attemptId.isNotEmpty()) {
-                        putExtra(ProxyTunnelService.EXTRA_ATTEMPT_ID, attemptId)
+                        putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
                     }
                 },
             )
         }
-    }
-
-    private fun putDnsServerExtras(intent: Intent, dnsServers: List<DnsServerConfig>) {
-        val dns1 = dnsServers.getOrNull(0)
-        val dns2 = dnsServers.getOrNull(1)
-        intent.putExtra(TunnelVpnService.EXTRA_DNS_SERVER_1_HOST, dns1?.host ?: "")
-        intent.putExtra(
-            TunnelVpnService.EXTRA_DNS_SERVER_1_PROTOCOL,
-            dns1?.protocol?.wireValue ?: DnsProtocol.dnsOverUdp.wireValue,
-        )
-        intent.putExtra(TunnelVpnService.EXTRA_DNS_SERVER_2_HOST, dns2?.host ?: "")
-        intent.putExtra(
-            TunnelVpnService.EXTRA_DNS_SERVER_2_PROTOCOL,
-            dns2?.protocol?.wireValue ?: DnsProtocol.dnsOverUdp.wireValue,
-        )
     }
 }

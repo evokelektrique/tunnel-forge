@@ -4,6 +4,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 void main() {
@@ -1282,13 +1283,13 @@ void main() {
         expect(fromFile.l2tpv3Mode, L2tpv3Mode.ip115);
 
         expect(
-          ProfileStore.subscriptionMatchKey(
+          SubscriptionStore.subscriptionMatchKey(
             protocol: TunnelProtocol.l2tpv3,
             server: 'v3.example.com',
             user: 'alice',
           ),
           isNot(
-            ProfileStore.subscriptionMatchKey(
+            SubscriptionStore.subscriptionMatchKey(
               protocol: TunnelProtocol.l2tp,
               server: 'v3.example.com',
               user: 'alice',

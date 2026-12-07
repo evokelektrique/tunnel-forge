@@ -172,21 +172,6 @@ class TunnelReconnectPolicyTest {
     }
 
     @Test
-    fun stopPolicyCountsBlockingTunAsActiveSession() {
-        assertTrue(
-            TunnelVpnServiceStopPolicy.shouldEmitStoppedOnActionStop(
-                running = false,
-                hasSetupThread = false,
-                hasEngineThread = false,
-                hasTunInterface = false,
-                hasDnsServer = false,
-                hasLocalProxyRuntime = false,
-                hasBlockingTunInterface = true,
-            ),
-        )
-    }
-
-    @Test
     fun disconnectNotificationFormatsSpecificReasonsAndAlertGates() {
         assertTrue(
             TunnelDisconnectNotification.isPeerTeardownFailure(

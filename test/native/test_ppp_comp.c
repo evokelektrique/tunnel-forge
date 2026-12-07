@@ -250,5 +250,72 @@ int main(void) {
     ppp_comp_free(&rx);
   }
 
+  /* 6. Deflate UDP out-of-order reorder buffer, stale drop, window overflow reset, and timeout expiry. */
+  {
+    ppp_comp_state_t tx, rx;
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    assert(ppp_comp_init(&tx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    assert(ppp_comp_init(&rx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+
+    uint8_t pkts[12][300], wires[12][400], out[400];
+    int clens[12];
+    for (int i = 0; i < 12; i++) {
+      fill_compressible_ip(pkts[i], sizeof(pkts[i]), (uint8_t)(0x10 + i));
+      int sc = 0;
+      clens[i] = ppp_comp_compress(&tx, pkts[i], sizeof(pkts[i]), wires[i], sizeof(wires[i]), &sc);
+      assert(clens[i] > 2 && sc == 1);
+    }
+
+    /* Reordered arrival matching observed burst: 0, 2, 1, 4, 6, 3, 5 -> zero resets, exact order out. */
+    size_t out_len = 0u;
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[0], (size_t)clens[0], 100LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_OK);
+    assert(out_len == sizeof(pkts[0]) - 1u && memcmp(out, pkts[0] + 1u, out_len) == 0);
+
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[2], (size_t)clens[2], 101LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_QUEUED);
+    assert(ppp_comp_has_pending_ooo(&rx) == 1);
+
+    /* Duplicate/stale packet older than rx_seq is silently ignored without mutating OOO state. */
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[0], (size_t)clens[0], 101LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_STALE);
+    assert(ppp_comp_has_pending_ooo(&rx) == 1);
+
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[1], (size_t)clens[1], 102LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_OK);
+    assert(out_len == sizeof(pkts[1]) - 1u && memcmp(out, pkts[1] + 1u, out_len) == 0);
+    assert(ppp_comp_pop_ready_ooo(&rx, out, sizeof(out), &out_len) == 1);
+    assert(out_len == sizeof(pkts[2]) - 1u && memcmp(out, pkts[2] + 1u, out_len) == 0);
+    assert(ppp_comp_pop_ready_ooo(&rx, out, sizeof(out), &out_len) == 0);
+    assert(ppp_comp_has_pending_ooo(&rx) == 0);
+
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[4], (size_t)clens[4], 103LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_QUEUED);
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[6], (size_t)clens[6], 104LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_QUEUED);
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[3], (size_t)clens[3], 105LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_OK);
+    assert(ppp_comp_pop_ready_ooo(&rx, out, sizeof(out), &out_len) == 1);
+    assert(out_len == sizeof(pkts[4]) - 1u && memcmp(out, pkts[4] + 1u, out_len) == 0);
+    assert(ppp_comp_pop_ready_ooo(&rx, out, sizeof(out), &out_len) == 0);
+
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[5], (size_t)clens[5], 106LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_OK);
+    assert(ppp_comp_pop_ready_ooo(&rx, out, sizeof(out), &out_len) == 1);
+    assert(out_len == sizeof(pkts[6]) - 1u && memcmp(out, pkts[6] + 1u, out_len) == 0);
+    assert(rx.rx_seq == 7u && ppp_comp_has_pending_ooo(&rx) == 0);
+
+    /* Timeout expiry clears stalled OOO queue so caller can issue a single Reset-Request. */
+    assert(ppp_comp_decompress_with_reorder(&rx, wires[8], (size_t)clens[8], 200LL, out, sizeof(out), &out_len) ==
+           PPP_COMP_QUEUED);
+    assert(ppp_comp_check_ooo_expired(&rx, 239LL, PPP_COMP_OOO_TIMEOUT_MS) == 0);
+    assert(ppp_comp_check_ooo_expired(&rx, 240LL, PPP_COMP_OOO_TIMEOUT_MS) == 1);
+    assert(ppp_comp_has_pending_ooo(&rx) == 0);
+
+    ppp_comp_free(&tx);
+    ppp_comp_free(&rx);
+  }
+
   return 0;
 }

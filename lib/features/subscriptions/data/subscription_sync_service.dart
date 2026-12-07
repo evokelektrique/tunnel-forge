@@ -2,11 +2,13 @@ import 'dart:async';
 
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_contract.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_parser.dart';
 
@@ -15,13 +17,15 @@ typedef SubscriptionSyncLog = void Function(LogLevel level, String message);
 /// End-to-end subscription fetch, parse, diff/persist, and notification coordinator.
 class SubscriptionSyncService {
   SubscriptionSyncService({
-    required ProfileStore profileStore,
+    required SubscriptionStore subscriptionStore,
+    required AppSettingsStore settingsStore,
     required SubscriptionBridge bridge,
     SubscriptionHttpClient? httpClient,
     DateTime Function()? clock,
     SubscriptionSyncLog? onLog,
     Future<bool> Function()? isRootDetected,
-  }) : _store = profileStore,
+  }) : _store = subscriptionStore,
+       _settingsStore = settingsStore,
        _bridge = bridge,
        _httpClient = httpClient ?? DartSubscriptionHttpClient(),
        _clock = clock ?? DateTime.now,
@@ -30,7 +34,8 @@ class SubscriptionSyncService {
 
   static const Duration _progressNotifyThrottle = Duration(milliseconds: 200);
 
-  final ProfileStore _store;
+  final SubscriptionStore _store;
+  final AppSettingsStore _settingsStore;
   final SubscriptionBridge _bridge;
   final SubscriptionHttpClient _httpClient;
   final DateTime Function() _clock;
@@ -67,7 +72,7 @@ class SubscriptionSyncService {
     );
   }
 
-  /// Looks up [subscriptionId] from [ProfileStore] and syncs it (returns null if deleted).
+  /// Looks up [subscriptionId] from [SubscriptionStore] and syncs it (returns null if deleted).
   Future<SubscriptionSyncSummary?> syncSubscriptionById(
     String subscriptionId, {
     required SubscriptionSyncTrigger trigger,
@@ -124,7 +129,7 @@ class SubscriptionSyncService {
     final showProgress = trigger.isAuto;
     var route = await _bridge.getActiveNetworkRoute();
     if (route.kind == SubscriptionRouteKind.localHttpProxy) {
-      final proxySettings = await _store.loadProxySettings();
+      final proxySettings = await _settingsStore.loadProxySettings();
       if (proxySettings.authEnabled &&
           proxySettings.hasCompleteAuthCredentials) {
         route = route.withProxyCredentials(

@@ -21,6 +21,7 @@ add_library(
   SHARED
   vpn_jni.c
   tunnel_loop.c
+  vpn_dns_intercept.c
   packet_endpoint.c
   gvisor_bridge.c
   ipv4_dataplane.c

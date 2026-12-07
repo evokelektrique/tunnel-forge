@@ -43,6 +43,15 @@ internal data class NormalizedPrivateKeyResult(
     val pem: String?,
 )
 
+internal data class NativeIpsecAuthConfig(
+    val authMode: Int = VpnBridge.IPSEC_AUTH_NONE,
+    val clientCertPem: String = "",
+    val clientKeyPem: String = "",
+    val caCertPem: String = "",
+    val hasCustomCa: Boolean = false,
+    val verifyServerCert: Boolean = true,
+)
+
 /**
  * Parses PKCS#12 (.p12/.pfx), X.509 (PEM/DER), and RSA private key files on Android,
  * and loads Android's system + user CA bundle (AndroidCAStore) inside tunnel services.
@@ -247,14 +256,14 @@ internal object IpsecCertificateHelper {
         }
     }
 
-    fun configureNativeIpsecAuth(
+    fun resolveNativeIpsecAuth(
         protocol: String,
         ipsecAuth: String,
         clientCertPem: String,
         clientKeyPem: String,
         caCertPem: String,
         verifyServerCert: Boolean,
-    ) {
+    ): NativeIpsecAuthConfig {
         val effectiveAuth =
             if (protocol == VpnContract.PROTOCOL_PPTP) {
                 VpnContract.IPSEC_AUTH_NONE
@@ -262,25 +271,20 @@ internal object IpsecCertificateHelper {
                 VpnContract.normalizeIpsecAuth(ipsecAuth)
             }
         if (effectiveAuth != VpnContract.IPSEC_AUTH_CERT) {
-            VpnBridge.nativeSetIpsecCertConfig(
-                VpnContract.ipsecAuthCode(effectiveAuth),
-                "",
-                "",
-                "",
-                false,
-                true,
+            return NativeIpsecAuthConfig(
+                authMode = VpnContract.ipsecAuthCode(effectiveAuth),
+                verifyServerCert = true,
             )
-            return
         }
         val hasCustomCa = caCertPem.isNotBlank()
         val effectiveCaPem = if (hasCustomCa) caCertPem else loadAndroidCaStorePem()
-        VpnBridge.nativeSetIpsecCertConfig(
-            VpnBridge.IPSEC_AUTH_CERT,
-            clientCertPem,
-            clientKeyPem,
-            effectiveCaPem,
-            hasCustomCa,
-            verifyServerCert,
+        return NativeIpsecAuthConfig(
+            authMode = VpnBridge.IPSEC_AUTH_CERT,
+            clientCertPem = clientCertPem,
+            clientKeyPem = clientKeyPem,
+            caCertPem = effectiveCaPem,
+            hasCustomCa = hasCustomCa,
+            verifyServerCert = verifyServerCert,
         )
     }
 

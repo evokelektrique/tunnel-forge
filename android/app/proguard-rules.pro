@@ -6,6 +6,8 @@
     public static boolean bindSocketToPhysicalNetwork(int);
 }
 -keep class io.github.evokelektrique.tunnelforge.VpnBridge { *; }
+-keep class io.github.evokelektrique.tunnelforge.NativeTunnelConfig { *; }
+-keep class io.github.evokelektrique.tunnelforge.NativeNegotiatedTunnel { *; }
 -keep class io.github.evokelektrique.tunnelforge.VpnTunnelEvents {
     public static void emitEngineLogFromNative(int, java.lang.String, java.lang.String);
 }

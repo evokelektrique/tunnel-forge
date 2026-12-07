@@ -92,14 +92,10 @@ interface ProxyTransportSession : Closeable {
     fun awaitConnected(timeoutMs: Long)
 
     @Throws(IOException::class)
-    fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray? {
-        throw ProxyTransportException(ProxyTransportFailureReason.localServiceUnavailable, "Streaming reads are not supported by this proxy transport.")
-    }
+    fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray?
 
     @Throws(IOException::class)
-    fun writeClientBytes(bytes: ByteArray, timeoutMs: Int): Int {
-        throw ProxyTransportException(ProxyTransportFailureReason.localServiceUnavailable, "Streaming writes are not supported by this proxy transport.")
-    }
+    fun writeClientBytes(bytes: ByteArray, timeoutMs: Int): Int
 
     @Throws(IOException::class)
     fun pumpBidirectional(client: ProxyClientConnection)
@@ -806,6 +802,41 @@ private class DirectSocketProxyTransportSession(
             ProxyTransportFailureReason.networkUnreachable,
             "No compatible IP address available for ${descriptor.request.host}.",
         )
+    }
+
+    override fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray? {
+        val socket = activeSocket.get()
+        if (!connected.get() || socket == null) {
+            throw IOException("TCP session is not connected.")
+        }
+        if (tearingDown.get()) return ByteArray(0)
+        val previousTimeout = socket.soTimeout
+        try {
+            socket.soTimeout = timeoutMs.coerceAtLeast(1)
+            val buffer = ByteArray(maxLen.coerceAtLeast(1))
+            val read = socket.getInputStream().read(buffer)
+            if (read < 0) {
+                tearingDown.set(true)
+                return ByteArray(0)
+            }
+            return if (read == buffer.size) buffer else buffer.copyOf(read)
+        } catch (_: SocketTimeoutException) {
+            return null
+        } finally {
+            runCatching { socket.soTimeout = previousTimeout }
+        }
+    }
+
+    override fun writeClientBytes(bytes: ByteArray, timeoutMs: Int): Int {
+        val socket = activeSocket.get()
+        if (!connected.get() || socket == null) {
+            throw IOException("TCP session is not connected.")
+        }
+        if (bytes.isEmpty()) return 0
+        val out = socket.getOutputStream()
+        out.write(bytes)
+        out.flush()
+        return bytes.size
     }
 
     override fun pumpBidirectional(client: ProxyClientConnection) {

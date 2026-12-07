@@ -967,9 +967,8 @@ static ssize_t ike_poll_recv_socket(int fd, uint8_t *in, size_t in_cap, int wait
     int err = (n < 0) ? errno : ECONNRESET;
     if (out_errno != NULL)
       *out_errno = err;
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                      "ike_send_recv: recv ret=%zd errno=%d (%s) revents=0x%x nat_t=%d", n, err, strerror(err),
-                      (unsigned)pfd.revents, prefix4500);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ike_send_recv: recv ret=%zd errno=%d (%s) revents=0x%x nat_t=%d", n,
+                      err, strerror(err), (unsigned)pfd.revents, prefix4500);
     return -1;
   }
   return n;
@@ -1053,11 +1052,10 @@ static int ike_send_recv_frag_ex(int fd, l2tp_root_t *root, const struct sockadd
 
     int attempt_waited = 0;
     while (attempt_waited < wait) {
-      ssize_t n = (root != NULL)
-                      ? ike_root_recv_attempt(root, in, in_cap, wait, prefix4500, attempt, &attempt_waited,
-                                              &elapsed_total, &remaining, out_errno)
-                      : ike_poll_recv_socket(fd, in, in_cap, wait, prefix4500, attempt, &attempt_waited,
-                                             &elapsed_total, &remaining, out_errno);
+      ssize_t n = (root != NULL) ? ike_root_recv_attempt(root, in, in_cap, wait, prefix4500, attempt, &attempt_waited,
+                                                         &elapsed_total, &remaining, out_errno)
+                                 : ike_poll_recv_socket(fd, in, in_cap, wait, prefix4500, attempt, &attempt_waited,
+                                                        &elapsed_total, &remaining, out_errno);
       if (n == 0)
         break;
       if (n < 0) {
@@ -2919,8 +2917,8 @@ static int ike_neg_parse_mm2(ike_neg_state_t *s, int inlen) {
     uint16_t peer_p_be = 0u;
     uint8_t local_ip_tmp[16] = {0};
     uint16_t p_be = 0u;
-    if (sockaddr_to_ip((struct sockaddr *)&s->peer_active, s->peer_active_len, &peer_af, peer_ip_tmp,
-                       &peer_ip_len_tmp, &peer_p_be) != 0) {
+    if (sockaddr_to_ip((struct sockaddr *)&s->peer_active, s->peer_active_len, &peer_af, peer_ip_tmp, &peer_ip_len_tmp,
+                       &peer_p_be) != 0) {
       return -1;
     }
     uint8_t peer_wfam = (peer_af == AF_INET6) ? TF_L2TP_XFRM_FAMILY_IPV6 : TF_L2TP_XFRM_FAMILY_IPV4;
@@ -3175,8 +3173,7 @@ static int ike_neg_float_natt_4500(ike_neg_state_t *s) {
   if (!s->use4500) {
     s->esp->udp_encap = 0;
     if (s->root == NULL && s->ip_af == AF_INET6) {
-      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                        "IKE: IPv6 peer declined NAT-T; raw ESP requires root on Android.");
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: IPv6 peer declined NAT-T; raw ESP requires root on Android.");
       s->ret_code = IKE_CONNECT_ERR_IPV6_NATT_REQUIRED;
       return -1;
     }
@@ -3225,10 +3222,9 @@ static int ike_neg_derive_p1_keys(ike_neg_state_t *s) {
   }
   memcpy(nonces, s->ni, sizeof(s->ni));
   memcpy(nonces + sizeof(s->ni), s->nr_buf, s->nr_len);
-  int sk_rc = s->is_cert
-                  ? ike_prf(s->p1_sha256, nonces, sizeof(s->ni) + s->nr_len, s->gxy, s->gxy_len, s->skeyid)
-                  : ike_prf(s->p1_sha256, (const uint8_t *)s->psk, strlen(s->psk), nonces, sizeof(s->ni) + s->nr_len,
-                            s->skeyid);
+  int sk_rc = s->is_cert ? ike_prf(s->p1_sha256, nonces, sizeof(s->ni) + s->nr_len, s->gxy, s->gxy_len, s->skeyid)
+                         : ike_prf(s->p1_sha256, (const uint8_t *)s->psk, strlen(s->psk), nonces,
+                                   sizeof(s->ni) + s->nr_len, s->skeyid);
   if (sk_rc != 0) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE: prf SKEYID failed");
     return -1;
@@ -3320,9 +3316,8 @@ static int ike_compute_p1_auth_hash(const ike_neg_state_t *s, const uint8_t *g1,
   q += sa_len;
   memcpy(hb + q, id, id_len);
   q += id_len;
-  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                    "%s material [%s]: g1=%zu g2=%zu sa_len=%zu id_len=%zu total=%zu", label, sa_tag, g1_len, g2_len,
-                    sa_len, id_len, q);
+  tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "%s material [%s]: g1=%zu g2=%zu sa_len=%zu id_len=%zu total=%zu",
+                    label, sa_tag, g1_len, g2_len, sa_len, id_len, q);
   int hrc = ike_prf(s->p1_sha256, s->skeyid, s->hlen, hb, q, out);
   free(hb);
   return hrc;
@@ -3528,8 +3523,8 @@ static int ike_neg_send_mm5(ike_neg_state_t *s) {
       retry_reason = "timeout";
     } else if (s->in[18] == IKE_EXCH_INFO && (s->in[19] & IKE_FLAG_ENC)) {
       /* Classify encrypted Informational notify to decide if MM2 SA fallback can recover. */
-      notify_type = info_extract_notify_type(s->in, inlen, s->p1_aes_bits, s->p1_sha256, s->aeskey, s->deskey,
-                                             s->msg5_iv_out);
+      notify_type =
+          info_extract_notify_type(s->in, inlen, s->p1_aes_bits, s->p1_sha256, s->aeskey, s->deskey, s->msg5_iv_out);
       if (notify_type == IKE_N_INVALID_HASH_INFORMATION)
         retry_reason = "invalid_hash_notify";
       else if (notify_type == IKE_N_AUTHENTICATION_FAILED)
@@ -3630,9 +3625,8 @@ static int ike_neg_verify_mm6(ike_neg_state_t *s, int inlen) {
 
   if (id_r == NULL || (!s->is_cert && (hash_r == NULL || hash_r_len < s->hlen)) ||
       (s->is_cert && (sig_r == NULL || sig_r_len == 0u || peer_cert_count == 0u))) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                      "IKE MM msg6: missing auth payloads (cert=%d id=%d certs=%zu sig=%d)", s->is_cert, id_r != NULL,
-                      peer_cert_count, sig_r != NULL);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE MM msg6: missing auth payloads (cert=%d id=%d certs=%zu sig=%d)",
+                      s->is_cert, id_r != NULL, peer_cert_count, sig_r != NULL);
     free(dec6);
     if (s->is_cert)
       s->ret_code = IKE_CONNECT_ERR_CERT_VERIFY_FAILED;
@@ -3804,8 +3798,8 @@ static int ike_neg_send_qm1(ike_neg_state_t *s) {
 /** Filter Informational notifies arriving before QM2 and return the validated QM2 packet length. */
 static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
   for (int qm_info_skips = 0;;) {
-    if (inlen < 28 || util_read_be32(s->in + 24) != (uint32_t)inlen ||
-        memcmp(s->in, s->ike->icookie, 8u) != 0 || memcmp(s->in + 8, s->ike->rcookie, 8u) != 0) {
+    if (inlen < 28 || util_read_be32(s->in + 24) != (uint32_t)inlen || memcmp(s->in, s->ike->icookie, 8u) != 0 ||
+        memcmp(s->in + 8, s->ike->rcookie, 8u) != 0) {
       return -1;
     }
     ike_log_isakmp_summary("Quick Mode reply (msg2)", s->in, inlen);
@@ -3903,8 +3897,8 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
 static int ike_neg_parse_verify_qm2(ike_neg_state_t *s, int inlen) {
   if ((s->in[19] & IKE_FLAG_ENC) == 0 || util_read_be32(s->in + 20) != s->qm_mid) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
-                      "Quick Mode: unexpected reply flags/msgid (want enc+mid=%u got flags=0x%02x mid=%u)",
-                      s->qm_mid, s->in[19], util_read_be32(s->in + 20));
+                      "Quick Mode: unexpected reply flags/msgid (want enc+mid=%u got flags=0x%02x mid=%u)", s->qm_mid,
+                      s->in[19], util_read_be32(s->in + 20));
     return -1;
   }
   size_t enc_len = (size_t)inlen - 28u;
@@ -4206,8 +4200,8 @@ static int ipsec_negotiate_internal(const char *server, const ike_auth_config_t 
   ike->nat_t = s->use4500 ? 1 : 0;
 
   if (root != NULL) {
-    int root_rc = ike_finalize_root_transport(root, s->ip_af, s->ip_us, s->ip_peer, s->port_us_be, s->spi_i,
-                                              s->use4500, v3_ip115, disable_ipv6, ike, esp);
+    int root_rc = ike_finalize_root_transport(root, s->ip_af, s->ip_us, s->ip_peer, s->port_us_be, s->spi_i, s->use4500,
+                                              v3_ip115, disable_ipv6, ike, esp);
     if (root_rc != 0) {
       esp_keys_cleanup(esp);
       s->ret_code = root_rc;
@@ -4216,8 +4210,8 @@ static int ipsec_negotiate_internal(const char *server, const ike_auth_config_t 
     }
   }
 
-  tunnel_log("IKE+QM ok spi_i=%08x spi_r=%08x cipher=%s udp_encap=%d root=%d", (unsigned)s->spi_i,
-             (unsigned)s->spi_r, esp->cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", esp->udp_encap,
+  tunnel_log("IKE+QM ok spi_i=%08x spi_r=%08x cipher=%s udp_encap=%d root=%d", (unsigned)s->spi_i, (unsigned)s->spi_r,
+             esp->cipher == ESP_CIPHER_3DES_CBC ? "3DES-CBC" : "AES-128-CBC", esp->udp_encap,
              ike->root != NULL ? 1 : 0);
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE QM SA map: outbound_spi=%08x inbound_spi=%08x profile=%s",
                     (unsigned)esp->spi_i, (unsigned)esp->spi_r, esp->outbound_profile ? "alt-direction" : "primary");
@@ -4227,13 +4221,12 @@ static int ipsec_negotiate_internal(const char *server, const ike_auth_config_t 
   ike_neg_cleanup(s, 0);
   return 0;
 
-fail:
-  {
-    int rc = s->ret_code;
-    ike_neg_cleanup(s, 1);
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE ipsec_negotiate failed rc=%d (scroll up for tunnel_engine)", rc);
-    return rc;
-  }
+fail: {
+  int rc = s->ret_code;
+  ike_neg_cleanup(s, 1);
+  tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "IKE ipsec_negotiate failed rc=%d (scroll up for tunnel_engine)", rc);
+  return rc;
+}
 }
 
 /* --- Public entry: cleartext L2TP shortcut vs full IPsec negotiation --- */
@@ -4298,19 +4291,6 @@ int ikev1_connect_auth(const char *server, const ike_auth_config_t *auth_cfg, ik
     }
   }
   return ipsec_negotiate_internal(server, auth_cfg, ike, esp, NULL, 0, disable_ipv6);
-}
-
-int ikev1_connect_ex(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp,
-                     const l2tp_root_config_t *root_cfg, int disable_ipv6) {
-  ike_auth_config_t cfg;
-  memset(&cfg, 0, sizeof(cfg));
-  cfg.auth_mode = (psk != NULL && psk[0] != '\0') ? TUNNEL_IPSEC_AUTH_PSK : TUNNEL_IPSEC_AUTH_NONE;
-  cfg.psk = psk;
-  return ikev1_connect_auth(server, &cfg, ike, esp, root_cfg, disable_ipv6);
-}
-
-int ikev1_connect(const char *server, const char *psk, ike_session_t *ike, esp_keys_t *esp) {
-  return ikev1_connect_ex(server, psk, ike, esp, NULL, 0);
 }
 
 void ikev1_send_delete(ike_session_t *ike, const esp_keys_t *esp) {

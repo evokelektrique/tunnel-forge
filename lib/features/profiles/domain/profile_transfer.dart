@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
@@ -1514,6 +1515,54 @@ class IncomingProfileTransfer {
 
   bool get isError => type == ProfileTransferContract.typeError;
   bool get isBatch => type == ProfileTransferContract.typeTfpBatch;
+
+  static IncomingProfileTransfer fromPickedTfpBytes({
+    required String fileName,
+    required Uint8List? bytes,
+    int? knownSize,
+    required AppLocalizations l10n,
+    void Function(String reason)? onRejected,
+  }) {
+    if (knownSize != null && knownSize > ProfileTransferEnvelope.maxFileBytes) {
+      onRejected?.call('file_too_large');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.selectedTfpFileTooLarge,
+        source: fileName,
+      );
+    }
+    if (bytes == null || bytes.isEmpty) {
+      onRejected?.call('empty_file');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.couldNotReadSelectedFile,
+        source: fileName,
+      );
+    }
+    if (bytes.length > ProfileTransferEnvelope.maxFileBytes) {
+      onRejected?.call('file_too_large');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.selectedTfpFileTooLarge,
+        source: fileName,
+      );
+    }
+    try {
+      final contents = utf8.decode(bytes);
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeTfpJson,
+        data: contents,
+        source: fileName,
+      );
+    } catch (error) {
+      onRejected?.call('${error.runtimeType}');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.couldNotImportTfp,
+        source: fileName,
+      );
+    }
+  }
 
   static IncomingProfileTransfer? tryFromMap(Object? raw) {
     if (raw is! Map) return null;

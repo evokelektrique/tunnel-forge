@@ -8,7 +8,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/platform/app_info_contract.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_bridge.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
@@ -20,16 +20,6 @@ import 'package:tunnel_forge/main.dart';
 import 'support/host_to_dart_channel.dart';
 import 'support/vpn_channel_mock.dart';
 
-class _AcceptedOnboardingRepository implements OnboardingRepository {
-  const _AcceptedOnboardingRepository();
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => kCurrentL2tpDisclosureVersion;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -40,7 +30,7 @@ void main() {
   }) async {
     await tester.pumpWidget(
       TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        skipOnboardingDisclosure: true,
         profileStore: store,
         profileTransferBridge: profileTransferBridge,
       ),
@@ -85,6 +75,10 @@ void main() {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    await prefs.setInt(
+      kL2tpDisclosureAcknowledgedVersionPrefsKey,
+      kCurrentL2tpDisclosureVersion,
+    );
     final store = ProfileStore(
       prefsOverride: prefs,
       secretsOverride: MemorySecretStore(),
@@ -131,6 +125,10 @@ void main() {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    await prefs.setInt(
+      kL2tpDisclosureAcknowledgedVersionPrefsKey,
+      kCurrentL2tpDisclosureVersion,
+    );
     final store = ProfileStore(
       prefsOverride: prefs,
       secretsOverride: MemorySecretStore(),
@@ -196,6 +194,10 @@ void main() {
     (tester) async {
       final prefs = await SharedPreferences.getInstance();
       await prefs.clear();
+      await prefs.setInt(
+        kL2tpDisclosureAcknowledgedVersionPrefsKey,
+        kCurrentL2tpDisclosureVersion,
+      );
       final store = ProfileStore(
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
@@ -316,6 +318,10 @@ void main() {
     (tester) async {
       final prefs = await SharedPreferences.getInstance();
       await prefs.clear();
+      await prefs.setInt(
+        kL2tpDisclosureAcknowledgedVersionPrefsKey,
+        kCurrentL2tpDisclosureVersion,
+      );
       final store = ProfileStore(
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
@@ -394,6 +400,10 @@ void main() {
     (tester) async {
       final prefs = await SharedPreferences.getInstance();
       await prefs.clear();
+      await prefs.setInt(
+        kL2tpDisclosureAcknowledgedVersionPrefsKey,
+        kCurrentL2tpDisclosureVersion,
+      );
       final store = ProfileStore(
         prefsOverride: prefs,
         secretsOverride: MemorySecretStore(),
@@ -486,6 +496,10 @@ void main() {
   ) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    await prefs.setInt(
+      kL2tpDisclosureAcknowledgedVersionPrefsKey,
+      kCurrentL2tpDisclosureVersion,
+    );
     final store = ProfileStore(
       prefsOverride: prefs,
       secretsOverride: MemorySecretStore(),

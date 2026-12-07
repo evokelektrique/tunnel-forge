@@ -110,6 +110,9 @@ key.properties
 **/key.properties
 google-services.json
 
+# Server backups (contains private keys and secrets)
+/server-backups/
+
 # Android keystores & signing keys
 *.jks
 *.jks.base64

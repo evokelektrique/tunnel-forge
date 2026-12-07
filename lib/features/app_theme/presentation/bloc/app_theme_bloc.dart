@@ -2,9 +2,9 @@ import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import '../../domain/theme_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 
 sealed class AppThemeEvent extends Equatable {
   const AppThemeEvent();
@@ -44,21 +44,21 @@ class AppThemeState extends Equatable {
 }
 
 class AppThemeBloc extends Bloc<AppThemeEvent, AppThemeState> {
-  AppThemeBloc(this._themeRepository, {LogsRepository? logsRepository})
-    : _logsRepository = logsRepository,
+  AppThemeBloc(this._settingsStore, {DiagnosticsLogStore? logStore})
+    : _logStore = logStore,
       super(const AppThemeState()) {
     on<AppThemeStarted>(_onStarted);
     on<AppThemeChanged>(_onChanged);
   }
 
-  final ThemeRepository _themeRepository;
-  final LogsRepository? _logsRepository;
+  final AppSettingsStore _settingsStore;
+  final DiagnosticsLogStore? _logStore;
 
   Future<void> _onStarted(
     AppThemeStarted event,
     Emitter<AppThemeState> emit,
   ) async {
-    final themeMode = await _themeRepository.loadThemeMode();
+    final themeMode = await _settingsStore.loadThemeMode();
     emit(state.copyWith(themeMode: themeMode, loaded: true));
   }
 
@@ -69,12 +69,12 @@ class AppThemeBloc extends Bloc<AppThemeEvent, AppThemeState> {
     final previous = state.themeMode;
     emit(state.copyWith(themeMode: event.mode, loaded: true));
     if (previous != event.mode) {
-      _logsRepository?.logDart(
+      _logStore?.logDart(
         LogLevel.debug,
         'theme',
         'Theme mode changed previous=${previous.name} to=${event.mode.name}',
       );
     }
-    await _themeRepository.saveThemeMode(event.mode);
+    await _settingsStore.saveThemeMode(event.mode);
   }
 }

@@ -315,7 +315,8 @@ static int esp_prepare_profile_variant(const esp_keys_t *src, esp_keys_t *dst, i
   if (src->spi_i == 0 || src->spi_r == 0)
     return -1;
   if (swap_split_order) {
-    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: split-swap fallback disabled (known invalid enc/auth mapping)");
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                      "l2tp: split-swap fallback disabled (known invalid enc/auth mapping)");
     return -1;
   }
 
@@ -1113,6 +1114,7 @@ int l2tp_handshake(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, soc
   int r = (requested_version == 3) ? l2tpv3_handshake_inner(esp_fd, esp, peer, peer_len, s)
                                    : l2tp_handshake_inner(esp_fd, esp, peer, peer_len, s);
   s_l2tp_hs_trace_rem = 0;
+  l2tp_attach_transport(s, esp_fd, esp, peer, peer_len);
   return r;
 }
 
@@ -1432,7 +1434,7 @@ int l2tp_is_control_packet(const l2tp_session_t *s, const uint8_t *data, size_t 
 
 int l2tp_dispatch_incoming(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                            l2tp_session_t *s, const uint8_t *data, size_t len, packet_endpoint_t *endpoint,
-                           ppp_session_t *ppp) {
+                           ppp_transport_t *ppp_transport, ppp_session_t *ppp) {
   int ip115 = (s != NULL && s->version == 3 && s->v3_ip_encap) ? 1 : 0;
   if (len < (ip115 ? 4u : 2u))
     return -1;
@@ -1444,5 +1446,158 @@ int l2tp_dispatch_incoming(int esp_fd, esp_keys_t *esp, const struct sockaddr *p
   size_t ppp_len = 0;
   if (l2tp_data_extract_ppp(data, len, s, &ppp_ptr, &ppp_len, 1) != 0)
     return 0;
-  return ppp_dispatch_ppp_frame(esp_fd, esp, peer, peer_len, s, ppp, ppp_ptr, ppp_len, endpoint);
+  return ppp_dispatch_ppp_frame_over_transport(ppp_transport, ppp, ppp_ptr, ppp_len, endpoint);
+}
+
+static int l2tp_recv_ppp(l2tp_session_t *l2tp, uint8_t *out, size_t cap, int ms) {
+  if (l2tp == NULL || l2tp->esp == NULL)
+    return -1;
+  esp_keys_t *esp = l2tp->esp;
+  const int esp_fd = l2tp->esp_fd;
+  struct timeval start;
+  gettimeofday(&start, NULL);
+  for (;;) {
+    if (tunnel_should_stop()) {
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp recv canceled before poll");
+      return -1;
+    }
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+    if (elapsed_ms >= ms) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv deadline elapsed=%d budget_ms=%d", elapsed_ms, ms);
+      return -1;
+    }
+    int slice_ms = ms - elapsed_ms;
+    if (slice_ms <= 0)
+      return -1;
+    uint8_t raw[4096];
+    ssize_t n;
+    if (esp->io_recv != NULL) {
+      int nr = esp->io_recv(esp->io_ctx, raw, sizeof(raw), slice_ms);
+      if (nr == 0) {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv root stream timeout slice_ms=%d", slice_ms);
+        return -1;
+      }
+      if (nr < 0) {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv root stream failure errno=%d", errno);
+        return -1;
+      }
+      n = (ssize_t)nr;
+    } else {
+      struct pollfd pfd = {.fd = esp_fd, .events = POLLIN};
+      int waited = 0;
+      int pr = 0;
+      while (waited < slice_ms) {
+        if (tunnel_should_stop()) {
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp recv canceled while waiting for frame");
+          return -1;
+        }
+        int poll_slice_ms = slice_ms - waited;
+        if (poll_slice_ms > 200)
+          poll_slice_ms = 200;
+        pr = poll(&pfd, 1, poll_slice_ms);
+        waited += poll_slice_ms;
+        if (pr != 0)
+          break;
+      }
+      if (pr <= 0) {
+        if (pr < 0 && errno == EINTR && tunnel_should_stop()) {
+          tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp recv canceled after poll interruption");
+          return -1;
+        }
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv timeout/poll failure slice_ms=%d pr=%d", slice_ms, pr);
+        return -1;
+      }
+
+      n = recv(esp_fd, raw, sizeof(raw), 0);
+      if (n <= 0) {
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv socket failure n=%zd errno=%d", n, errno);
+        return -1;
+      }
+    }
+
+    if (esp->udp_encap && (nat_t_keepalive_is_probe(raw, (size_t)n) || (n >= 4 && util_read_be32(raw) == 0u)))
+      continue;
+
+    uint8_t plain[4096];
+    size_t plen = sizeof(plain);
+    if (esp->enc_key_len == 0) {
+      if ((size_t)n > plen)
+        continue;
+      memcpy(plain, raw, (size_t)n);
+      plen = (size_t)n;
+    } else {
+      /* Decrypt failures are non-fatal: peer may send IKE/NAT-T noise on same socket. */
+      if (esp_try_decrypt(esp, raw, (size_t)n, plain, &plen) != 0) {
+        char detail[160];
+        esp_decrypt_last_fail_snprint(detail, sizeof(detail));
+        tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv decrypt failed raw_len=%zd %s", n, detail);
+        continue;
+      }
+    }
+
+    if (plen < 6u) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv short decap plen=%zu", plen);
+      continue;
+    }
+    const uint8_t *ppp_ptr = NULL;
+    size_t ppp_len = 0;
+    if (l2tp_is_control_packet(l2tp, plain, plen)) {
+      int dr = l2tp_dispatch_incoming(esp_fd, esp, l2tp->peer, l2tp->peer_len, l2tp, plain, plen, NULL, NULL, NULL);
+      if (dr == L2TP_DISPATCH_REMOTE_CLOSED) {
+        tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp recv: L2TP peer closed tunnel/session during PPP setup");
+        return -2;
+      }
+      continue;
+    }
+    if (l2tp_data_extract_ppp(plain, plen, l2tp, &ppp_ptr, &ppp_len, 1) != 0) {
+      continue;
+    }
+    if (ppp_len > cap)
+      return -1;
+    memcpy(out, ppp_ptr, ppp_len);
+    tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp recv payload ok len=%zu", ppp_len);
+    return (int)ppp_len;
+  }
+}
+
+static int l2tp_ppp_transport_send(void *ctx, const uint8_t *ppp, size_t len) {
+  l2tp_session_t *s = (l2tp_session_t *)ctx;
+  if (s == NULL || s->esp == NULL) {
+    errno = EINVAL;
+    return -1;
+  }
+  return l2tp_send_ppp(s->esp_fd, s->esp, s->peer, s->peer_len, s, ppp, len);
+}
+
+static int l2tp_ppp_transport_recv(void *ctx, uint8_t *out, size_t cap, int timeout_ms) {
+  return l2tp_recv_ppp((l2tp_session_t *)ctx, out, cap, timeout_ms);
+}
+
+void l2tp_attach_transport(l2tp_session_t *s, int esp_fd, esp_keys_t *esp, const struct sockaddr *peer,
+                           socklen_t peer_len) {
+  if (s == NULL)
+    return;
+  s->esp_fd = esp_fd;
+  s->esp = esp;
+  s->peer = peer;
+  s->peer_len = peer_len;
+}
+
+void l2tp_init_ppp_transport(l2tp_session_t *s, ppp_transport_t *transport, int auth_policy, int lcp_ext_mode,
+                             int sw_compression_mode, int multilink_mode, int disable_ipv6) {
+  if (transport == NULL)
+    return;
+  memset(transport, 0, sizeof(*transport));
+  transport->ctx = s;
+  transport->send_frame = l2tp_ppp_transport_send;
+  transport->recv_frame = l2tp_ppp_transport_recv;
+  transport->enable_mppe = 0;
+  transport->auth_policy = auth_policy;
+  transport->mppe_mode = TUNNEL_MPPE_OFF;
+  transport->lcp_ext_mode = lcp_ext_mode;
+  transport->sw_compression_mode = sw_compression_mode;
+  transport->multilink_mode = multilink_mode;
+  transport->disable_ipv6 = disable_ipv6 ? 1 : 0;
 }

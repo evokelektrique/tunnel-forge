@@ -18,6 +18,12 @@
 #define PPP_COMP_OK 0
 #define PPP_COMP_ERR (-1)
 #define PPP_COMP_NEED_RESET (-2)
+#define PPP_COMP_QUEUED (-3)
+#define PPP_COMP_STALE (-4)
+
+#define PPP_COMP_OOO_WINDOW 8u
+#define PPP_COMP_OOO_FRAME_CAP 4200u
+#define PPP_COMP_OOO_TIMEOUT_MS 40ll
 
 #define PPP_COMP_HDR_FLAG_FLUSHED 0x80u
 #define PPP_COMP_HDR_FLAG_RESTARTED 0x40u
@@ -34,6 +40,7 @@ typedef enum {
 typedef struct ppp_comp_mppc_ctx ppp_comp_mppc_ctx_t;
 typedef struct ppp_comp_deflate_ctx ppp_comp_deflate_ctx_t;
 typedef struct ppp_comp_bsd_ctx ppp_comp_bsd_ctx_t;
+typedef struct ppp_comp_ooo ppp_comp_ooo_t;
 
 typedef struct {
   int enabled;
@@ -47,6 +54,7 @@ typedef struct {
   ppp_comp_mppc_ctx_t *mppc;
   ppp_comp_deflate_ctx_t *deflate;
   ppp_comp_bsd_ctx_t *bsd;
+  ppp_comp_ooo_t *ooo;
 } ppp_comp_state_t;
 
 /** Initialize compression state for @p algo. @p param is window/code bits (9..15) for Deflate/BSD. */
@@ -101,5 +109,30 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
  * anti-expansion synchronization without advancing rx_seq.
  */
 int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_len);
+
+/**
+ * Decompress 0x00FD payload with small out-of-order buffering for stateful Deflate/BSD over UDP.
+ * Returns PPP_COMP_OK, PPP_COMP_QUEUED, PPP_COMP_STALE, PPP_COMP_NEED_RESET, or PPP_COMP_ERR.
+ */
+int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms, uint8_t *out,
+                                     size_t cap, size_t *out_len);
+
+/**
+ * Pop and decompress the next queued out-of-order frame matching rx_seq.
+ * Returns 1 if a frame was decoded into @p out, 0 if none ready, or PPP_COMP_NEED_RESET / PPP_COMP_ERR.
+ */
+int ppp_comp_pop_ready_ooo(ppp_comp_state_t *s, uint8_t *out, size_t cap, size_t *out_len);
+
+/** Non-zero while any out-of-order compressed frame is waiting in the reorder queue. */
+int ppp_comp_has_pending_ooo(const ppp_comp_state_t *s);
+
+/** Clear queued frames when entering CCP reset or tearing down state. */
+void ppp_comp_clear_ooo(ppp_comp_state_t *s);
+
+/**
+ * Check if buffered out-of-order frames have exceeded @p timeout_ms without closing the gap.
+ * Clears the queue and returns 1 when expired so caller can issue one CCP Reset-Request.
+ */
+int ppp_comp_check_ooo_expired(ppp_comp_state_t *s, int64_t now_ms, int64_t timeout_ms);
 
 #endif

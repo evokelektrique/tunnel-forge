@@ -14,49 +14,41 @@ class TunneledDnsResolverTest {
         var mismatchedAccepted = true
         var matchingAccepted = false
         val bridge =
-            ProxyPacketBridge(
-                backend =
-                    object : ProxyPacketBridgeBackend {
-                        override fun isActive(): Boolean = true
+            object : TunneledOutboundPacketSink {
+                override fun queueOutboundPacket(packet: ByteArray): Boolean {
+                    val resolver = resolverRef.get() ?: return false
+                    val ipv4 = IpPacketParser.parseIpv4(packet) ?: return false
+                    val udp = IpPacketParser.parseUdp(packet, ipv4) ?: return false
+                    val query = packet.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+                    val txId = ((query[0].toInt() and 0xff) shl 8) or (query[1].toInt() and 0xff)
+                    val wrongTxId = txId xor 0x00ff
 
-                        override fun queueOutboundPacket(packet: ByteArray): Int {
-                            val resolver = resolverRef.get() ?: return -1
-                            val ipv4 = IpPacketParser.parseIpv4(packet) ?: return -1
-                            val udp = IpPacketParser.parseUdp(packet, ipv4) ?: return -1
-                            val query = packet.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-                            val txId = ((query[0].toInt() and 0xff) shl 8) or (query[1].toInt() and 0xff)
-                            val wrongTxId = txId xor 0x00ff
+                    val wrongReply =
+                        UdpPacketBuilder.buildIpv4UdpPacket(
+                            sourceIp = ipv4.destinationIp,
+                            destinationIp = ipv4.sourceIp,
+                            sourcePort = udp.destinationPort,
+                            destinationPort = udp.sourcePort,
+                            payload = buildDnsAResponse(query, wrongTxId, byteArrayOf(1, 2, 3, 4)),
+                        )
+                    val wrongIpv4 = IpPacketParser.parseIpv4(wrongReply)!!
+                    val wrongUdp = IpPacketParser.parseUdp(wrongReply, wrongIpv4)!!
+                    mismatchedAccepted = resolver.handleInboundPacket(wrongIpv4, wrongUdp, wrongReply)
 
-                            val wrongReply =
-                                UdpPacketBuilder.buildIpv4UdpPacket(
-                                    sourceIp = ipv4.destinationIp,
-                                    destinationIp = ipv4.sourceIp,
-                                    sourcePort = udp.destinationPort,
-                                    destinationPort = udp.sourcePort,
-                                    payload = buildDnsAResponse(query, wrongTxId, byteArrayOf(1, 2, 3, 4)),
-                                )
-                            val wrongIpv4 = IpPacketParser.parseIpv4(wrongReply)!!
-                            val wrongUdp = IpPacketParser.parseUdp(wrongReply, wrongIpv4)!!
-                            mismatchedAccepted = resolver.handleInboundPacket(wrongIpv4, wrongUdp, wrongReply)
-
-                            val okReply =
-                                UdpPacketBuilder.buildIpv4UdpPacket(
-                                    sourceIp = ipv4.destinationIp,
-                                    destinationIp = ipv4.sourceIp,
-                                    sourcePort = udp.destinationPort,
-                                    destinationPort = udp.sourcePort,
-                                    payload = buildDnsAResponse(query, txId, byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
-                                )
-                            val okIpv4 = IpPacketParser.parseIpv4(okReply)!!
-                            val okUdp = IpPacketParser.parseUdp(okReply, okIpv4)!!
-                            matchingAccepted = resolver.handleInboundPacket(okIpv4, okUdp, okReply)
-                            return 0
-                        }
-
-                        override fun readInboundPacket(maxLen: Int): ByteArray? = null
-                    },
-            )
-        assertTrue(bridge.waitUntilActive(timeoutMs = 100))
+                    val okReply =
+                        UdpPacketBuilder.buildIpv4UdpPacket(
+                            sourceIp = ipv4.destinationIp,
+                            destinationIp = ipv4.sourceIp,
+                            sourcePort = udp.destinationPort,
+                            destinationPort = udp.sourcePort,
+                            payload = buildDnsAResponse(query, txId, byteArrayOf(93, 184.toByte(), 216.toByte(), 34)),
+                        )
+                    val okIpv4 = IpPacketParser.parseIpv4(okReply)!!
+                    val okUdp = IpPacketParser.parseUdp(okReply, okIpv4)!!
+                    matchingAccepted = resolver.handleInboundPacket(okIpv4, okUdp, okReply)
+                    return true
+                }
+            }
 
         val resolver =
             TunneledDnsResolver(
@@ -85,47 +77,39 @@ class TunneledDnsResolverTest {
     fun `resolveCandidates over IPv6 DNS returns IPv4 first then IPv6 and honors family hint`() {
         val resolverRef = AtomicReference<TunneledDnsResolver>()
         val bridge =
-            ProxyPacketBridge(
-                backend =
-                    object : ProxyPacketBridgeBackend {
-                        override fun isActive(): Boolean = true
-
-                        override fun queueOutboundPacket(packet: ByteArray): Int {
-                            val resolver = resolverRef.get() ?: return -1
-                            val ipv6 = IpPacketParser.parseIpv6(packet) ?: return -1
-                            val udp = IpPacketParser.parseUdp(packet, ipv6) ?: return -1
-                            val query = packet.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-                            val txId = ((query[0].toInt() and 0xff) shl 8) or (query[1].toInt() and 0xff)
-                            val qEnd = findQuestionEnd(query)
-                            val qType = ((query[qEnd - 4].toInt() and 0xff) shl 8) or (query[qEnd - 3].toInt() and 0xff)
-                            val payload =
-                                if (qType == 28) {
-                                    buildDnsAaaaResponse(
-                                        query,
-                                        txId,
-                                        byteArrayOf(0x20, 0x01, 0x0d, 0xb8.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22),
-                                    )
-                                } else {
-                                    buildDnsAResponse(query, txId, byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
-                                }
-                            val reply =
-                                UdpPacketBuilder.buildIpv6UdpPacket(
-                                    sourceIp = ipv6.destinationIp,
-                                    destinationIp = ipv6.sourceIp,
-                                    sourcePort = udp.destinationPort,
-                                    destinationPort = udp.sourcePort,
-                                    payload = payload,
-                                )
-                            val replyV6 = IpPacketParser.parseIpv6(reply)!!
-                            val replyUdp = IpPacketParser.parseUdp(reply, replyV6)!!
-                            resolver.handleInboundPacket(replyV6, replyUdp, reply)
-                            return 0
+            object : TunneledOutboundPacketSink {
+                override fun queueOutboundPacket(packet: ByteArray): Boolean {
+                    val resolver = resolverRef.get() ?: return false
+                    val ipv6 = IpPacketParser.parseIpv6(packet) ?: return false
+                    val udp = IpPacketParser.parseUdp(packet, ipv6) ?: return false
+                    val query = packet.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
+                    val txId = ((query[0].toInt() and 0xff) shl 8) or (query[1].toInt() and 0xff)
+                    val qEnd = findQuestionEnd(query)
+                    val qType = ((query[qEnd - 4].toInt() and 0xff) shl 8) or (query[qEnd - 3].toInt() and 0xff)
+                    val payload =
+                        if (qType == 28) {
+                            buildDnsAaaaResponse(
+                                query,
+                                txId,
+                                byteArrayOf(0x20, 0x01, 0x0d, 0xb8.toByte(), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x22),
+                            )
+                        } else {
+                            buildDnsAResponse(query, txId, byteArrayOf(93, 184.toByte(), 216.toByte(), 34))
                         }
-
-                        override fun readInboundPacket(maxLen: Int): ByteArray? = null
-                    },
-            )
-        assertTrue(bridge.waitUntilActive(timeoutMs = 100))
+                    val reply =
+                        UdpPacketBuilder.buildIpv6UdpPacket(
+                            sourceIp = ipv6.destinationIp,
+                            destinationIp = ipv6.sourceIp,
+                            sourcePort = udp.destinationPort,
+                            destinationPort = udp.sourcePort,
+                            payload = payload,
+                        )
+                    val replyV6 = IpPacketParser.parseIpv6(reply)!!
+                    val replyUdp = IpPacketParser.parseUdp(reply, replyV6)!!
+                    resolver.handleInboundPacket(replyV6, replyUdp, reply)
+                    return true
+                }
+            }
 
         val resolver =
             TunneledDnsResolver(

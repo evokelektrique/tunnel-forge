@@ -192,17 +192,10 @@ internal object LinkPropertiesSnapshotBuilder {
     }
 }
 
-internal interface NetworkAvailabilityObserver {
-    fun hasUsableNetwork(): Boolean
-    fun markTunnelConnected()
-    fun resetTunnelConnected()
-    fun stop()
-}
-
 internal class ActiveNetworkMonitor(
     context: Context,
     private val onTransition: (NetworkTransitionEvent) -> Unit,
-) : NetworkAvailabilityObserver {
+) {
     private val connectivityManager =
         context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     private val tracker = PhysicalNetworkTracker()
@@ -434,17 +427,17 @@ internal class ActiveNetworkMonitor(
             else -> "strict"
         }
 
-    override fun hasUsableNetwork(): Boolean = tracker.hasUsableNetwork()
+    fun hasUsableNetwork(): Boolean = tracker.hasUsableNetwork()
 
-    override fun markTunnelConnected() {
+    fun markTunnelConnected() {
         tracker.markConnected()
     }
 
-    override fun resetTunnelConnected() {
+    fun resetTunnelConnected() {
         tracker.resetConnected()
     }
 
-    override fun stop() {
+    fun stop() {
         if (!registered) return
         registered = false
         knownNetworks.clear()

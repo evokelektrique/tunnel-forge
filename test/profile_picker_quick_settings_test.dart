@@ -6,63 +6,18 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
-import 'package:tunnel_forge/core/network/connectivity_checker.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/main.dart';
 
+import 'support/fake_app_info_bridge.dart';
+import 'support/fake_app_update_service.dart';
 import 'support/fake_diagnostics_bridge.dart';
+import 'support/fake_network_probe.dart';
 import 'support/host_to_dart_channel.dart';
-
-class _FakeConnectivityChecker implements ConnectivityChecker {
-  @override
-  Future<ConnectivityPingResult> ping(
-    ConnectivityPingRequest request, {
-    Future<void>? cancelSignal,
-  }) async {
-    return ConnectivityPingResult.success(latencyMs: 42, statusCode: 204);
-  }
-}
-
-class _AcceptedOnboardingRepository implements OnboardingRepository {
-  const _AcceptedOnboardingRepository();
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => kCurrentL2tpDisclosureVersion;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
-
-class _FakeAppVersionRepository implements AppVersionRepository {
-  const _FakeAppVersionRepository();
-
-  @override
-  Future<AppVersionInfo> loadInstalledVersion() async {
-    return const AppVersionInfo(
-      displayVersion: '0.8.0+213',
-      semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-    );
-  }
-}
-
-class _FakeAppUpdateRepository extends AppUpdateRepository {
-  const _FakeAppUpdateRepository();
-
-  @override
-  Future<AppReleaseInfo> fetchLatestRelease() async {
-    return AppReleaseInfo(
-      version: const SemanticVersion(major: 0, minor: 8, patch: 0),
-      htmlUrl: 'https://github.com/evokelektrique/tunnel-forge/releases',
-      publishedAt: DateTime.utc(2026, 4, 19),
-      prerelease: false,
-    );
-  }
-}
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -90,6 +45,7 @@ void main() {
       ),
     ];
     SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
       ProfileStore.prefsKeyProfilesJson: jsonEncode(
         profiles.map((p) => p.toJson()).toList(),
       ),
@@ -157,10 +113,22 @@ void main() {
       await tester.pumpWidget(
         TunnelForgeApp(
           profileStore: store,
-          connectivityChecker: _FakeConnectivityChecker(),
-          appVersionRepository: const _FakeAppVersionRepository(),
-          appUpdateRepository: const _FakeAppUpdateRepository(),
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          networkProbe: FakeNetworkProbe(),
+          appInfoBridge: FakeAppInfoBridge(
+            versionInfo: const AppVersionInfo(
+              displayVersion: '0.8.0+213',
+              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+            ),
+          ),
+          appUpdateService: FakeAppUpdateService(
+            latestRelease: AppReleaseInfo(
+              version: const SemanticVersion(major: 0, minor: 8, patch: 0),
+              htmlUrl:
+                  'https://github.com/evokelektrique/tunnel-forge/releases',
+              publishedAt: DateTime.utc(2026, 4, 19),
+              prerelease: false,
+            ),
+          ),
           skipOnboardingDisclosure: true,
         ),
       );
@@ -252,10 +220,22 @@ void main() {
       await tester.pumpWidget(
         TunnelForgeApp(
           profileStore: store,
-          connectivityChecker: _FakeConnectivityChecker(),
-          appVersionRepository: const _FakeAppVersionRepository(),
-          appUpdateRepository: const _FakeAppUpdateRepository(),
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          networkProbe: FakeNetworkProbe(),
+          appInfoBridge: FakeAppInfoBridge(
+            versionInfo: const AppVersionInfo(
+              displayVersion: '0.8.0+213',
+              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+            ),
+          ),
+          appUpdateService: FakeAppUpdateService(
+            latestRelease: AppReleaseInfo(
+              version: const SemanticVersion(major: 0, minor: 8, patch: 0),
+              htmlUrl:
+                  'https://github.com/evokelektrique/tunnel-forge/releases',
+              publishedAt: DateTime.utc(2026, 4, 19),
+              prerelease: false,
+            ),
+          ),
           skipOnboardingDisclosure: true,
         ),
       );
@@ -283,10 +263,22 @@ void main() {
       await tester.pumpWidget(
         TunnelForgeApp(
           profileStore: store,
-          connectivityChecker: _FakeConnectivityChecker(),
-          appVersionRepository: const _FakeAppVersionRepository(),
-          appUpdateRepository: const _FakeAppUpdateRepository(),
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          networkProbe: FakeNetworkProbe(),
+          appInfoBridge: FakeAppInfoBridge(
+            versionInfo: const AppVersionInfo(
+              displayVersion: '0.8.0+213',
+              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+            ),
+          ),
+          appUpdateService: FakeAppUpdateService(
+            latestRelease: AppReleaseInfo(
+              version: const SemanticVersion(major: 0, minor: 8, patch: 0),
+              htmlUrl:
+                  'https://github.com/evokelektrique/tunnel-forge/releases',
+              publishedAt: DateTime.utc(2026, 4, 19),
+              prerelease: false,
+            ),
+          ),
           skipOnboardingDisclosure: true,
         ),
       );
@@ -361,10 +353,22 @@ void main() {
       await tester.pumpWidget(
         TunnelForgeApp(
           profileStore: store,
-          connectivityChecker: _FakeConnectivityChecker(),
-          appVersionRepository: const _FakeAppVersionRepository(),
-          appUpdateRepository: const _FakeAppUpdateRepository(),
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          networkProbe: FakeNetworkProbe(),
+          appInfoBridge: FakeAppInfoBridge(
+            versionInfo: const AppVersionInfo(
+              displayVersion: '0.8.0+213',
+              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+            ),
+          ),
+          appUpdateService: FakeAppUpdateService(
+            latestRelease: AppReleaseInfo(
+              version: const SemanticVersion(major: 0, minor: 8, patch: 0),
+              htmlUrl:
+                  'https://github.com/evokelektrique/tunnel-forge/releases',
+              publishedAt: DateTime.utc(2026, 4, 19),
+              prerelease: false,
+            ),
+          ),
           skipOnboardingDisclosure: true,
         ),
       );
@@ -441,10 +445,21 @@ void main() {
     await tester.pumpWidget(
       TunnelForgeApp(
         profileStore: store,
-        connectivityChecker: _FakeConnectivityChecker(),
-        appVersionRepository: const _FakeAppVersionRepository(),
-        appUpdateRepository: const _FakeAppUpdateRepository(),
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        networkProbe: FakeNetworkProbe(),
+        appInfoBridge: FakeAppInfoBridge(
+          versionInfo: const AppVersionInfo(
+            displayVersion: '0.8.0+213',
+            semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+          ),
+        ),
+        appUpdateService: FakeAppUpdateService(
+          latestRelease: AppReleaseInfo(
+            version: const SemanticVersion(major: 0, minor: 8, patch: 0),
+            htmlUrl: 'https://github.com/evokelektrique/tunnel-forge/releases',
+            publishedAt: DateTime.utc(2026, 4, 19),
+            prerelease: false,
+          ),
+        ),
         skipOnboardingDisclosure: true,
       ),
     );

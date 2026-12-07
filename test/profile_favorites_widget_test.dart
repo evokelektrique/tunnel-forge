@@ -2,32 +2,19 @@ import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/main.dart';
 
 import 'support/vpn_channel_mock.dart';
 
-class _AcceptedOnboardingRepository implements OnboardingRepository {
-  const _AcceptedOnboardingRepository();
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => kCurrentL2tpDisclosureVersion;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
-
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   Future<void> pumpApp(WidgetTester tester, ProfileStore store) async {
     await tester.pumpWidget(
-      TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
-        profileStore: store,
-      ),
+      TunnelForgeApp(skipOnboardingDisclosure: true, profileStore: store),
     );
     await tester.pump();
     for (var i = 0; i < 20; i++) {
@@ -38,6 +25,10 @@ void main() {
   Future<ProfileStore> seedProfiles(List<String> ids) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.clear();
+    await prefs.setInt(
+      kL2tpDisclosureAcknowledgedVersionPrefsKey,
+      kCurrentL2tpDisclosureVersion,
+    );
     final store = ProfileStore(
       prefsOverride: prefs,
       secretsOverride: MemorySecretStore(),

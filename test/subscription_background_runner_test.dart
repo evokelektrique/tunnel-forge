@@ -9,6 +9,7 @@ import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_background_runner.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_contract.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/main.dart';
 
@@ -75,7 +76,8 @@ void main() {
         await request.response.close();
       });
       final store = ProfileStore(secretsOverride: MemorySecretStore());
-      await store.saveSubscription(
+      final subscriptionStore = SubscriptionStore(profileStore: store);
+      await subscriptionStore.saveSubscription(
         Subscription(
           id: 'fixture',
           name: 'Local fixture',
@@ -107,6 +109,7 @@ void main() {
       });
       await runSubscriptionBackgroundMain(
         profileStore: store,
+        subscriptionStore: subscriptionStore,
         httpClient: DartSubscriptionHttpClient(allowLoopback: true),
       );
       expect(

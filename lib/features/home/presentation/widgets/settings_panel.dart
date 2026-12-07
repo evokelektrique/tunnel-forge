@@ -7,36 +7,83 @@ import 'package:flutter/services.dart';
 
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/app_theme/presentation/widgets/appearance_picker_sheet.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 
 typedef ProxyPortAvailabilityChecker =
     Future<bool?> Function(int port, {required bool allowLan});
 
-/// Tabbed application settings (General, Connection, About).
-class SettingsPanel extends StatefulWidget {
-  const SettingsPanel({
-    super.key,
-    required this.selectedLocale,
-    required this.onLocaleChanged,
+class SettingsGeneralView {
+  const SettingsGeneralView({
+    this.selectedLocale,
     this.themeMode,
-    this.onThemeModeChanged,
+    this.connectionHapticsEnabled = true,
+    required this.batteryOptimizationStatus,
+    this.batteryOptimizationBusy = false,
+  });
+
+  final Locale? selectedLocale;
+  final ThemeMode? themeMode;
+  final bool connectionHapticsEnabled;
+  final BatteryOptimizationStatus batteryOptimizationStatus;
+  final bool batteryOptimizationBusy;
+}
+
+class SettingsConnectionView {
+  const SettingsConnectionView({
     required this.connectionMode,
     required this.splitTunnelSettings,
     required this.proxySettings,
     this.proxyExposure,
     required this.connectivityCheckSettings,
     this.ipCheckSettings = const IpCheckSettings(),
-    this.connectionHapticsEnabled = true,
-    this.onConnectionHapticsChanged,
+    this.routingLocked = false,
+  });
+
+  final ConnectionMode connectionMode;
+  final SplitTunnelSettings splitTunnelSettings;
+  final ProxySettings proxySettings;
+  final ProxyExposure? proxyExposure;
+  final ConnectivityCheckSettings connectivityCheckSettings;
+  final IpCheckSettings ipCheckSettings;
+  final bool routingLocked;
+}
+
+class SettingsAboutView {
+  const SettingsAboutView({
+    this.installedVersion,
+    this.installedVersionError,
     this.updaterEnabled = true,
     this.autoUpdateCheckEnabled = false,
+    this.updateCheckConsentGranted = false,
+    this.appUpdateStatus = AppUpdateStatus.idle,
+    this.latestReleaseVersion,
+    this.updateErrorMessage,
+    this.updateErrorKind,
+    this.updateErrorStatusCode,
+  });
+
+  final String? installedVersion;
+  final String? installedVersionError;
+  final bool updaterEnabled;
+  final bool autoUpdateCheckEnabled;
+  final bool updateCheckConsentGranted;
+  final AppUpdateStatus appUpdateStatus;
+  final String? latestReleaseVersion;
+  final String? updateErrorMessage;
+  final AppUpdateErrorKind? updateErrorKind;
+  final int? updateErrorStatusCode;
+}
+
+class SettingsPanelActions {
+  const SettingsPanelActions({
+    required this.onLocaleChanged,
+    this.onThemeModeChanged,
+    this.onConnectionHapticsChanged,
     this.onAutoUpdateCheckChanged,
     this.onDebugUpdateTest,
-    required this.batteryOptimizationStatus,
-    required this.batteryOptimizationBusy,
     required this.onConnectionModeChanged,
     required this.onSplitTunnelSettingsChanged,
     required this.onProxySettingsChanged,
@@ -46,41 +93,17 @@ class SettingsPanel extends StatefulWidget {
     required this.onRequestBatteryOptimization,
     required this.onChooseApps,
     this.onOpenL2tpSecurityNotice,
-    this.installedVersion,
-    this.installedVersionError,
-    required this.updateCheckConsentGranted,
-    required this.appUpdateStatus,
-    this.latestReleaseVersion,
-    this.updateErrorMessage,
-    this.updateErrorKind,
-    this.updateErrorStatusCode,
     required this.onRefreshVersionCheck,
     required this.onOpenTelegram,
     required this.onOpenGithub,
-    required this.routingLocked,
-    required this.colorScheme,
-    required this.textTheme,
   });
 
-  final Locale? selectedLocale;
   final ValueChanged<Locale?> onLocaleChanged;
-  final ThemeMode? themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
-  final ConnectionMode connectionMode;
-  final SplitTunnelSettings splitTunnelSettings;
-  final ProxySettings proxySettings;
-  final ProxyExposure? proxyExposure;
-  final ConnectivityCheckSettings connectivityCheckSettings;
-  final IpCheckSettings ipCheckSettings;
-  final bool connectionHapticsEnabled;
   final ValueChanged<bool>? onConnectionHapticsChanged;
-  final bool updaterEnabled;
-  final bool autoUpdateCheckEnabled;
   final void Function(bool enabled, {bool grantConsent})?
   onAutoUpdateCheckChanged;
   final VoidCallback? onDebugUpdateTest;
-  final BatteryOptimizationStatus batteryOptimizationStatus;
-  final bool batteryOptimizationBusy;
   final ValueChanged<ConnectionMode> onConnectionModeChanged;
   final ValueChanged<SplitTunnelSettings> onSplitTunnelSettingsChanged;
   final ValueChanged<ProxySettings> onProxySettingsChanged;
@@ -91,18 +114,27 @@ class SettingsPanel extends StatefulWidget {
   final VoidCallback onRequestBatteryOptimization;
   final VoidCallback onChooseApps;
   final VoidCallback? onOpenL2tpSecurityNotice;
-  final String? installedVersion;
-  final String? installedVersionError;
-  final bool updateCheckConsentGranted;
-  final AppUpdateStatus appUpdateStatus;
-  final String? latestReleaseVersion;
-  final String? updateErrorMessage;
-  final AppUpdateErrorKind? updateErrorKind;
-  final int? updateErrorStatusCode;
   final VoidCallback onRefreshVersionCheck;
   final VoidCallback onOpenTelegram;
   final VoidCallback onOpenGithub;
-  final bool routingLocked;
+}
+
+/// Tabbed application settings (General, Connection, About).
+class SettingsPanel extends StatefulWidget {
+  const SettingsPanel({
+    super.key,
+    required this.general,
+    required this.connection,
+    required this.about,
+    required this.actions,
+    required this.colorScheme,
+    required this.textTheme,
+  });
+
+  final SettingsGeneralView general;
+  final SettingsConnectionView connection;
+  final SettingsAboutView about;
+  final SettingsPanelActions actions;
   final ColorScheme colorScheme;
   final TextTheme textTheme;
 
@@ -168,37 +200,37 @@ class _SettingsPanelState extends State<SettingsPanel>
     _pageController = PageController(initialPage: _tabController.index);
     _currentTabIndex = _tabController.index;
     _httpPortSlot = _ProxyPortSlot(
-      initialPort: widget.proxySettings.httpPort,
+      initialPort: widget.connection.proxySettings.httpPort,
       onBlur: () => _handlePortFieldBlur(_httpPortSlot),
     );
     _socksPortSlot = _ProxyPortSlot(
-      initialPort: widget.proxySettings.socksPort,
+      initialPort: widget.connection.proxySettings.socksPort,
       onBlur: () => _handlePortFieldBlur(_socksPortSlot),
     );
     _syncProxyFieldValidation(allowCheck: false);
     _proxyAuthUsernameController = TextEditingController(
-      text: widget.proxySettings.authUsername,
+      text: widget.connection.proxySettings.authUsername,
     );
     _proxyAuthPasswordController = TextEditingController(
-      text: widget.proxySettings.authPassword,
+      text: widget.connection.proxySettings.authPassword,
     );
     _proxyAuthUsernameFocusNode = FocusNode();
     _proxyAuthPasswordFocusNode = FocusNode();
     _connectivityUrlController = TextEditingController(
-      text: widget.connectivityCheckSettings.url,
+      text: widget.connection.connectivityCheckSettings.url,
     );
     _connectivityTimeoutController = TextEditingController(
-      text: '${widget.connectivityCheckSettings.timeoutMs}',
+      text: '${widget.connection.connectivityCheckSettings.timeoutMs}',
     );
     _connectivityUrlFocusNode = FocusNode()
       ..addListener(_handleConnectivityUrlFocusChanged);
     _connectivityTimeoutFocusNode = FocusNode()
       ..addListener(_handleConnectivityTimeoutFocusChanged);
     _ipCheckUrlController = TextEditingController(
-      text: widget.ipCheckSettings.url,
+      text: widget.connection.ipCheckSettings.url,
     );
     _ipCheckTimeoutController = TextEditingController(
-      text: '${widget.ipCheckSettings.timeoutMs}',
+      text: '${widget.connection.ipCheckSettings.timeoutMs}',
     );
     _ipCheckUrlFocusNode = FocusNode()
       ..addListener(_handleIpCheckUrlFocusChanged);
@@ -222,53 +254,51 @@ class _SettingsPanelState extends State<SettingsPanel>
   @override
   void didUpdateWidget(covariant SettingsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final oldConn = oldWidget.connection;
+    final conn = widget.connection;
     final httpUpdated = _syncSlotWithExternalPort(
       _httpPortSlot,
-      oldPort: oldWidget.proxySettings.httpPort,
-      newPort: widget.proxySettings.httpPort,
+      oldPort: oldConn.proxySettings.httpPort,
+      newPort: conn.proxySettings.httpPort,
     );
     final socksUpdated = _syncSlotWithExternalPort(
       _socksPortSlot,
-      oldPort: oldWidget.proxySettings.socksPort,
-      newPort: widget.proxySettings.socksPort,
+      oldPort: oldConn.proxySettings.socksPort,
+      newPort: conn.proxySettings.socksPort,
     );
     final allowLanChanged =
-        oldWidget.proxySettings.allowLanConnections !=
-        widget.proxySettings.allowLanConnections;
+        oldConn.proxySettings.allowLanConnections !=
+        conn.proxySettings.allowLanConnections;
     if (allowLanChanged) {
       _httpPortSlot.resetAvailability();
       _socksPortSlot.resetAvailability();
     }
     if (httpUpdated || socksUpdated || allowLanChanged) {
       _syncProxyFieldValidation(
-        allowCheck: allowLanChanged && !widget.routingLocked,
+        allowCheck: allowLanChanged && !conn.routingLocked,
         immediateCheck: allowLanChanged,
       );
     }
-    if (oldWidget.proxySettings.authUsername !=
-            widget.proxySettings.authUsername &&
-        _proxyAuthUsernameController.text !=
-            widget.proxySettings.authUsername) {
-      _proxyAuthUsernameController.text = widget.proxySettings.authUsername;
+    if (oldConn.proxySettings.authUsername != conn.proxySettings.authUsername &&
+        _proxyAuthUsernameController.text != conn.proxySettings.authUsername) {
+      _proxyAuthUsernameController.text = conn.proxySettings.authUsername;
     }
-    if (oldWidget.proxySettings.authPassword !=
-            widget.proxySettings.authPassword &&
-        _proxyAuthPasswordController.text !=
-            widget.proxySettings.authPassword) {
-      _proxyAuthPasswordController.text = widget.proxySettings.authPassword;
+    if (oldConn.proxySettings.authPassword != conn.proxySettings.authPassword &&
+        _proxyAuthPasswordController.text != conn.proxySettings.authPassword) {
+      _proxyAuthPasswordController.text = conn.proxySettings.authPassword;
     }
-    if (oldWidget.connectivityCheckSettings.enabled !=
-        widget.connectivityCheckSettings.enabled) {
-      _connectivityUrlController.text = widget.connectivityCheckSettings.url;
+    if (oldConn.connectivityCheckSettings.enabled !=
+        conn.connectivityCheckSettings.enabled) {
+      _connectivityUrlController.text = conn.connectivityCheckSettings.url;
       _connectivityTimeoutController.text =
-          '${widget.connectivityCheckSettings.timeoutMs}';
+          '${conn.connectivityCheckSettings.timeoutMs}';
       _connectivityUrlError = null;
       _connectivityTimeoutError = null;
     } else {
-      if (oldWidget.connectivityCheckSettings.url !=
-              widget.connectivityCheckSettings.url &&
+      if (oldConn.connectivityCheckSettings.url !=
+              conn.connectivityCheckSettings.url &&
           !_connectivityUrlFocusNode.hasFocus) {
-        final nextText = widget.connectivityCheckSettings.url;
+        final nextText = conn.connectivityCheckSettings.url;
         if (_connectivityUrlController.text != nextText) {
           _connectivityUrlController.text = nextText;
         }
@@ -276,10 +306,10 @@ class _SettingsPanelState extends State<SettingsPanel>
           _connectivityUrlError = null;
         }
       }
-      if (oldWidget.connectivityCheckSettings.timeoutMs !=
-              widget.connectivityCheckSettings.timeoutMs &&
+      if (oldConn.connectivityCheckSettings.timeoutMs !=
+              conn.connectivityCheckSettings.timeoutMs &&
           !_connectivityTimeoutFocusNode.hasFocus) {
-        final nextText = '${widget.connectivityCheckSettings.timeoutMs}';
+        final nextText = '${conn.connectivityCheckSettings.timeoutMs}';
         if (_connectivityTimeoutController.text != nextText) {
           _connectivityTimeoutController.text = nextText;
         }
@@ -288,15 +318,15 @@ class _SettingsPanelState extends State<SettingsPanel>
         }
       }
     }
-    if (oldWidget.ipCheckSettings.enabled != widget.ipCheckSettings.enabled) {
-      _ipCheckUrlController.text = widget.ipCheckSettings.url;
-      _ipCheckTimeoutController.text = '${widget.ipCheckSettings.timeoutMs}';
+    if (oldConn.ipCheckSettings.enabled != conn.ipCheckSettings.enabled) {
+      _ipCheckUrlController.text = conn.ipCheckSettings.url;
+      _ipCheckTimeoutController.text = '${conn.ipCheckSettings.timeoutMs}';
       _ipCheckUrlError = null;
       _ipCheckTimeoutError = null;
     } else {
-      if (oldWidget.ipCheckSettings.url != widget.ipCheckSettings.url &&
+      if (oldConn.ipCheckSettings.url != conn.ipCheckSettings.url &&
           !_ipCheckUrlFocusNode.hasFocus) {
-        final nextText = widget.ipCheckSettings.url;
+        final nextText = conn.ipCheckSettings.url;
         if (_ipCheckUrlController.text != nextText) {
           _ipCheckUrlController.text = nextText;
         }
@@ -304,10 +334,9 @@ class _SettingsPanelState extends State<SettingsPanel>
           _ipCheckUrlError = null;
         }
       }
-      if (oldWidget.ipCheckSettings.timeoutMs !=
-              widget.ipCheckSettings.timeoutMs &&
+      if (oldConn.ipCheckSettings.timeoutMs != conn.ipCheckSettings.timeoutMs &&
           !_ipCheckTimeoutFocusNode.hasFocus) {
-        final nextText = '${widget.ipCheckSettings.timeoutMs}';
+        final nextText = '${conn.ipCheckSettings.timeoutMs}';
         if (_ipCheckTimeoutController.text != nextText) {
           _ipCheckTimeoutController.text = nextText;
         }
@@ -597,9 +626,10 @@ class _SettingsPanelState extends State<SettingsPanel>
 
   @override
   Widget build(BuildContext context) {
-    final splitTunnelSettings = widget.splitTunnelSettings;
+    final conn = widget.connection;
+    final splitTunnelSettings = conn.splitTunnelSettings;
     final t = AppL10n.of(context);
-    final selectedLocale = widget.selectedLocale;
+    final selectedLocale = widget.general.selectedLocale;
     final languageSummary = selectedLocale == null
         ? t.systemDefaultLanguageSummary(
             AppLanguageController.nativeNameFor(
@@ -619,22 +649,22 @@ class _SettingsPanelState extends State<SettingsPanel>
       SplitTunnelMode.exclusive when activePackagesEmpty => t.noAppsBypassVpn,
       SplitTunnelMode.exclusive => t.appsWillBypassVpn(activePackages.length),
     };
-    final proxyMode = widget.connectionMode == ConnectionMode.proxyOnly;
-    final activeProxyExposure = widget.proxyExposure?.active == true
-        ? widget.proxyExposure
+    final proxyMode = conn.connectionMode == ConnectionMode.proxyOnly;
+    final activeProxyExposure = conn.proxyExposure?.active == true
+        ? conn.proxyExposure
         : null;
     final proxyDisplayHosts =
         activeProxyExposure?.displayAddresses ??
         const [ProxyExposure.loopbackAddress];
     final proxyHttpPort =
-        activeProxyExposure?.httpPort ?? widget.proxySettings.httpPort;
+        activeProxyExposure?.httpPort ?? conn.proxySettings.httpPort;
     final proxySocksPort =
-        activeProxyExposure?.socksPort ?? widget.proxySettings.socksPort;
+        activeProxyExposure?.socksPort ?? conn.proxySettings.socksPort;
     final proxyEndpointStatus = switch (activeProxyExposure) {
       ProxyExposure exposure when exposure.hasWarning => exposure.warning!,
       ProxyExposure exposure when exposure.lanActive => t.lanClientsCanUse,
       ProxyExposure exposure when exposure.lanRequested => t.lanSharingEnabled,
-      _ when widget.proxySettings.allowLanConnections => t.connectToDetectLan,
+      _ when conn.proxySettings.allowLanConnections => t.connectToDetectLan,
       _ => t.lanDisabled,
     };
 
@@ -736,6 +766,9 @@ class _SettingsPanelState extends State<SettingsPanel>
       formatHostPort(host, port);
 
   Widget _buildGeneralTab(AppLocalizations t, String languageSummary) {
+    final general = widget.general;
+    final about = widget.about;
+    final actions = widget.actions;
     final children = <Widget>[
       ListTile(
         key: const Key('settings_language_tile'),
@@ -755,14 +788,14 @@ class _SettingsPanelState extends State<SettingsPanel>
         ),
         onTap: () => showLanguagePickerSheet(
           context,
-          selectedLocale: widget.selectedLocale,
-          onSelected: widget.onLocaleChanged,
+          selectedLocale: general.selectedLocale,
+          onSelected: actions.onLocaleChanged,
         ),
       ),
     ];
 
-    if (widget.themeMode != null && widget.onThemeModeChanged != null) {
-      final activeThemeMode = widget.themeMode!;
+    if (general.themeMode != null && actions.onThemeModeChanged != null) {
+      final activeThemeMode = general.themeMode!;
       children.add(
         ListTile(
           key: const Key('settings_appearance_tile'),
@@ -783,7 +816,7 @@ class _SettingsPanelState extends State<SettingsPanel>
           onTap: () => showAppearancePickerSheet(
             context,
             selectedMode: activeThemeMode,
-            onSelected: widget.onThemeModeChanged!,
+            onSelected: actions.onThemeModeChanged!,
           ),
         ),
       );
@@ -798,11 +831,11 @@ class _SettingsPanelState extends State<SettingsPanel>
           t.connectionHapticsHelp,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        value: widget.connectionHapticsEnabled,
-        onChanged: widget.onConnectionHapticsChanged,
+        value: general.connectionHapticsEnabled,
+        onChanged: actions.onConnectionHapticsChanged,
       ),
     );
-    if (widget.updaterEnabled) {
+    if (about.updaterEnabled) {
       children.add(
         SwitchListTile(
           key: const Key('auto_update_check_switch'),
@@ -812,23 +845,23 @@ class _SettingsPanelState extends State<SettingsPanel>
             t.autoUpdateCheckerHelp,
             color: widget.colorScheme.onSurfaceVariant,
           ),
-          value: widget.autoUpdateCheckEnabled,
-          onChanged: widget.onAutoUpdateCheckChanged == null
+          value: about.autoUpdateCheckEnabled,
+          onChanged: actions.onAutoUpdateCheckChanged == null
               ? null
               : _handleAutoUpdateCheckToggled,
         ),
       );
     }
     final useStackedBatteryAction =
-        widget.batteryOptimizationStatus.canRequestExemption &&
+        general.batteryOptimizationStatus.canRequestExemption &&
         MediaQuery.textScalerOf(context).scale(14) > 18;
     final batteryActionButton =
-        widget.batteryOptimizationStatus.canRequestExemption
+        general.batteryOptimizationStatus.canRequestExemption
         ? FilledButton.tonalIcon(
             key: const Key('battery_optimization_request_button'),
-            onPressed: widget.batteryOptimizationBusy
+            onPressed: general.batteryOptimizationBusy
                 ? null
-                : widget.onRequestBatteryOptimization,
+                : actions.onRequestBatteryOptimization,
             icon: const Icon(Icons.shield_outlined),
             label: Text(t.allowBackgroundVpn),
           )
@@ -880,6 +913,8 @@ class _SettingsPanelState extends State<SettingsPanel>
     required int proxySocksPort,
     required String proxyEndpointStatus,
   }) {
+    final conn = widget.connection;
+    final actions = widget.actions;
     final children = <Widget>[
       Padding(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
@@ -898,10 +933,10 @@ class _SettingsPanelState extends State<SettingsPanel>
             label: t.localProxy,
             icon: Icons.lan_outlined,
           ),
-          selected: widget.connectionMode,
-          onChanged: widget.routingLocked
+          selected: conn.connectionMode,
+          onChanged: conn.routingLocked
               ? null
-              : widget.onConnectionModeChanged,
+              : actions.onConnectionModeChanged,
           colorScheme: widget.colorScheme,
           textTheme: widget.textTheme,
         ),
@@ -930,9 +965,9 @@ class _SettingsPanelState extends State<SettingsPanel>
                   color: widget.colorScheme.onSurfaceVariant,
                 ),
                 value: splitTunnelSettings.enabled,
-                onChanged: widget.routingLocked
+                onChanged: conn.routingLocked
                     ? null
-                    : (value) => widget.onSplitTunnelSettingsChanged(
+                    : (value) => actions.onSplitTunnelSettingsChanged(
                         splitTunnelSettings.copyWith(enabled: value),
                       ),
               ),
@@ -958,9 +993,9 @@ class _SettingsPanelState extends State<SettingsPanel>
                     label: t.exclusive,
                   ),
                   selected: splitTunnelSettings.mode,
-                  onChanged: widget.routingLocked
+                  onChanged: conn.routingLocked
                       ? null
-                      : (mode) => widget.onSplitTunnelSettingsChanged(
+                      : (mode) => actions.onSplitTunnelSettingsChanged(
                           splitTunnelSettings.copyWith(mode: mode),
                         ),
                   colorScheme: widget.colorScheme,
@@ -968,7 +1003,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                 ),
                 const SizedBox(height: 16),
                 ListTile(
-                  enabled: !widget.routingLocked,
+                  enabled: !conn.routingLocked,
                   contentPadding: EdgeInsets.zero,
                   leading: Icon(
                     isInclusive
@@ -989,7 +1024,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                     Icons.chevron_right,
                     color: widget.colorScheme.onSurfaceVariant,
                   ),
-                  onTap: widget.onChooseApps,
+                  onTap: actions.onChooseApps,
                 ),
               ],
             ],
@@ -1028,16 +1063,16 @@ class _SettingsPanelState extends State<SettingsPanel>
               contentPadding: EdgeInsets.zero,
               title: _cardTitle(t.allowLan),
               subtitle: _cardText(
-                widget.proxySettings.allowLanConnections
+                conn.proxySettings.allowLanConnections
                     ? t.allowLanOn
                     : t.allowLanOff,
                 color: widget.colorScheme.onSurfaceVariant,
               ),
-              value: widget.proxySettings.allowLanConnections,
-              onChanged: widget.routingLocked
+              value: conn.proxySettings.allowLanConnections,
+              onChanged: conn.routingLocked
                   ? null
-                  : (value) => widget.onProxySettingsChanged(
-                      widget.proxySettings.copyWith(allowLanConnections: value),
+                  : (value) => actions.onProxySettingsChanged(
+                      conn.proxySettings.copyWith(allowLanConnections: value),
                     ),
             ),
             const SizedBox(height: 8),
@@ -1049,14 +1084,14 @@ class _SettingsPanelState extends State<SettingsPanel>
                 t.proxyAuthSubtitle,
                 color: widget.colorScheme.onSurfaceVariant,
               ),
-              value: widget.proxySettings.authEnabled,
-              onChanged: widget.routingLocked
+              value: conn.proxySettings.authEnabled,
+              onChanged: conn.routingLocked
                   ? null
-                  : (value) => widget.onProxySettingsChanged(
-                      widget.proxySettings.copyWith(authEnabled: value),
+                  : (value) => actions.onProxySettingsChanged(
+                      conn.proxySettings.copyWith(authEnabled: value),
                     ),
             ),
-            if (widget.proxySettings.authEnabled) ...[
+            if (conn.proxySettings.authEnabled) ...[
               const SizedBox(height: 12),
               _guardTextFieldFromTabSwipe(
                 focusNode: _proxyAuthUsernameFocusNode,
@@ -1064,10 +1099,10 @@ class _SettingsPanelState extends State<SettingsPanel>
                   key: const Key('proxy_auth_username_field'),
                   controller: _proxyAuthUsernameController,
                   focusNode: _proxyAuthUsernameFocusNode,
-                  enabled: !widget.routingLocked,
+                  enabled: !conn.routingLocked,
                   decoration: InputDecoration(labelText: t.proxyAuthUsername),
-                  onChanged: (value) => widget.onProxySettingsChanged(
-                    widget.proxySettings.copyWith(authUsername: value),
+                  onChanged: (value) => actions.onProxySettingsChanged(
+                    conn.proxySettings.copyWith(authUsername: value),
                   ),
                 ),
               ),
@@ -1078,7 +1113,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                   key: const Key('proxy_auth_password_field'),
                   controller: _proxyAuthPasswordController,
                   focusNode: _proxyAuthPasswordFocusNode,
-                  enabled: !widget.routingLocked,
+                  enabled: !conn.routingLocked,
                   obscureText: _obscureProxyPassword,
                   decoration: InputDecoration(
                     labelText: t.proxyAuthPassword,
@@ -1096,12 +1131,12 @@ class _SettingsPanelState extends State<SettingsPanel>
                       ),
                     ),
                   ),
-                  onChanged: (value) => widget.onProxySettingsChanged(
-                    widget.proxySettings.copyWith(authPassword: value),
+                  onChanged: (value) => actions.onProxySettingsChanged(
+                    conn.proxySettings.copyWith(authPassword: value),
                   ),
                 ),
               ),
-              if (!widget.proxySettings.hasCompleteAuthCredentials) ...[
+              if (!conn.proxySettings.hasCompleteAuthCredentials) ...[
                 const SizedBox(height: 8),
                 Semantics(
                   liveRegion: true,
@@ -1138,12 +1173,12 @@ class _SettingsPanelState extends State<SettingsPanel>
               t.statusCheckHelp,
               color: widget.colorScheme.onSurfaceVariant,
             ),
-            value: widget.connectivityCheckSettings.enabled,
-            onChanged: (enabled) => widget.onConnectivityCheckSettingsChanged(
+            value: conn.connectivityCheckSettings.enabled,
+            onChanged: (enabled) => actions.onConnectivityCheckSettingsChanged(
               _pendingValidConnectivitySettings(enabled: enabled),
             ),
           ),
-          if (widget.connectivityCheckSettings.enabled)
+          if (conn.connectivityCheckSettings.enabled)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
               child: Column(
@@ -1239,14 +1274,14 @@ class _SettingsPanelState extends State<SettingsPanel>
               t.ipCheckHelp,
               color: widget.colorScheme.onSurfaceVariant,
             ),
-            value: widget.ipCheckSettings.enabled,
-            onChanged: widget.onIpCheckSettingsChanged == null
+            value: conn.ipCheckSettings.enabled,
+            onChanged: actions.onIpCheckSettingsChanged == null
                 ? null
-                : (enabled) => widget.onIpCheckSettingsChanged!(
+                : (enabled) => actions.onIpCheckSettingsChanged!(
                     _pendingValidIpCheckSettings(enabled: enabled),
                   ),
           ),
-          if (widget.ipCheckSettings.enabled)
+          if (conn.ipCheckSettings.enabled)
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
               child: Column(
@@ -1332,8 +1367,10 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Widget _buildAboutTab(AppLocalizations t) {
+    final about = widget.about;
+    final actions = widget.actions;
     final children = <Widget>[];
-    if (widget.onOpenL2tpSecurityNotice != null) {
+    if (actions.onOpenL2tpSecurityNotice != null) {
       children.add(
         ListTile(
           key: const Key('l2tp_security_notice_tile'),
@@ -1347,7 +1384,7 @@ class _SettingsPanelState extends State<SettingsPanel>
             Icons.chevron_right,
             color: widget.colorScheme.onSurfaceVariant,
           ),
-          onTap: widget.onOpenL2tpSecurityNotice,
+          onTap: actions.onOpenL2tpSecurityNotice,
         ),
       );
     }
@@ -1364,7 +1401,7 @@ class _SettingsPanelState extends State<SettingsPanel>
           Icons.open_in_new,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        onTap: widget.onOpenTelegram,
+        onTap: actions.onOpenTelegram,
       ),
     );
     children.add(
@@ -1380,10 +1417,10 @@ class _SettingsPanelState extends State<SettingsPanel>
           Icons.open_in_new,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        onTap: widget.onOpenGithub,
+        onTap: actions.onOpenGithub,
       ),
     );
-    if (widget.updaterEnabled) {
+    if (about.updaterEnabled) {
       children.add(
         Padding(
           key: const Key('settings_update_card'),
@@ -1393,7 +1430,7 @@ class _SettingsPanelState extends State<SettingsPanel>
             children: [
               FilledButton.icon(
                 key: const Key('settings_update_check_button'),
-                onPressed: widget.appUpdateStatus == AppUpdateStatus.loading
+                onPressed: about.appUpdateStatus == AppUpdateStatus.loading
                     ? null
                     : _handleVersionCheckPressed,
                 style: FilledButton.styleFrom(
@@ -1404,7 +1441,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                     vertical: 14,
                   ),
                 ),
-                icon: widget.appUpdateStatus == AppUpdateStatus.loading
+                icon: about.appUpdateStatus == AppUpdateStatus.loading
                     ? SizedBox(
                         width: 18,
                         height: 18,
@@ -1415,16 +1452,16 @@ class _SettingsPanelState extends State<SettingsPanel>
                       )
                     : const Icon(Icons.system_update_rounded),
                 label: Text(
-                  widget.appUpdateStatus == AppUpdateStatus.loading
+                  about.appUpdateStatus == AppUpdateStatus.loading
                       ? t.checkingUpdates
                       : t.checkForUpdates,
                 ),
               ),
-              if (kDebugMode && widget.onDebugUpdateTest != null) ...[
+              if (kDebugMode && actions.onDebugUpdateTest != null) ...[
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
                   key: const Key('settings_update_debug_test_button'),
-                  onPressed: widget.onDebugUpdateTest,
+                  onPressed: actions.onDebugUpdateTest,
                   style: OutlinedButton.styleFrom(
                     shape: const StadiumBorder(),
                     minimumSize: const Size.fromHeight(48),
@@ -1441,7 +1478,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                   key: const Key('settings_update_status_text'),
                   textAlign: TextAlign.center,
                   style: widget.textTheme.bodySmall?.copyWith(
-                    color: widget.appUpdateStatus == AppUpdateStatus.error
+                    color: about.appUpdateStatus == AppUpdateStatus.error
                         ? widget.colorScheme.error
                         : widget.colorScheme.onSurfaceVariant,
                   ),
@@ -1457,9 +1494,9 @@ class _SettingsPanelState extends State<SettingsPanel>
         key: const Key('settings_version_footer'),
         padding: const EdgeInsets.all(16),
         child: Text(
-          widget.installedVersion == null
+          about.installedVersion == null
               ? t.versionUnavailable
-              : t.version(widget.installedVersion!),
+              : t.version(about.installedVersion!),
           textAlign: TextAlign.center,
           style: widget.textTheme.bodySmall?.copyWith(
             color: widget.colorScheme.onSurfaceVariant,
@@ -1549,19 +1586,19 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Future<void> _handleVersionCheckPressed() async {
-    if (widget.updateCheckConsentGranted) {
-      widget.onRefreshVersionCheck();
+    if (widget.about.updateCheckConsentGranted) {
+      widget.actions.onRefreshVersionCheck();
       return;
     }
     final granted = await _showUpdateConsentDialog();
     if (!mounted || !granted) return;
-    widget.onRefreshVersionCheck();
+    widget.actions.onRefreshVersionCheck();
   }
 
   Future<void> _handleAutoUpdateCheckToggled(bool enabled) async {
-    final callback = widget.onAutoUpdateCheckChanged;
+    final callback = widget.actions.onAutoUpdateCheckChanged;
     if (callback == null) return;
-    if (!enabled || widget.updateCheckConsentGranted) {
+    if (!enabled || widget.about.updateCheckConsentGranted) {
       callback(enabled);
       return;
     }
@@ -1571,7 +1608,7 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _batteryOptimizationSubtitle(AppLocalizations t) {
-    return switch (widget.batteryOptimizationStatus.state) {
+    return switch (widget.general.batteryOptimizationStatus.state) {
       BatteryOptimizationState.allowed => t.batteryOptimizationAllowed,
       BatteryOptimizationState.restricted => t.batteryOptimizationRestricted,
       BatteryOptimizationState.unsupported => t.batteryOptimizationUnsupported,
@@ -1580,7 +1617,7 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Color _batteryOptimizationColor() {
-    return switch (widget.batteryOptimizationStatus.state) {
+    return switch (widget.general.batteryOptimizationStatus.state) {
       BatteryOptimizationState.allowed => widget.colorScheme.primary,
       BatteryOptimizationState.restricted => widget.colorScheme.error,
       BatteryOptimizationState.unsupported ||
@@ -1589,13 +1626,14 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _updateStatusText(AppLocalizations t) {
-    final latestRelease = widget.latestReleaseVersion;
-    return switch (widget.appUpdateStatus) {
+    final about = widget.about;
+    final latestRelease = about.latestReleaseVersion;
+    return switch (about.appUpdateStatus) {
       AppUpdateStatus.loading => t.lookingUpRelease,
       AppUpdateStatus.updateAvailable when latestRelease != null =>
         t.latestReleaseRunning(
           latestRelease,
-          widget.installedVersion ?? t.unknownBuild,
+          about.installedVersion ?? t.unknownBuild,
         ),
       AppUpdateStatus.upToDate when latestRelease != null => t.latestPublished(
         latestRelease,
@@ -1613,10 +1651,11 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _localizedUpdateError(AppLocalizations t) {
-    return switch (widget.updateErrorKind) {
+    final about = widget.about;
+    return switch (about.updateErrorKind) {
       AppUpdateErrorKind.http =>
-        widget.updateErrorStatusCode != null
-            ? t.updateErrorHttp(widget.updateErrorStatusCode!)
+        about.updateErrorStatusCode != null
+            ? t.updateErrorHttp(about.updateErrorStatusCode!)
             : t.couldNotCheckUpdates,
       AppUpdateErrorKind.network => t.updateErrorNetwork,
       AppUpdateErrorKind.timeout => t.updateErrorTimeout,
@@ -1626,7 +1665,7 @@ class _SettingsPanelState extends State<SettingsPanel>
       AppUpdateErrorKind.noCompatibleApk => t.updateNoCompatibleApk,
       AppUpdateErrorKind.sha256Unavailable => t.updateSha256Unavailable,
       AppUpdateErrorKind.unknown => t.updateErrorUnexpected,
-      null => widget.updateErrorMessage ?? t.couldNotCheckUpdates,
+      null => about.updateErrorMessage ?? t.couldNotCheckUpdates,
     };
   }
 
@@ -1641,7 +1680,7 @@ class _SettingsPanelState extends State<SettingsPanel>
         key: key,
         controller: slot.controller,
         focusNode: slot.focusNode,
-        enabled: !widget.routingLocked,
+        enabled: !widget.connection.routingLocked,
         keyboardType: TextInputType.number,
         inputFormatters: [
           FilteringTextInputFormatter.digitsOnly,
@@ -1755,7 +1794,7 @@ class _SettingsPanelState extends State<SettingsPanel>
 
     if (colliding || !allowCheck) return;
 
-    if (widget.onCheckProxyPortAvailable == null) {
+    if (widget.actions.onCheckProxyPortAvailable == null) {
       _emitProxyPortsIfReady();
       return;
     }
@@ -1793,8 +1832,8 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Future<void> _runPortCheck(_ProxyPortSlot slot) async {
-    final checker = widget.onCheckProxyPortAvailable;
-    if (checker == null || widget.routingLocked) return;
+    final checker = widget.actions.onCheckProxyPortAvailable;
+    if (checker == null || widget.connection.routingLocked) return;
     final port = ProxySettings.parseValidPort(slot.controller.text);
     final httpPort = ProxySettings.parseValidPort(
       _httpPortSlot.controller.text,
@@ -1807,7 +1846,7 @@ class _SettingsPanelState extends State<SettingsPanel>
       return;
     }
     final generation = ++slot.checkGeneration;
-    final allowLan = widget.proxySettings.allowLanConnections;
+    final allowLan = widget.connection.proxySettings.allowLanConnections;
     slot.timeoutTimer?.cancel();
     slot.timeoutTimer = Timer(_kPortCheckTimeout, () {
       slot.timeoutTimer = null;
@@ -1846,7 +1885,7 @@ class _SettingsPanelState extends State<SettingsPanel>
         currentSocks != null &&
         currentHttp == currentSocks;
     if (currentPort != port ||
-        allowLan != widget.proxySettings.allowLanConnections) {
+        allowLan != widget.connection.proxySettings.allowLanConnections) {
       setState(() => slot.checking = false);
       return;
     }
@@ -1880,10 +1919,11 @@ class _SettingsPanelState extends State<SettingsPanel>
     if (_httpPortSlot.hasBlockingState || _socksPortSlot.hasBlockingState) {
       return;
     }
-    if (httpPort != widget.proxySettings.httpPort ||
-        socksPort != widget.proxySettings.socksPort) {
-      widget.onProxySettingsChanged(
-        widget.proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
+    final proxySettings = widget.connection.proxySettings;
+    if (httpPort != proxySettings.httpPort ||
+        socksPort != proxySettings.socksPort) {
+      widget.actions.onProxySettingsChanged(
+        proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
       );
     }
   }
@@ -1901,11 +1941,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   ConnectivityCheckSettings _pendingValidConnectivitySettings({bool? enabled}) {
-    var next = widget.connectivityCheckSettings;
+    final current = widget.connection.connectivityCheckSettings;
+    var next = current;
     if (enabled != null) {
       next = next.copyWith(enabled: enabled);
     }
-    if (!widget.connectivityCheckSettings.enabled) {
+    if (!current.enabled) {
       return next;
     }
     final urlText = _connectivityUrlController.text.trim();
@@ -1928,10 +1969,11 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   void _commitConnectivitySettingsIfValid() {
-    if (!widget.connectivityCheckSettings.enabled) return;
+    final current = widget.connection.connectivityCheckSettings;
+    if (!current.enabled) return;
     final next = _pendingValidConnectivitySettings();
-    if (next != widget.connectivityCheckSettings) {
-      widget.onConnectivityCheckSettingsChanged(next);
+    if (next != current) {
+      widget.actions.onConnectivityCheckSettingsChanged(next);
     }
   }
 
@@ -1948,11 +1990,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   IpCheckSettings _pendingValidIpCheckSettings({bool? enabled}) {
-    var next = widget.ipCheckSettings;
+    final current = widget.connection.ipCheckSettings;
+    var next = current;
     if (enabled != null) {
       next = next.copyWith(enabled: enabled);
     }
-    if (!widget.ipCheckSettings.enabled) {
+    if (!current.enabled) {
       return next;
     }
     final urlText = _ipCheckUrlController.text.trim();
@@ -1971,11 +2014,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   void _commitIpCheckSettingsIfValid() {
-    if (!widget.ipCheckSettings.enabled) return;
-    final onChanged = widget.onIpCheckSettingsChanged;
+    final current = widget.connection.ipCheckSettings;
+    if (!current.enabled) return;
+    final onChanged = widget.actions.onIpCheckSettingsChanged;
     if (onChanged == null) return;
     final next = _pendingValidIpCheckSettings();
-    if (next != widget.ipCheckSettings) {
+    if (next != current) {
       onChanged(next);
     }
   }

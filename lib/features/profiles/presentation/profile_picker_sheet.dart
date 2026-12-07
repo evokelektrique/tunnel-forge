@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:intl/intl.dart';
@@ -17,21 +16,21 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
 import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
-import 'package:tunnel_forge/l10n/app_localizations.dart';
-import 'package:tunnel_forge/features/profiles/presentation/profile_editor_sheet.dart';
+import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
-import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
+import 'package:tunnel_forge/features/profiles/presentation/profile_editor_sheet.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/features/subscriptions/presentation/subscription_editor_view.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 /// Bottom sheet listing saved profiles with select, edit, delete, and import actions.
 class ProfilePickerSheet extends StatefulWidget {
@@ -44,20 +43,23 @@ class ProfilePickerSheet extends StatefulWidget {
     super.key,
     required this.profilesBloc,
     required this.store,
-    this.logsRepository,
+    this.certificateParser,
+    this.logStore,
     this.isTunnelActive,
   });
 
   final ProfilesBloc profilesBloc;
   final ProfileStore store;
-  final LogsRepository? logsRepository;
+  final CertificateParser? certificateParser;
+  final DiagnosticsLogStore? logStore;
   final bool Function()? isTunnelActive;
 
   static Future<String?> show(
     BuildContext context, {
     required ProfilesBloc profilesBloc,
     required ProfileStore store,
-    LogsRepository? logsRepository,
+    CertificateParser? certificateParser,
+    DiagnosticsLogStore? logStore,
     bool Function()? isTunnelActive,
   }) {
     final theme = Theme.of(context);
@@ -79,7 +81,8 @@ class ProfilePickerSheet extends StatefulWidget {
         child: ProfilePickerSheet(
           profilesBloc: profilesBloc,
           store: store,
-          logsRepository: logsRepository,
+          certificateParser: certificateParser,
+          logStore: logStore,
           isTunnelActive: isTunnelActive,
         ),
       ),
@@ -394,16 +397,17 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         final knownSize = file.lengthSync();
         if (knownSize != null &&
             knownSize > ProfileTransferEnvelope.maxFileBytes) {
-          widget.logsRepository?.logDart(
-            LogLevel.warning,
-            'profiles',
-            'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=file_too_large',
-          );
           transfers.add(
-            IncomingProfileTransfer(
-              type: ProfileTransferContract.typeError,
-              message: t.selectedTfpFileTooLarge,
-              source: file.name,
+            IncomingProfileTransfer.fromPickedTfpBytes(
+              fileName: file.name,
+              bytes: null,
+              knownSize: knownSize,
+              l10n: t,
+              onRejected: (reason) => widget.logStore?.logDart(
+                LogLevel.warning,
+                'profiles',
+                'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=$reason',
+              ),
             ),
           );
           continue;
@@ -411,46 +415,21 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         try {
           final bytes = await file.readAsBytes();
           if (!mounted) return;
-          if (bytes.isEmpty) {
-            widget.logsRepository?.logDart(
-              LogLevel.warning,
-              'profiles',
-              'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=empty_file',
-            );
-            transfers.add(
-              IncomingProfileTransfer(
-                type: ProfileTransferContract.typeError,
-                message: t.couldNotReadSelectedFile,
-                source: file.name,
-              ),
-            );
-            continue;
-          }
-          if (bytes.length > ProfileTransferEnvelope.maxFileBytes) {
-            widget.logsRepository?.logDart(
-              LogLevel.warning,
-              'profiles',
-              'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=file_too_large',
-            );
-            transfers.add(
-              IncomingProfileTransfer(
-                type: ProfileTransferContract.typeError,
-                message: t.selectedTfpFileTooLarge,
-                source: file.name,
-              ),
-            );
-            continue;
-          }
-          final contents = utf8.decode(bytes);
           transfers.add(
-            IncomingProfileTransfer(
-              type: ProfileTransferContract.typeTfpJson,
-              data: contents,
-              source: file.name,
+            IncomingProfileTransfer.fromPickedTfpBytes(
+              fileName: file.name,
+              bytes: bytes,
+              knownSize: knownSize,
+              l10n: t,
+              onRejected: (reason) => widget.logStore?.logDart(
+                LogLevel.warning,
+                'profiles',
+                'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=$reason',
+              ),
             ),
           );
         } catch (error) {
-          widget.logsRepository?.logDart(
+          widget.logStore?.logDart(
             LogLevel.warning,
             'profiles',
             'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=${error.runtimeType}',
@@ -474,7 +453,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         );
       }
     } catch (error) {
-      widget.logsRepository?.logDart(
+      widget.logStore?.logDart(
         LogLevel.warning,
         'profiles',
         'Profile import failed origin=file reason=${error.runtimeType}',
@@ -493,7 +472,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
       final data = await Clipboard.getData('text/plain');
       final text = data?.text?.trim() ?? '';
       if (text.isEmpty) {
-        widget.logsRepository?.logDart(
+        widget.logStore?.logDart(
           LogLevel.debug,
           'profiles',
           'Profile clipboard import skipped: clipboard empty',
@@ -542,7 +521,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
       }
       await _importTransfer(transfer);
     } on FormatException catch (error) {
-      widget.logsRepository?.logDart(
+      widget.logStore?.logDart(
         LogLevel.warning,
         'profiles',
         'Profile import failed origin=clipboard reason=${error.runtimeType}',
@@ -554,7 +533,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
           : t.clipboardInvalidProfile;
       showAppSnackBar(context, userMessage, error: true);
     } catch (error) {
-      widget.logsRepository?.logDart(
+      widget.logStore?.logDart(
         LogLevel.warning,
         'profiles',
         'Profile import failed origin=clipboard reason=${error.runtimeType}',
@@ -1369,14 +1348,14 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
   }
 
   Widget _buildEditor(BuildContext context) {
-    final repository = ProfilesRepositoryImpl(widget.store);
     return BlocProvider(
       key: ValueKey<String>(
         'editor:${_editingProfileId ?? 'draft'}:$_editorSession',
       ),
       create: (_) => ProfileFormBloc(
-        repository,
-        logsRepository: widget.logsRepository,
+        widget.store,
+        certificateParser: widget.certificateParser,
+        logStore: widget.logStore,
         canSelectAsLastProfile: () =>
             _profilesBloc.state.selectImportedProfileWhenIdle ||
             _editingProfileId == _profilesBloc.state.activeProfileId,

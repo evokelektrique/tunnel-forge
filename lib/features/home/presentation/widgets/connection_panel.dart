@@ -4,10 +4,10 @@ import 'dart:math' as math;
 import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tunnel_forge/features/home/presentation/bloc/ip_check_bloc.dart';
+import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
-import 'package:tunnel_forge/app/theme/app_theme.dart';
 
 enum _ConnectionVisualState {
   idle,
@@ -17,7 +17,85 @@ enum _ConnectionVisualState {
   disconnecting,
 }
 
-enum ConnectivityBadgeState { idle, checking, success, failure }
+class ConnectionProfileView {
+  const ConnectionProfileView({
+    required this.loading,
+    required this.summaryTitle,
+    required this.summarySubtitle,
+    this.protocol,
+    required this.canStartConnection,
+  });
+
+  final bool loading;
+  final String summaryTitle;
+  final String summarySubtitle;
+  final TunnelProtocol? protocol;
+  final bool canStartConnection;
+}
+
+class ConnectionTunnelView {
+  const ConnectionTunnelView({
+    this.connectionMode = ConnectionMode.vpnTunnel,
+    required this.busy,
+    required this.tunnelUp,
+    required this.awaitingTunnel,
+    required this.stopRequested,
+    required this.statusLabel,
+  });
+
+  final ConnectionMode connectionMode;
+  final bool busy;
+  final bool tunnelUp;
+  final bool awaitingTunnel;
+  final bool stopRequested;
+  final String statusLabel;
+}
+
+class ConnectionProbesView {
+  const ConnectionProbesView({
+    this.connectivityEnabled = true,
+    this.connectivityBadgeState = ProbeBadgeState.idle,
+    this.connectivityBadgeLabel = '',
+    this.connectivityRunId = 0,
+    this.ipCheckEnabled = false,
+    this.ipBadgeState = ProbeBadgeState.idle,
+    this.ipv4Address,
+    this.ipv6Address,
+    this.ipv4Probed = false,
+    this.ipv6Probed = false,
+    this.ipRunId = 0,
+  });
+
+  final bool connectivityEnabled;
+  final ProbeBadgeState connectivityBadgeState;
+  final String connectivityBadgeLabel;
+  final int connectivityRunId;
+  final bool ipCheckEnabled;
+  final ProbeBadgeState ipBadgeState;
+  final String? ipv4Address;
+  final String? ipv6Address;
+  final bool ipv4Probed;
+  final bool ipv6Probed;
+  final int ipRunId;
+}
+
+class ConnectionPanelActions {
+  const ConnectionPanelActions({
+    required this.onOpenProfilePicker,
+    required this.onPrimary,
+    required this.onUnavailablePrimaryTap,
+    required this.onConnectivityTap,
+    this.onIpCheckTap,
+    this.onCopyIp,
+  });
+
+  final FutureOr<void> Function() onOpenProfilePicker;
+  final VoidCallback onPrimary;
+  final VoidCallback onUnavailablePrimaryTap;
+  final VoidCallback onConnectivityTap;
+  final VoidCallback? onIpCheckTap;
+  final ValueChanged<String>? onCopyIp;
+}
 
 const _kConnectionAnimationDuration = Duration(milliseconds: 520);
 const _kConnectionAnimationCurve = Curves.easeInOutCubic;
@@ -190,66 +268,18 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
 class ConnectionPanel extends StatefulWidget {
   const ConnectionPanel({
     super.key,
-    required this.profilesLoading,
-    required this.profileSummaryTitle,
-    required this.profileSummarySubtitle,
-    this.activeProfileProtocol,
-    required this.onOpenProfilePicker,
-    this.connectionMode = ConnectionMode.vpnTunnel,
-    required this.busy,
-    required this.tunnelUp,
-    required this.awaitingTunnel,
-    required this.stopRequested,
-    required this.canStartConnection,
-    required this.connectButtonLabel,
-    required this.onPrimary,
-    required this.onUnavailablePrimaryTap,
-    required this.connectivityBadgeState,
-    required this.connectivityBadgeLabel,
-    this.connectivityCheckEnabled = true,
-    this.connectivityCheckRunId = 0,
-    required this.onConnectivityTap,
-    this.ipCheckEnabled = false,
-    this.ipCheckBadgeState = IpCheckBadgeState.idle,
-    this.ipv4Address,
-    this.ipv6Address,
-    this.ipv4Probed = false,
-    this.ipv6Probed = false,
-    this.ipCheckRunId = 0,
-    this.onIpCheckTap,
-    this.onCopyIp,
+    required this.profile,
+    required this.tunnel,
+    this.probes = const ConnectionProbesView(),
+    required this.actions,
     required this.colorScheme,
     required this.textTheme,
   });
 
-  final bool profilesLoading;
-  final String profileSummaryTitle;
-  final String profileSummarySubtitle;
-  final TunnelProtocol? activeProfileProtocol;
-  final FutureOr<void> Function() onOpenProfilePicker;
-  final ConnectionMode connectionMode;
-  final bool busy;
-  final bool tunnelUp;
-  final bool awaitingTunnel;
-  final bool stopRequested;
-  final bool canStartConnection;
-  final String connectButtonLabel;
-  final VoidCallback onPrimary;
-  final VoidCallback onUnavailablePrimaryTap;
-  final ConnectivityBadgeState connectivityBadgeState;
-  final String connectivityBadgeLabel;
-  final bool connectivityCheckEnabled;
-  final int connectivityCheckRunId;
-  final VoidCallback onConnectivityTap;
-  final bool ipCheckEnabled;
-  final IpCheckBadgeState ipCheckBadgeState;
-  final String? ipv4Address;
-  final String? ipv6Address;
-  final bool ipv4Probed;
-  final bool ipv6Probed;
-  final int ipCheckRunId;
-  final VoidCallback? onIpCheckTap;
-  final ValueChanged<String>? onCopyIp;
+  final ConnectionProfileView profile;
+  final ConnectionTunnelView tunnel;
+  final ConnectionProbesView probes;
+  final ConnectionPanelActions actions;
   final ColorScheme colorScheme;
   final TextTheme textTheme;
 
@@ -265,16 +295,16 @@ class _ConnectionPanelState extends State<ConnectionPanel>
   bool _disableAnimations = false;
 
   bool get _showConnectivity =>
-      widget.connectivityCheckEnabled &&
-      widget.tunnelUp &&
-      !widget.busy &&
-      !widget.stopRequested;
+      widget.probes.connectivityEnabled &&
+      widget.tunnel.tunnelUp &&
+      !widget.tunnel.busy &&
+      !widget.tunnel.stopRequested;
 
   bool get _showIpCheck =>
-      widget.ipCheckEnabled &&
-      widget.tunnelUp &&
-      !widget.busy &&
-      !widget.stopRequested;
+      widget.probes.ipCheckEnabled &&
+      widget.tunnel.tunnelUp &&
+      !widget.tunnel.busy &&
+      !widget.tunnel.stopRequested;
 
   bool get _showNetworkCard => _showConnectivity || _showIpCheck;
 
@@ -349,21 +379,22 @@ class _ConnectionPanelState extends State<ConnectionPanel>
     required AppLocalizations t,
     required AppSemanticColors semanticColors,
   }) {
+    final probes = widget.probes;
     return _NetworkCheckCard(
       showConnectivity: _showConnectivity,
-      connectivityBadgeState: widget.connectivityBadgeState,
-      connectivityBadgeLabel: widget.connectivityBadgeLabel,
-      connectivityCheckRunId: widget.connectivityCheckRunId,
-      onConnectivityTap: widget.onConnectivityTap,
+      connectivityBadgeState: probes.connectivityBadgeState,
+      connectivityBadgeLabel: probes.connectivityBadgeLabel,
+      connectivityCheckRunId: probes.connectivityRunId,
+      onConnectivityTap: widget.actions.onConnectivityTap,
       showIpCheck: _showIpCheck,
-      ipCheckBadgeState: widget.ipCheckBadgeState,
-      ipv4Address: widget.ipv4Address,
-      ipv6Address: widget.ipv6Address,
-      ipv4Probed: widget.ipv4Probed,
-      ipv6Probed: widget.ipv6Probed,
-      ipCheckRunId: widget.ipCheckRunId,
-      onIpCheckTap: widget.onIpCheckTap,
-      onCopyIp: widget.onCopyIp,
+      ipCheckBadgeState: probes.ipBadgeState,
+      ipv4Address: probes.ipv4Address,
+      ipv6Address: probes.ipv6Address,
+      ipv4Probed: probes.ipv4Probed,
+      ipv6Probed: probes.ipv6Probed,
+      ipCheckRunId: probes.ipRunId,
+      onIpCheckTap: widget.actions.onIpCheckTap,
+      onCopyIp: widget.actions.onCopyIp,
       colorScheme: widget.colorScheme,
       semanticColors: semanticColors,
       textTheme: widget.textTheme,
@@ -373,12 +404,15 @@ class _ConnectionPanelState extends State<ConnectionPanel>
 
   @override
   Widget build(BuildContext context) {
-    final pickerEnabled = !widget.profilesLoading;
-    final profileMissing = !widget.canStartConnection && !widget.tunnelUp;
-    final waitingToConnect = widget.awaitingTunnel && !widget.tunnelUp;
-    final locked = widget.busy || widget.stopRequested;
+    final profile = widget.profile;
+    final tunnel = widget.tunnel;
+    final actions = widget.actions;
+    final pickerEnabled = !profile.loading;
+    final profileMissing = !profile.canStartConnection && !tunnel.tunnelUp;
+    final waitingToConnect = tunnel.awaitingTunnel && !tunnel.tunnelUp;
+    final locked = tunnel.busy || tunnel.stopRequested;
     final showProgress =
-        widget.busy || waitingToConnect || widget.stopRequested;
+        tunnel.busy || waitingToConnect || tunnel.stopRequested;
     final theme = Theme.of(context);
     final t = AppL10n.of(context);
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
@@ -388,13 +422,13 @@ class _ConnectionPanelState extends State<ConnectionPanel>
     final semanticColors =
         theme.extension<AppSemanticColors>() ??
         AppSemanticColors.fallback(theme.brightness);
-    final visualState = widget.stopRequested
+    final visualState = tunnel.stopRequested
         ? _ConnectionVisualState.disconnecting
-        : widget.tunnelUp
-        ? (widget.busy
+        : tunnel.tunnelUp
+        ? (tunnel.busy
               ? _ConnectionVisualState.disconnecting
               : _ConnectionVisualState.connected)
-        : (waitingToConnect || widget.busy
+        : (waitingToConnect || tunnel.busy
               ? _ConnectionVisualState.connecting
               : (profileMissing
                     ? _ConnectionVisualState.unavailable
@@ -402,16 +436,16 @@ class _ConnectionPanelState extends State<ConnectionPanel>
     final primaryActionLabel = switch (visualState) {
       _ConnectionVisualState.unavailable => t.selectProfile,
       _ConnectionVisualState.idle =>
-        widget.connectionMode == ConnectionMode.proxyOnly
+        tunnel.connectionMode == ConnectionMode.proxyOnly
             ? t.startLocalProxy
             : t.connectVpn,
       _ConnectionVisualState.connected =>
-        widget.connectionMode == ConnectionMode.proxyOnly
+        tunnel.connectionMode == ConnectionMode.proxyOnly
             ? t.stopLocalProxy
             : t.disconnectVpn,
       _ConnectionVisualState.connecting =>
-        locked ? widget.connectButtonLabel : t.cancelConnection,
-      _ConnectionVisualState.disconnecting => widget.connectButtonLabel,
+        locked ? tunnel.statusLabel : t.cancelConnection,
+      _ConnectionVisualState.disconnecting => tunnel.statusLabel,
     };
 
     final buttonBg = switch (visualState) {
@@ -476,11 +510,11 @@ class _ConnectionPanelState extends State<ConnectionPanel>
 
     final pickerTile = _ProfilePickerTile(
       enabled: pickerEnabled,
-      title: widget.profileSummaryTitle,
-      subtitle: widget.profileSummarySubtitle,
-      protocol: widget.activeProfileProtocol,
+      title: profile.summaryTitle,
+      subtitle: profile.summarySubtitle,
+      protocol: profile.protocol,
       activeProfileLabel: t.activeProfile,
-      onTap: widget.onOpenProfilePicker,
+      onTap: actions.onOpenProfilePicker,
       colorScheme: widget.colorScheme,
       textTheme: widget.textTheme,
     );
@@ -577,7 +611,7 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                                 key: const Key('vpn_connect'),
                                 onPressed: locked || profileMissing
                                     ? null
-                                    : widget.onPrimary,
+                                    : actions.onPrimary,
                                 style: ButtonStyle(
                                   fixedSize: const WidgetStatePropertyAll(
                                     Size.square(136),
@@ -665,7 +699,7 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                                       button: true,
                                       enabled: !locked,
                                       label: primaryActionLabel,
-                                      value: widget.connectButtonLabel,
+                                      value: tunnel.statusLabel,
                                       excludeSemantics: true,
                                       child: primaryButton,
                                     ),
@@ -680,7 +714,7 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                               child: Semantics(
                                 button: true,
                                 label: primaryActionLabel,
-                                value: widget.connectButtonLabel,
+                                value: tunnel.statusLabel,
                                 excludeSemantics: true,
                                 child: Material(
                                   color: Colors.transparent,
@@ -690,7 +724,7 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                                       'vpn_connect_disabled_tap_target',
                                     ),
                                     customBorder: const CircleBorder(),
-                                    onTap: widget.onUnavailablePrimaryTap,
+                                    onTap: actions.onUnavailablePrimaryTap,
                                   ),
                                 ),
                               ),
@@ -759,7 +793,7 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                                             fontWeight: FontWeight.w700,
                                           ),
                                       child: Text(
-                                        widget.connectButtonLabel,
+                                        tunnel.statusLabel,
                                         key: const Key('vpn_status'),
                                         style: widget.textTheme.labelMedium
                                             ?.copyWith(
@@ -998,12 +1032,12 @@ class _NetworkCheckCard extends StatelessWidget {
   });
 
   final bool showConnectivity;
-  final ConnectivityBadgeState connectivityBadgeState;
+  final ProbeBadgeState connectivityBadgeState;
   final String connectivityBadgeLabel;
   final int connectivityCheckRunId;
   final VoidCallback onConnectivityTap;
   final bool showIpCheck;
-  final IpCheckBadgeState ipCheckBadgeState;
+  final ProbeBadgeState ipCheckBadgeState;
   final String? ipv4Address;
   final String? ipv6Address;
   final bool ipv4Probed;
@@ -1057,18 +1091,18 @@ class _NetworkCheckCard extends StatelessWidget {
 
   Widget _buildConnectivityRow() {
     final connectivityColor = switch (connectivityBadgeState) {
-      ConnectivityBadgeState.idle => colorScheme.onSurfaceVariant,
-      ConnectivityBadgeState.checking => semanticColors.connecting,
-      ConnectivityBadgeState.success => semanticColors.connected,
-      ConnectivityBadgeState.failure => semanticColors.disconnect,
+      ProbeBadgeState.idle => colorScheme.onSurfaceVariant,
+      ProbeBadgeState.checking => semanticColors.connecting,
+      ProbeBadgeState.success => semanticColors.connected,
+      ProbeBadgeState.failure => semanticColors.disconnect,
     };
     final connectivityIcon = switch (connectivityBadgeState) {
-      ConnectivityBadgeState.success => Icons.check_circle_outline_rounded,
-      ConnectivityBadgeState.failure => Icons.error_outline_rounded,
-      ConnectivityBadgeState.idle ||
-      ConnectivityBadgeState.checking => Icons.network_check_rounded,
+      ProbeBadgeState.success => Icons.check_circle_outline_rounded,
+      ProbeBadgeState.failure => Icons.error_outline_rounded,
+      ProbeBadgeState.idle ||
+      ProbeBadgeState.checking => Icons.network_check_rounded,
     };
-    final leading = connectivityBadgeState == ConnectivityBadgeState.checking
+    final leading = connectivityBadgeState == ProbeBadgeState.checking
         ? _buildSpinner(
             const Key('connectivity_status_spinner'),
             connectivityCheckRunId,
@@ -1122,7 +1156,7 @@ class _NetworkCheckCard extends StatelessWidget {
 
   Widget _buildIpContent() {
     return switch (ipCheckBadgeState) {
-      IpCheckBadgeState.idle => _buildStatusLine(
+      ProbeBadgeState.idle => _buildStatusLine(
         leading: Icon(
           Icons.public,
           size: 16,
@@ -1132,7 +1166,7 @@ class _NetworkCheckCard extends StatelessWidget {
         color: colorScheme.onSurfaceVariant,
         textKey: const Key('ip_check_status'),
       ),
-      IpCheckBadgeState.checking => _buildStatusLine(
+      ProbeBadgeState.checking => _buildStatusLine(
         leading: _buildSpinner(
           const Key('ip_check_spinner'),
           ipCheckRunId,
@@ -1142,7 +1176,7 @@ class _NetworkCheckCard extends StatelessWidget {
         color: semanticColors.connecting,
         textKey: const Key('ip_check_status'),
       ),
-      IpCheckBadgeState.success || IpCheckBadgeState.failure => () {
+      ProbeBadgeState.success || ProbeBadgeState.failure => () {
         final showV4 = ipv4Probed;
         final showV6 = ipv6Probed;
         if (!showV4 && !showV6) {
