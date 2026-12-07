@@ -894,6 +894,96 @@ void main() {
         });
       },
     );
+
+    testWidgets(
+      'Home NavigationBar meets guidelines across themes, RTL, and 2.0x scale',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final config in [
+            (theme: appTheme(Brightness.light), locale: const Locale('en')),
+            (theme: appTheme(Brightness.dark), locale: const Locale('en')),
+            (
+              theme: appTheme(Brightness.light, highContrast: true),
+              locale: const Locale('en'),
+            ),
+            (
+              theme: appTheme(Brightness.dark, highContrast: true),
+              locale: const Locale('fa'),
+            ),
+          ]) {
+            var selectedIndex = 0;
+            await tester.pumpWidget(
+              _wrapScreen(
+                locale: config.locale,
+                theme: config.theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: StatefulBuilder(
+                  builder: (context, setState) {
+                    final t = AppL10n.of(context);
+                    final navBarScale = MediaQuery.textScalerOf(
+                      context,
+                    ).scale(1.0).clamp(1.0, 1.3);
+                    final navBarHeight = (80 * navBarScale).roundToDouble();
+                    return Scaffold(
+                      body: const SizedBox.expand(),
+                      bottomNavigationBar: NavigationBar(
+                        selectedIndex: selectedIndex,
+                        onDestinationSelected: (index) =>
+                            setState(() => selectedIndex = index),
+                        height: navBarHeight,
+                        animationDuration: Duration.zero,
+                        destinations: [
+                          NavigationDestination(
+                            icon: const Icon(Icons.vpn_key_outlined),
+                            selectedIcon: const Icon(Icons.vpn_key),
+                            label: t.vpn,
+                            tooltip: '',
+                          ),
+                          NavigationDestination(
+                            icon: const Icon(Icons.article_outlined),
+                            selectedIcon: const Icon(Icons.article),
+                            label: t.logs,
+                            tooltip: '',
+                          ),
+                          NavigationDestination(
+                            icon: const Icon(Icons.settings_outlined),
+                            selectedIcon: const Icon(Icons.settings),
+                            label: t.settings,
+                            tooltip: '',
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+            expect(tester.takeException(), isNull);
+            await _expectGuidelines(tester);
+
+            await tester.longPress(find.byIcon(Icons.article_outlined));
+            await tester.pump();
+            final logsLabel = AppL10n.of(
+              tester.element(find.byType(NavigationBar)),
+            ).logs;
+            expect(find.text(logsLabel), findsOneWidget);
+            expect(
+              find.byWidgetPredicate(
+                (w) => w is Tooltip && (w.message?.isNotEmpty ?? false),
+              ),
+              findsNothing,
+            );
+
+            await tester.tap(find.byIcon(Icons.settings_outlined));
+            await tester.pumpAndSettle();
+            expect(tester.takeException(), isNull);
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
   });
 }
 

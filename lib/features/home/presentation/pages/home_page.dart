@@ -97,6 +97,8 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
   bool _lastTunnelUp = false;
   bool _connectionAttemptActive = false;
   int _lastLogsRevision = 0;
+  int _lastNavIndex = 0;
+  int _navSlideDirection = 1;
   bool _hasSyncedQuickSettings = false;
   QuickSettingsProfileConfig? _lastSyncedQuickSettingsConfig;
   bool _pendingQuickSettingsConnect = false;
@@ -160,9 +162,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
 
   void _syncLogsStickToBottom() {
     if (!_logsScroll.hasClients) return;
-    final metrics = _logsScroll.position;
+    final metrics = _logsScroll.positions.last;
     const edge = 88.0;
-    final atBottom = metrics.pixels >= metrics.maxScrollExtent - edge;
+    final atBottom = metrics.pixels <= edge;
     if (atBottom == _logsStickToBottom) return;
     setState(() => _logsStickToBottom = atBottom);
   }
@@ -171,7 +173,10 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     if (!_logsStickToBottom) return;
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_logsScroll.hasClients) return;
-      _logsScroll.position.jumpTo(_logsScroll.position.maxScrollExtent);
+      final position = _logsScroll.positions.last;
+      if (position.pixels > 0) {
+        position.jumpTo(0.0);
+      }
     });
   }
 
@@ -180,11 +185,12 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted || !_logsScroll.hasClients) return;
+      final position = _logsScroll.positions.last;
       if (disableAnimations) {
-        _logsScroll.position.jumpTo(_logsScroll.position.maxScrollExtent);
+        position.jumpTo(0.0);
       } else {
-        _logsScroll.animateTo(
-          _logsScroll.position.maxScrollExtent,
+        position.animateTo(
+          0.0,
           duration: const Duration(milliseconds: 220),
           curve: Curves.easeOutCubic,
         );
@@ -906,9 +912,21 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     final t = AppL10n.of(context);
     final languageController = AppLanguageController.of(context);
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
-    final navBarHeight =
-        (72 * MediaQuery.textScalerOf(context).scale(1.0).clamp(1.0, 1.5))
-            .roundToDouble();
+    if (navState.index != _lastNavIndex) {
+      _navSlideDirection = navState.index > _lastNavIndex ? 1 : -1;
+      _lastNavIndex = navState.index;
+      if (navState.index == 1) {
+        _logsStickToBottom = true;
+      }
+    }
+    final isRtl = Directionality.of(context) == TextDirection.rtl;
+    final effectiveSlideDir = (_navSlideDirection * (isRtl ? -1 : 1))
+        .toDouble();
+    final navBarScale = MediaQuery.textScalerOf(
+      context,
+    ).scale(1.0).clamp(1.0, 1.3);
+    final navBarHeight = (80 * navBarScale).roundToDouble();
+    final highContrast = MediaQuery.highContrastOf(context);
 
     final effectiveProfileId = profilesState.hasActiveProfile
         ? profilesState.activeProfileId
@@ -1011,408 +1029,448 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
             title: AnimatedSwitcher(
               duration: disableAnimations
                   ? Duration.zero
-                  : const Duration(milliseconds: 360),
+                  : const Duration(milliseconds: 200),
               switchInCurve: Curves.easeOutCubic,
               switchOutCurve: Curves.easeInCubic,
-              transitionBuilder: (child, animation) {
-                if (disableAnimations) return child;
-                final curved = CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOutCubic,
-                );
-                return FadeTransition(
-                  opacity: curved,
-                  child: SlideTransition(
-                    position: Tween<Offset>(
-                      begin: const Offset(0, -0.18),
-                      end: Offset.zero,
-                    ).animate(curved),
-                    child: ScaleTransition(
-                      scale: Tween<double>(begin: 0.98, end: 1).animate(curved),
-                      child: child,
-                    ),
-                  ),
-                );
-              },
+              layoutBuilder: (currentChild, previousChildren) => Stack(
+                alignment: AlignmentDirectional.centerStart,
+                children: <Widget>[...previousChildren, ?currentChild],
+              ),
+              transitionBuilder: (child, animation) => disableAnimations
+                  ? child
+                  : FadeTransition(opacity: animation, child: child),
               child: Text(appBarTitle, key: ValueKey<String>(appBarTitle)),
             ),
             actions: [
-              if (navState.index == 1)
-                BlocBuilder<LogsBloc, LogsState>(
-                  builder: (context, logsState) {
-                    final hasDebugLogs = logsState.entries.isNotEmpty;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 4),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          PopupMenuButton<LogDisplayLevel>(
-                            tooltip: t.logLevel,
-                            initialValue: logsState.level,
-                            onSelected: (level) => context.read<LogsBloc>().add(
-                              LogsLevelChangeRequested(level),
-                            ),
-                            itemBuilder: (context) => const [
-                              PopupMenuItem<LogDisplayLevel>(
-                                value: LogDisplayLevel.info,
-                                child: Text('INFO'),
-                              ),
-                              PopupMenuItem<LogDisplayLevel>(
-                                value: LogDisplayLevel.warning,
-                                child: Text('WARNING'),
-                              ),
-                              PopupMenuItem<LogDisplayLevel>(
-                                value: LogDisplayLevel.error,
-                                child: Text('ERROR'),
-                              ),
-                              PopupMenuItem<LogDisplayLevel>(
-                                value: LogDisplayLevel.debug,
-                                child: Text('DEBUG'),
-                              ),
-                            ],
-                            child: ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                minWidth: 48,
-                                minHeight: 48,
-                              ),
-                              child: Padding(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 8,
-                                  vertical: 8,
-                                ),
-                                child: Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    const Icon(
-                                      Icons.filter_list_rounded,
-                                      size: 20,
+              AnimatedSwitcher(
+                duration: disableAnimations
+                    ? Duration.zero
+                    : const Duration(milliseconds: 200),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                transitionBuilder: (child, animation) {
+                  if (disableAnimations) return child;
+                  final isIncoming =
+                      child.key == ValueKey<bool>(navState.index == 1) &&
+                      animation.status != AnimationStatus.reverse;
+                  final fade = FadeTransition(opacity: animation, child: child);
+                  if (isIncoming) return fade;
+                  return IgnorePointer(child: ExcludeSemantics(child: fade));
+                },
+                child: navState.index == 1
+                    ? BlocBuilder<LogsBloc, LogsState>(
+                        key: const ValueKey<bool>(true),
+                        builder: (context, logsState) {
+                          final hasDebugLogs = logsState.entries.isNotEmpty;
+                          return Padding(
+                            padding: const EdgeInsets.only(right: 4),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                PopupMenuButton<LogDisplayLevel>(
+                                  tooltip: t.logLevel,
+                                  initialValue: logsState.level,
+                                  onSelected: (level) => context
+                                      .read<LogsBloc>()
+                                      .add(LogsLevelChangeRequested(level)),
+                                  itemBuilder: (context) => const [
+                                    PopupMenuItem<LogDisplayLevel>(
+                                      value: LogDisplayLevel.info,
+                                      child: Text('INFO'),
                                     ),
-                                    const SizedBox(width: 6),
-                                    Text(
-                                      logsState.levelLabel,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .labelMedium
-                                          ?.copyWith(
-                                            color: Theme.of(
-                                              context,
-                                            ).colorScheme.onSurfaceVariant,
-                                          ),
+                                    PopupMenuItem<LogDisplayLevel>(
+                                      value: LogDisplayLevel.warning,
+                                      child: Text('WARNING'),
+                                    ),
+                                    PopupMenuItem<LogDisplayLevel>(
+                                      value: LogDisplayLevel.error,
+                                      child: Text('ERROR'),
+                                    ),
+                                    PopupMenuItem<LogDisplayLevel>(
+                                      value: LogDisplayLevel.debug,
+                                      child: Text('DEBUG'),
                                     ),
                                   ],
+                                  child: ConstrainedBox(
+                                    constraints: const BoxConstraints(
+                                      minWidth: 48,
+                                      minHeight: 48,
+                                    ),
+                                    child: Padding(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 8,
+                                        vertical: 8,
+                                      ),
+                                      child: Row(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          const Icon(
+                                            Icons.filter_list_rounded,
+                                            size: 20,
+                                          ),
+                                          const SizedBox(width: 6),
+                                          Text(
+                                            logsState.levelLabel,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .labelMedium
+                                                ?.copyWith(
+                                                  color: Theme.of(context)
+                                                      .colorScheme
+                                                      .onSurfaceVariant,
+                                                ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
                                 ),
-                              ),
+                                IconButton(
+                                  tooltip: logsState.wordWrap
+                                      ? t.wordWrapOff
+                                      : t.wordWrapOn,
+                                  onPressed: () => context.read<LogsBloc>().add(
+                                    const LogsWordWrapToggled(),
+                                  ),
+                                  icon: Icon(
+                                    logsState.wordWrap
+                                        ? Icons.wrap_text
+                                        : Icons.swap_horiz,
+                                  ),
+                                ),
+                                IconButton(
+                                  tooltip: t.shareDebugLogs,
+                                  onPressed: hasDebugLogs
+                                      ? () => _shareDebugLogs(logsState)
+                                      : null,
+                                  icon: const Icon(Icons.ios_share_rounded),
+                                ),
+                                IconButton(
+                                  tooltip: t.clear,
+                                  onPressed: logsState.entries.isEmpty
+                                      ? null
+                                      : _clearLogs,
+                                  icon: const Icon(Icons.delete_outline),
+                                ),
+                              ],
                             ),
-                          ),
-                          IconButton(
-                            tooltip: logsState.wordWrap
-                                ? t.wordWrapOff
-                                : t.wordWrapOn,
-                            onPressed: () => context.read<LogsBloc>().add(
-                              const LogsWordWrapToggled(),
-                            ),
-                            icon: Icon(
-                              logsState.wordWrap
-                                  ? Icons.wrap_text
-                                  : Icons.swap_horiz,
-                            ),
-                          ),
-                          IconButton(
-                            tooltip: t.shareDebugLogs,
-                            onPressed: hasDebugLogs
-                                ? () => _shareDebugLogs(logsState)
-                                : null,
-                            icon: const Icon(Icons.ios_share_rounded),
-                          ),
-                          IconButton(
-                            tooltip: t.clear,
-                            onPressed: logsState.entries.isEmpty
-                                ? null
-                                : _clearLogs,
-                            icon: const Icon(Icons.delete_outline),
-                          ),
-                        ],
-                      ),
-                    );
-                  },
-                ),
+                          );
+                        },
+                      )
+                    : const SizedBox.shrink(key: ValueKey<bool>(false)),
+              ),
             ],
           ),
           body: Padding(
             padding: const EdgeInsets.only(top: 12),
-            child: AnimatedSwitcher(
-              duration: disableAnimations
-                  ? Duration.zero
-                  : const Duration(milliseconds: 420),
-              switchInCurve: Curves.easeOutCubic,
-              switchOutCurve: Curves.easeInCubic,
-              layoutBuilder: (currentChild, previousChildren) => Stack(
-                fit: StackFit.expand,
-                alignment: Alignment.topCenter,
-                children: <Widget>[?currentChild, ...previousChildren],
-              ),
-              transitionBuilder: (child, animation) {
-                if (disableAnimations) return child;
-                final curved = CurvedAnimation(
-                  parent: animation,
-                  curve: Curves.easeOutCubic,
-                );
-                return FadeTransition(
-                  opacity: curved,
-                  child: ScaleTransition(
-                    scale: Tween<double>(begin: 0.975, end: 1).animate(curved),
-                    child: child,
-                  ),
-                );
-              },
-              child: SizedBox.expand(
-                key: ValueKey<int>(navState.index),
-                child: Material(
-                  color: Theme.of(context).colorScheme.surface,
-                  child: switch (navState.index) {
-                    0 => Align(
-                      alignment: Alignment.topCenter,
-                      child: ConnectionPanel(
-                        profilesLoading: profilesState.loading,
-                        profileSummaryTitle: profileSummaryTitle,
-                        profileSummarySubtitle: profileSummarySubtitle,
-                        activeProfileProtocol: activeProfile?.protocol,
-                        onOpenProfilePicker: _openProfilePicker,
-                        connectionMode: settingsState.connectionMode,
-                        busy: tunnelState.busy,
-                        tunnelUp: tunnelState.tunnelUp,
-                        awaitingTunnel: tunnelState.awaitingTunnel,
-                        stopRequested: tunnelState.stopRequested,
-                        canStartConnection: profilesState.hasActiveProfile,
-                        connectButtonLabel: _connectButtonLabel(
-                          t,
-                          tunnelState,
-                          profilesState.hasActiveProfile,
-                          settingsState.connectionMode,
-                        ),
-                        onPrimary: () => _primaryAction(
-                          profilesState,
-                          settingsState,
-                          tunnelState,
-                        ),
-                        onUnavailablePrimaryTap: () =>
-                            _handleMissingProfileTap(profilesState),
-                        connectivityCheckEnabled:
-                            settingsState.connectivityCheckSettings.enabled,
-                        connectivityBadgeState: connectivityState.badgeState,
-                        connectivityBadgeLabel: _connectivityBadgeLabel(
-                          t,
-                          connectivityState,
-                        ),
-                        connectivityCheckRunId: connectivityState.runId,
-                        onConnectivityTap: () {
-                          if (!settingsState
-                              .connectivityCheckSettings
-                              .enabled) {
-                            return;
-                          }
-                          context.read<ConnectivityBloc>().add(
-                            ConnectivityRunRequested(
-                              _connectivityPingRequest(
-                                settingsState,
-                                tunnelState,
-                                disableIpv6:
-                                    activeProfile?.disableIpv6 ?? false,
-                              ),
-                            ),
-                          );
-                        },
-                        ipCheckEnabled: settingsState.ipCheckSettings.enabled,
-                        ipCheckBadgeState: ipCheckState.badgeState,
-                        ipv4Address: ipCheckState.ipv4,
-                        ipv6Address: ipCheckState.ipv6,
-                        ipv4Probed: ipCheckState.ipv4Probed,
-                        ipv6Probed: ipCheckState.ipv6Probed,
-                        ipCheckRunId: ipCheckState.runId,
-                        onIpCheckTap: () {
-                          if (!settingsState.ipCheckSettings.enabled) return;
-                          context.read<IpCheckBloc>().add(
-                            IpCheckRunRequested(
-                              _ipCheckRequest(
-                                settingsState,
-                                tunnelState,
-                                disableIpv6:
-                                    activeProfile?.disableIpv6 ?? false,
-                              ),
-                            ),
-                          );
-                        },
-                        onCopyIp: (ip) {
-                          unawaited(Clipboard.setData(ClipboardData(text: ip)));
-                          _toast(t.ipCopied);
-                        },
-                        colorScheme: Theme.of(context).colorScheme,
-                        textTheme: Theme.of(context).textTheme,
-                      ),
-                    ),
-                    1 => BlocBuilder<LogsBloc, LogsState>(
-                      builder: (context, logsState) => LogsPanel(
-                        logs: logsState.visibleLogs,
-                        scrollController: _logsScroll,
-                        colorScheme: Theme.of(context).colorScheme,
-                        textTheme: Theme.of(context).textTheme,
-                        stickToBottom: _logsStickToBottom,
-                        onJumpToLatest: _jumpLogsToBottom,
-                        wordWrap: logsState.wordWrap,
-                        hasAnyLogs: logsState.entries.isNotEmpty,
-                      ),
-                    ),
-                    _ => SettingsPanel(
-                      selectedLocale: languageController.locale,
-                      onLocaleChanged: languageController.setLocale,
-                      themeMode: appThemeState.themeMode,
-                      onThemeModeChanged: (mode) => context
-                          .read<AppThemeBloc>()
-                          .add(AppThemeChanged(mode)),
-                      connectionMode: settingsState.connectionMode,
-                      splitTunnelSettings: settingsState.splitTunnelSettings,
-                      proxySettings: settingsState.proxySettings,
-                      connectivityCheckSettings:
-                          settingsState.connectivityCheckSettings,
-                      ipCheckSettings: settingsState.ipCheckSettings,
-                      connectionHapticsEnabled:
-                          settingsState.connectionHapticsEnabled,
-                      onConnectionHapticsChanged: (enabled) => context
-                          .read<SettingsBloc>()
-                          .add(SettingsConnectionHapticsChanged(enabled)),
-                      updaterEnabled: settingsState.updaterEnabled,
-                      autoUpdateCheckEnabled:
-                          settingsState.autoUpdateCheckEnabled,
-                      onAutoUpdateCheckChanged:
-                          (enabled, {grantConsent = false}) =>
-                              context.read<SettingsBloc>().add(
-                                SettingsAutoUpdateCheckChanged(
-                                  enabled,
-                                  grantConsent: grantConsent,
+            child: ClipRect(
+              child: AnimatedSwitcher(
+                duration: disableAnimations
+                    ? Duration.zero
+                    : const Duration(milliseconds: 280),
+                switchInCurve: Curves.easeOutCubic,
+                switchOutCurve: Curves.easeInCubic,
+                layoutBuilder: (currentChild, previousChildren) => Stack(
+                  fit: StackFit.expand,
+                  alignment: Alignment.topCenter,
+                  children: <Widget>[...previousChildren, ?currentChild],
+                ),
+                transitionBuilder: (child, animation) => buildHomeTabTransition(
+                  child: child,
+                  animation: animation,
+                  activeIndex: navState.index,
+                  slideDirection: effectiveSlideDir,
+                  disableAnimations: disableAnimations,
+                ),
+                child: SizedBox.expand(
+                  key: ValueKey<int>(navState.index),
+                  child: Material(
+                    color: Theme.of(context).colorScheme.surface,
+                    child: switch (navState.index) {
+                      0 => Align(
+                        alignment: Alignment.topCenter,
+                        child: ConnectionPanel(
+                          profilesLoading: profilesState.loading,
+                          profileSummaryTitle: profileSummaryTitle,
+                          profileSummarySubtitle: profileSummarySubtitle,
+                          activeProfileProtocol: activeProfile?.protocol,
+                          onOpenProfilePicker: _openProfilePicker,
+                          connectionMode: settingsState.connectionMode,
+                          busy: tunnelState.busy,
+                          tunnelUp: tunnelState.tunnelUp,
+                          awaitingTunnel: tunnelState.awaitingTunnel,
+                          stopRequested: tunnelState.stopRequested,
+                          canStartConnection: profilesState.hasActiveProfile,
+                          connectButtonLabel: _connectButtonLabel(
+                            t,
+                            tunnelState,
+                            profilesState.hasActiveProfile,
+                            settingsState.connectionMode,
+                          ),
+                          onPrimary: () => _primaryAction(
+                            profilesState,
+                            settingsState,
+                            tunnelState,
+                          ),
+                          onUnavailablePrimaryTap: () =>
+                              _handleMissingProfileTap(profilesState),
+                          connectivityCheckEnabled:
+                              settingsState.connectivityCheckSettings.enabled,
+                          connectivityBadgeState: connectivityState.badgeState,
+                          connectivityBadgeLabel: _connectivityBadgeLabel(
+                            t,
+                            connectivityState,
+                          ),
+                          connectivityCheckRunId: connectivityState.runId,
+                          onConnectivityTap: () {
+                            if (!settingsState
+                                .connectivityCheckSettings
+                                .enabled) {
+                              return;
+                            }
+                            context.read<ConnectivityBloc>().add(
+                              ConnectivityRunRequested(
+                                _connectivityPingRequest(
+                                  settingsState,
+                                  tunnelState,
+                                  disableIpv6:
+                                      activeProfile?.disableIpv6 ?? false,
                                 ),
                               ),
-                      onDebugUpdateTest: kDebugMode
-                          ? () => context.read<SettingsBloc>().add(
-                              const SettingsDebugUpdateTestRequested(),
-                            )
-                          : null,
-                      onConnectionModeChanged: (mode) => context
-                          .read<SettingsBloc>()
-                          .add(SettingsConnectionModeChanged(mode)),
-                      onSplitTunnelSettingsChanged: (settings) => context
-                          .read<SettingsBloc>()
-                          .add(SettingsSplitTunnelSettingsChanged(settings)),
-                      onProxySettingsChanged: (settings) => context
-                          .read<SettingsBloc>()
-                          .add(SettingsProxySettingsChanged(settings)),
-                      onCheckProxyPortAvailable: (port, {required allowLan}) =>
-                          widget
-                              .locator<TunnelRepository>()
-                              .checkProxyPortAvailable(
-                                port,
-                                allowLanConnections: allowLan,
+                            );
+                          },
+                          ipCheckEnabled: settingsState.ipCheckSettings.enabled,
+                          ipCheckBadgeState: ipCheckState.badgeState,
+                          ipv4Address: ipCheckState.ipv4,
+                          ipv6Address: ipCheckState.ipv6,
+                          ipv4Probed: ipCheckState.ipv4Probed,
+                          ipv6Probed: ipCheckState.ipv6Probed,
+                          ipCheckRunId: ipCheckState.runId,
+                          onIpCheckTap: () {
+                            if (!settingsState.ipCheckSettings.enabled) return;
+                            context.read<IpCheckBloc>().add(
+                              IpCheckRunRequested(
+                                _ipCheckRequest(
+                                  settingsState,
+                                  tunnelState,
+                                  disableIpv6:
+                                      activeProfile?.disableIpv6 ?? false,
+                                ),
                               ),
-                      proxyExposure: tunnelState.proxyExposure,
-                      onConnectivityCheckSettingsChanged: (settings) {
-                        if (!mounted) return;
-                        context.read<SettingsBloc>().add(
-                          SettingsConnectivityCheckSettingsChanged(settings),
-                        );
-                      },
-                      onIpCheckSettingsChanged: (settings) {
-                        if (!mounted) return;
-                        context.read<SettingsBloc>().add(
-                          SettingsIpCheckSettingsChanged(settings),
-                        );
-                      },
-                      batteryOptimizationStatus:
-                          settingsState.batteryOptimizationStatus,
-                      batteryOptimizationBusy:
-                          settingsState.batteryOptimizationBusy,
-                      onRequestBatteryOptimization: () =>
-                          context.read<SettingsBloc>().add(
-                            const SettingsBatteryOptimizationRequestPressed(),
-                          ),
-                      onChooseApps: _pickAppsForVpn,
-                      onOpenL2tpSecurityNotice: _openL2tpSecurityNotice,
-                      installedVersion: settingsState.installedVersion,
-                      installedVersionError:
-                          settingsState.installedVersionError,
-                      updateCheckConsentGranted:
-                          settingsState.updateCheckConsentGranted,
-                      appUpdateStatus: settingsState.appUpdateStatus,
-                      latestReleaseVersion: settingsState.latestReleaseVersion,
-                      updateErrorMessage: settingsState.updateErrorMessage,
-                      updateErrorKind: settingsState.updateErrorKind,
-                      updateErrorStatusCode:
-                          settingsState.updateErrorStatusCode,
-                      onRefreshVersionCheck: () =>
-                          context.read<SettingsBloc>().add(
-                            settingsState.updateCheckConsentGranted
-                                ? const SettingsVersionCheckRequested()
-                                : const SettingsVersionCheckConsentGranted(),
-                          ),
-                      onOpenTelegram: () => _openExternalUrl(
-                        _kTelegramUrl,
-                        invalidMessage: t.telegramLinkInvalid,
-                        failureMessage: t.couldNotOpenTelegram,
+                            );
+                          },
+                          onCopyIp: (ip) {
+                            unawaited(
+                              Clipboard.setData(ClipboardData(text: ip)),
+                            );
+                            _toast(t.ipCopied);
+                          },
+                          colorScheme: Theme.of(context).colorScheme,
+                          textTheme: Theme.of(context).textTheme,
+                        ),
                       ),
-                      onOpenGithub: () => _openExternalUrl(
-                        _kProjectGithubUrl,
-                        invalidMessage: t.githubLinkInvalid,
-                        failureMessage: t.couldNotOpenGithub,
+                      1 => BlocBuilder<LogsBloc, LogsState>(
+                        builder: (context, logsState) => LogsPanel(
+                          logs: logsState.visibleLogs,
+                          scrollController: _logsScroll,
+                          colorScheme: Theme.of(context).colorScheme,
+                          textTheme: Theme.of(context).textTheme,
+                          stickToBottom: _logsStickToBottom,
+                          onJumpToLatest: _jumpLogsToBottom,
+                          wordWrap: logsState.wordWrap,
+                          hasAnyLogs: logsState.entries.isNotEmpty,
+                        ),
                       ),
-                      routingLocked:
-                          profilesState.loading ||
-                          tunnelState.busy ||
-                          tunnelState.stopRequested ||
-                          tunnelState.tunnelUp ||
-                          tunnelState.awaitingTunnel,
-                      colorScheme: Theme.of(context).colorScheme,
-                      textTheme: Theme.of(context).textTheme,
-                    ),
-                  },
+                      _ => SettingsPanel(
+                        selectedLocale: languageController.locale,
+                        onLocaleChanged: languageController.setLocale,
+                        themeMode: appThemeState.themeMode,
+                        onThemeModeChanged: (mode) => context
+                            .read<AppThemeBloc>()
+                            .add(AppThemeChanged(mode)),
+                        connectionMode: settingsState.connectionMode,
+                        splitTunnelSettings: settingsState.splitTunnelSettings,
+                        proxySettings: settingsState.proxySettings,
+                        connectivityCheckSettings:
+                            settingsState.connectivityCheckSettings,
+                        ipCheckSettings: settingsState.ipCheckSettings,
+                        connectionHapticsEnabled:
+                            settingsState.connectionHapticsEnabled,
+                        onConnectionHapticsChanged: (enabled) => context
+                            .read<SettingsBloc>()
+                            .add(SettingsConnectionHapticsChanged(enabled)),
+                        updaterEnabled: settingsState.updaterEnabled,
+                        autoUpdateCheckEnabled:
+                            settingsState.autoUpdateCheckEnabled,
+                        onAutoUpdateCheckChanged:
+                            (enabled, {grantConsent = false}) =>
+                                context.read<SettingsBloc>().add(
+                                  SettingsAutoUpdateCheckChanged(
+                                    enabled,
+                                    grantConsent: grantConsent,
+                                  ),
+                                ),
+                        onDebugUpdateTest: kDebugMode
+                            ? () => context.read<SettingsBloc>().add(
+                                const SettingsDebugUpdateTestRequested(),
+                              )
+                            : null,
+                        onConnectionModeChanged: (mode) => context
+                            .read<SettingsBloc>()
+                            .add(SettingsConnectionModeChanged(mode)),
+                        onSplitTunnelSettingsChanged: (settings) => context
+                            .read<SettingsBloc>()
+                            .add(SettingsSplitTunnelSettingsChanged(settings)),
+                        onProxySettingsChanged: (settings) => context
+                            .read<SettingsBloc>()
+                            .add(SettingsProxySettingsChanged(settings)),
+                        onCheckProxyPortAvailable:
+                            (port, {required allowLan}) => widget
+                                .locator<TunnelRepository>()
+                                .checkProxyPortAvailable(
+                                  port,
+                                  allowLanConnections: allowLan,
+                                ),
+                        proxyExposure: tunnelState.proxyExposure,
+                        onConnectivityCheckSettingsChanged: (settings) {
+                          if (!mounted) return;
+                          context.read<SettingsBloc>().add(
+                            SettingsConnectivityCheckSettingsChanged(settings),
+                          );
+                        },
+                        onIpCheckSettingsChanged: (settings) {
+                          if (!mounted) return;
+                          context.read<SettingsBloc>().add(
+                            SettingsIpCheckSettingsChanged(settings),
+                          );
+                        },
+                        batteryOptimizationStatus:
+                            settingsState.batteryOptimizationStatus,
+                        batteryOptimizationBusy:
+                            settingsState.batteryOptimizationBusy,
+                        onRequestBatteryOptimization: () =>
+                            context.read<SettingsBloc>().add(
+                              const SettingsBatteryOptimizationRequestPressed(),
+                            ),
+                        onChooseApps: _pickAppsForVpn,
+                        onOpenL2tpSecurityNotice: _openL2tpSecurityNotice,
+                        installedVersion: settingsState.installedVersion,
+                        installedVersionError:
+                            settingsState.installedVersionError,
+                        updateCheckConsentGranted:
+                            settingsState.updateCheckConsentGranted,
+                        appUpdateStatus: settingsState.appUpdateStatus,
+                        latestReleaseVersion:
+                            settingsState.latestReleaseVersion,
+                        updateErrorMessage: settingsState.updateErrorMessage,
+                        updateErrorKind: settingsState.updateErrorKind,
+                        updateErrorStatusCode:
+                            settingsState.updateErrorStatusCode,
+                        onRefreshVersionCheck: () =>
+                            context.read<SettingsBloc>().add(
+                              settingsState.updateCheckConsentGranted
+                                  ? const SettingsVersionCheckRequested()
+                                  : const SettingsVersionCheckConsentGranted(),
+                            ),
+                        onOpenTelegram: () => _openExternalUrl(
+                          _kTelegramUrl,
+                          invalidMessage: t.telegramLinkInvalid,
+                          failureMessage: t.couldNotOpenTelegram,
+                        ),
+                        onOpenGithub: () => _openExternalUrl(
+                          _kProjectGithubUrl,
+                          invalidMessage: t.githubLinkInvalid,
+                          failureMessage: t.couldNotOpenGithub,
+                        ),
+                        routingLocked:
+                            profilesState.loading ||
+                            tunnelState.busy ||
+                            tunnelState.stopRequested ||
+                            tunnelState.tunnelUp ||
+                            tunnelState.awaitingTunnel,
+                        colorScheme: Theme.of(context).colorScheme,
+                        textTheme: Theme.of(context).textTheme,
+                      ),
+                    },
+                  ),
                 ),
               ),
             ),
           ),
-          bottomNavigationBar: NavigationBar(
-            selectedIndex: navState.index,
-            onDestinationSelected: (index) {
-              if (index != navState.index) {
-                FocusManager.instance.primaryFocus?.unfocus();
-              }
-              context.read<HomeNavBloc>().add(HomeNavChanged(index));
-              if (index == 1) _scheduleScrollLogsToEnd();
-            },
-            backgroundColor: Theme.of(context).colorScheme.surface,
-            surfaceTintColor: Colors.transparent,
-            indicatorColor: Theme.of(context).colorScheme.secondaryContainer,
-            height: navBarHeight,
-            labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
-            animationDuration: disableAnimations
-                ? Duration.zero
-                : const Duration(milliseconds: 360),
-            destinations: [
-              NavigationDestination(
-                icon: const Icon(Icons.vpn_key_outlined),
-                selectedIcon: const Icon(Icons.vpn_key),
-                label: t.vpn,
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.article_outlined),
-                selectedIcon: const Icon(Icons.article),
-                label: t.logs,
-              ),
-              NavigationDestination(
-                icon: const Icon(Icons.settings_outlined),
-                selectedIcon: const Icon(Icons.settings),
-                label: t.settings,
-              ),
-            ],
+          bottomNavigationBar: DecoratedBox(
+            position: DecorationPosition.foreground,
+            decoration: BoxDecoration(
+              border: highContrast
+                  ? Border(
+                      top: BorderSide(
+                        color: Theme.of(context).colorScheme.outline,
+                        width: 1,
+                      ),
+                    )
+                  : null,
+            ),
+            child: NavigationBar(
+              selectedIndex: navState.index,
+              onDestinationSelected: (index) {
+                if (index != navState.index) {
+                  FocusManager.instance.primaryFocus?.unfocus();
+                }
+                context.read<HomeNavBloc>().add(HomeNavChanged(index));
+              },
+              height: navBarHeight,
+              animationDuration: disableAnimations
+                  ? Duration.zero
+                  : const Duration(milliseconds: 300),
+              destinations: [
+                NavigationDestination(
+                  icon: const Icon(Icons.vpn_key_outlined),
+                  selectedIcon: const Icon(Icons.vpn_key),
+                  label: t.vpn,
+                  tooltip: '',
+                ),
+                NavigationDestination(
+                  icon: const Icon(Icons.article_outlined),
+                  selectedIcon: const Icon(Icons.article),
+                  label: t.logs,
+                  tooltip: '',
+                ),
+                NavigationDestination(
+                  icon: const Icon(Icons.settings_outlined),
+                  selectedIcon: const Icon(Icons.settings),
+                  label: t.settings,
+                  tooltip: '',
+                ),
+              ],
+            ),
           ),
         ),
       ),
     );
   }
+}
+
+/// Horizontal slide transition for top-level home tabs that keeps exiting
+/// tabs non-interactive while ensuring incoming tabs stay clickable from frame 0.
+@visibleForTesting
+Widget buildHomeTabTransition({
+  required Widget child,
+  required Animation<double> animation,
+  required int activeIndex,
+  required double slideDirection,
+  required bool disableAnimations,
+}) {
+  if (disableAnimations) return child;
+  final isIncoming =
+      child.key == ValueKey<int>(activeIndex) &&
+      animation.status != AnimationStatus.reverse;
+  final beginOffset = Offset(isIncoming ? slideDirection : -slideDirection, 0);
+  final slide = SlideTransition(
+    position: Tween<Offset>(
+      begin: beginOffset,
+      end: Offset.zero,
+    ).animate(animation),
+    child: child,
+  );
+  if (isIncoming) return slide;
+  return IgnorePointer(child: ExcludeSemantics(child: slide));
 }

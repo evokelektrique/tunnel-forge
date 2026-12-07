@@ -110,13 +110,15 @@ class _LogsPanelState extends State<LogsPanel> {
     Widget logList({double? height, double? width}) {
       Widget list = ListView.builder(
         controller: widget.scrollController,
+        reverse: true,
         padding: EdgeInsets.fromLTRB(8, 6, 8, widget.stickToBottom ? 10 : 64),
         itemCount: logs.length,
         addAutomaticKeepAlives: false,
-        scrollCacheExtent: const ScrollCacheExtent.pixels(900),
+        scrollCacheExtent: const ScrollCacheExtent.pixels(300),
         itemBuilder: (context, i) {
-          final entry = logs[i];
-          final stripe = i.isEven
+          final entryIndex = logs.length - 1 - i;
+          final entry = logs[entryIndex];
+          final stripe = entryIndex.isEven
               ? cs.surfaceContainerHighest.withValues(alpha: 0.18)
               : null;
           final levelStyle = mono?.copyWith(
