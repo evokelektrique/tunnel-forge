@@ -12,6 +12,7 @@ import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.d
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 void main() {
   Finder settingsScrollView() => find.byWidgetPredicate(
@@ -28,6 +29,8 @@ void main() {
     required ProxySettings proxySettings,
     ConnectivityCheckSettings connectivityCheckSettings =
         const ConnectivityCheckSettings(),
+    Locale locale = const Locale('en'),
+    bool disableAnimations = false,
     bool updaterEnabled = true,
     bool autoUpdateCheckEnabled = false,
     bool updateCheckConsentGranted = true,
@@ -39,9 +42,19 @@ void main() {
   }) {
     final theme = ThemeData.light();
     return MaterialApp(
+      locale: locale,
+      supportedLocales: AppLocalizations.supportedLocales,
+      localizationsDelegates: AppL10n.localizationsDelegates,
+      builder: (context, child) {
+        final media = MediaQuery.of(context);
+        return MediaQuery(
+          data: media.copyWith(disableAnimations: disableAnimations),
+          child: child!,
+        );
+      },
       home: Scaffold(
         body: SettingsPanel(
-          selectedLocale: const Locale('en'),
+          selectedLocale: locale,
           onLocaleChanged: (_) {},
           themeMode: ThemeMode.light,
           onThemeModeChanged: (_) {},
@@ -430,7 +443,7 @@ void main() {
   );
 
   testWidgets(
-    'defaults to General tab, renders flat options without group cards, and switches tabs by tap or content swipe only',
+    'defaults to General tab, renders flat options without group cards, and switches tabs by tap, TabBar slide, or content swipe',
     (tester) async {
       await tester.pumpWidget(buildPanel(proxySettings: const ProxySettings()));
 
@@ -442,15 +455,6 @@ void main() {
         find.byKey(const Key('settings_update_check_button')),
         findsNothing,
       );
-
-      // Swiping horizontally on the top TabBar itself does not switch tabs.
-      await tester.fling(
-        find.byKey(const Key('settings_tab_bar')),
-        const Offset(-300, 0),
-        1000,
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
 
       // Swiping horizontally on the content area switches General -> Connection -> About.
       await tester.fling(
@@ -485,6 +489,174 @@ void main() {
 
       await openTab(tester, const Key('settings_tab_general'));
       expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'holding and sliding across top TabBar reveals intermediate tabs in real time and lands cleanly on release',
+    (tester) async {
+      await tester.pumpWidget(buildPanel(proxySettings: const ProxySettings()));
+
+      final generalTab = find.byKey(const Key('settings_tab_general'));
+      final connectionTab = find.byKey(const Key('settings_tab_connection'));
+      final aboutTab = find.byKey(const Key('settings_tab_about'));
+      final tabBar = tester.widget<TabBar>(
+        find.byKey(const Key('settings_tab_bar')),
+      );
+      final controller = tabBar.controller!;
+
+      final generalCenter = tester.getCenter(generalTab);
+      final connectionCenter = tester.getCenter(connectionTab);
+      final aboutCenter = tester.getCenter(aboutTab);
+
+      final gesture = await tester.startGesture(generalCenter);
+      await tester.pump();
+
+      // Halfway between General and Connection: both pages visible in real time.
+      final midGeneralConnection = Offset.lerp(
+        generalCenter,
+        connectionCenter,
+        0.5,
+      )!;
+      await gesture.moveTo(midGeneralConnection);
+      await tester.pump();
+      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+      expect(controller.animation!.value, closeTo(0.5, 0.05));
+
+      // Slide onto Connection, then continue to About without lifting.
+      await gesture.moveTo(connectionCenter);
+      await tester.pump();
+      expect(controller.animation!.value, closeTo(1.0, 0.05));
+
+      final midConnectionAbout = Offset.lerp(
+        connectionCenter,
+        aboutCenter,
+        0.5,
+      )!;
+      await gesture.moveTo(midConnectionAbout);
+      await tester.pump();
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
+      expect(controller.animation!.value, closeTo(1.5, 0.05));
+
+      await gesture.moveTo(aboutCenter);
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(controller.index, 2);
+      expect(controller.offset, 0.0);
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('proxy_http_port_field')), findsNothing);
+
+      // Slide back from About to General in one continuous drag.
+      final backGesture = await tester.startGesture(aboutCenter);
+      await tester.pump();
+      await backGesture.moveTo(connectionCenter);
+      await tester.pump();
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+      await backGesture.moveTo(generalCenter);
+      await tester.pump();
+      await backGesture.up();
+      await tester.pumpAndSettle();
+
+      expect(controller.index, 0);
+      expect(controller.offset, 0.0);
+      expect(find.byKey(const Key('settings_language_tile')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'TabBar slide supports starting on an unselected tab and snaps back cleanly on same-tab release',
+    (tester) async {
+      await tester.pumpWidget(buildPanel(proxySettings: const ProxySettings()));
+
+      final generalCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_general')),
+      );
+      final connectionCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_connection')),
+      );
+      final aboutCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_about')),
+      );
+      final controller = tester
+          .widget<TabBar>(find.byKey(const Key('settings_tab_bar')))
+          .controller!;
+
+      // While on General, start dragging on About and slide left to Connection.
+      final dragFromUnselected = await tester.startGesture(aboutCenter);
+      await tester.pump();
+      await dragFromUnselected.moveTo(connectionCenter);
+      await tester.pump();
+      await dragFromUnselected.up();
+      await tester.pumpAndSettle();
+
+      expect(controller.index, 1);
+      expect(controller.offset, 0.0);
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+
+      // Drag partially toward General (not past midpoint), then release over Connection.
+      final partialDrag = await tester.startGesture(connectionCenter);
+      await tester.pump();
+      await partialDrag.moveTo(
+        Offset.lerp(connectionCenter, generalCenter, 0.3)!,
+      );
+      await tester.pump();
+      expect(controller.offset, closeTo(-0.3, 0.05));
+      await partialDrag.up();
+      await tester.pumpAndSettle();
+
+      expect(controller.index, 1);
+      expect(controller.offset, 0.0);
+      expect(find.byKey(const Key('proxy_http_port_field')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'TabBar slide respects RTL directionality and reduced-motion jump',
+    (tester) async {
+      await tester.pumpWidget(
+        buildPanel(
+          proxySettings: const ProxySettings(),
+          locale: const Locale('fa'),
+          disableAnimations: true,
+        ),
+      );
+
+      final generalCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_general')),
+      );
+      final aboutCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_about')),
+      );
+      // In RTL, General sits on the right and About sits on the left.
+      expect(generalCenter.dx, greaterThan(aboutCenter.dx));
+
+      final controller = tester
+          .widget<TabBar>(find.byKey(const Key('settings_tab_bar')))
+          .controller!;
+
+      final gesture = await tester.startGesture(generalCenter);
+      await tester.pump();
+      await gesture.moveTo(Offset.lerp(generalCenter, aboutCenter, 0.92)!);
+      await tester.pump();
+      await gesture.up();
+      await tester.pump();
+
+      expect(controller.index, 2);
+      expect(controller.offset, 0.0);
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
     },
   );
 
@@ -548,6 +720,33 @@ void main() {
       );
       expect(emitted, hasLength(1));
       expect(emitted.last.url, 'https://example.com/probe');
+
+      // Sliding on the top TabBar while a text field is focused also unfocuses and commits.
+      await openTab(tester, const Key('settings_tab_connection'));
+      await tester.tap(urlField);
+      await tester.pump();
+      await tester.enterText(urlField, 'https://example.com/slide');
+      await tester.pump();
+
+      final connectionCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_connection')),
+      );
+      final aboutCenter = tester.getCenter(
+        find.byKey(const Key('settings_tab_about')),
+      );
+      final gesture = await tester.startGesture(connectionCenter);
+      await tester.pump();
+      await gesture.moveTo(aboutCenter);
+      await tester.pump();
+      await gesture.up();
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byKey(const Key('settings_about_telegram_tile')),
+        findsOneWidget,
+      );
+      expect(emitted, hasLength(2));
+      expect(emitted.last.url, 'https://example.com/slide');
     },
   );
 

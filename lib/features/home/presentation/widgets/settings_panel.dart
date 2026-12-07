@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
@@ -124,10 +125,19 @@ class _SettingsPanelState extends State<SettingsPanel>
     20,
   );
 
+  static const int _kTabCount = 3;
   static const Duration _kPortCheckDebounce = Duration(milliseconds: 500);
   static const Duration _kPortCheckTimeout = Duration(seconds: 3);
+  static const Duration _kTabBarSettleDuration = Duration(milliseconds: 200);
 
   late final TabController _tabController;
+  late final PageController _pageController;
+  int _currentTabIndex = 0;
+  bool _isTabBarDragging = false;
+  double? _lastTabBarDragPage;
+  int _tabBarSettleGeneration = 0;
+  int _warpUnderwayCount = 0;
+  int _scrollUnderwayCount = 0;
   late final _ProxyPortSlot _httpPortSlot;
   late final _ProxyPortSlot _socksPortSlot;
   late final TextEditingController _proxyAuthUsernameController;
@@ -153,7 +163,10 @@ class _SettingsPanelState extends State<SettingsPanel>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _tabController = TabController(length: _kTabCount, vsync: this);
+    _tabController.animation!.addListener(_handleTabControllerAnimationTick);
+    _pageController = PageController(initialPage: _tabController.index);
+    _currentTabIndex = _tabController.index;
     _httpPortSlot = _ProxyPortSlot(
       initialPort: widget.proxySettings.httpPort,
       onBlur: () => _handlePortFieldBlur(_httpPortSlot),
@@ -312,7 +325,9 @@ class _SettingsPanelState extends State<SettingsPanel>
     for (final node in _textInputFocusNodes) {
       node.removeListener(_handleAnyTextInputFocusChanged);
     }
+    _tabController.animation?.removeListener(_handleTabControllerAnimationTick);
     _tabController.dispose();
+    _pageController.dispose();
     _proxyAuthUsernameFocusNode.dispose();
     _proxyAuthPasswordFocusNode.dispose();
     _connectivityUrlFocusNode
@@ -342,6 +357,242 @@ class _SettingsPanelState extends State<SettingsPanel>
     final focused = _textInputFocusNodes.any((node) => node.hasFocus);
     if (focused == _anyTextInputFocused || !mounted) return;
     setState(() => _anyTextInputFocused = focused);
+  }
+
+  double _tabBarDragPageForDx(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    if (barWidth <= 0) return _tabController.index.toDouble();
+    final directedDx = isRtl ? (barWidth - localDx) : localDx;
+    final tabWidth = barWidth / _kTabCount;
+    return clampDouble((directedDx / tabWidth) - 0.5, 0.0, _kTabCount - 1.0);
+  }
+
+  void _handleTabBarDragStart(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _tabBarSettleGeneration += 1;
+    _isTabBarDragging = true;
+    // Cancel any in-flight tap animation so direct drag takes over cleanly.
+    if (_tabController.indexIsChanging) {
+      final current = _tabController.index;
+      _tabController.index = current == 0 ? 1 : 0;
+      _tabController.index = current;
+    }
+    _applyTabBarDragPage(
+      _tabBarDragPageForDx(localDx, barWidth: barWidth, isRtl: isRtl),
+    );
+  }
+
+  void _handleTabBarDragUpdate(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    if (!_isTabBarDragging) return;
+    _applyTabBarDragPage(
+      _tabBarDragPageForDx(localDx, barWidth: barWidth, isRtl: isRtl),
+    );
+  }
+
+  void _applyTabBarDragPage(double targetPage) {
+    _lastTabBarDragPage = targetPage;
+    if (_pageController.hasClients &&
+        _pageController.position.hasViewportDimension) {
+      final position = _pageController.position;
+      final targetPixels = clampDouble(
+        targetPage * position.viewportDimension,
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      _warpUnderwayCount += 1;
+      try {
+        _pageController.jumpTo(targetPixels);
+      } finally {
+        _warpUnderwayCount -= 1;
+      }
+    }
+    _syncControllerToPage(targetPage);
+  }
+
+  void _syncControllerToPage(double page) {
+    if (_tabController.indexIsChanging) return;
+    if ((page - _tabController.index).abs() > 1.0) {
+      _tabController.index = page.round().clamp(0, _kTabCount - 1);
+      _currentTabIndex = _tabController.index;
+    }
+    _tabController.offset = clampDouble(page - _tabController.index, -1.0, 1.0);
+  }
+
+  void _finishTabBarDrag() {
+    if (!_isTabBarDragging) return;
+    _isTabBarDragging = false;
+    final currentPage =
+        (_pageController.hasClients &&
+            _pageController.position.hasViewportDimension &&
+            _pageController.page != null)
+        ? _pageController.page!
+        : (_lastTabBarDragPage ?? _tabController.index.toDouble());
+    _lastTabBarDragPage = null;
+
+    final targetIndex = currentPage.round().clamp(0, _kTabCount - 1);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    if (disableAnimations || (currentPage - targetIndex).abs() <= 0.001) {
+      if (_pageController.hasClients) {
+        _jumpToPage(targetIndex);
+      }
+      _syncSettledTabIndex(targetIndex);
+      return;
+    }
+
+    final generation = ++_tabBarSettleGeneration;
+    if (!_tabController.indexIsChanging &&
+        (targetIndex - _tabController.index).abs() > 1) {
+      _tabController.index = targetIndex;
+      _currentTabIndex = targetIndex;
+    }
+    unawaited(
+      _pageController
+          .animateToPage(
+            targetIndex,
+            duration: _kTabBarSettleDuration,
+            curve: Curves.easeOutCubic,
+          )
+          .whenComplete(() {
+            if (!mounted ||
+                _isTabBarDragging ||
+                generation != _tabBarSettleGeneration) {
+              return;
+            }
+            _syncSettledTabIndex(targetIndex);
+          }),
+    );
+  }
+
+  void _syncSettledTabIndex(int targetIndex) {
+    if (!_tabController.indexIsChanging) {
+      if (_tabController.index != targetIndex) {
+        _tabController.index = targetIndex;
+      } else if (_tabController.offset != 0.0) {
+        _tabController.offset = 0.0;
+      }
+    }
+    _currentTabIndex = targetIndex;
+  }
+
+  void _handleTabControllerAnimationTick() {
+    if (_isTabBarDragging &&
+        !_tabController.indexIsChanging &&
+        _lastTabBarDragPage != null) {
+      _syncControllerToPage(_lastTabBarDragPage!);
+      return;
+    }
+    if (_isTabBarDragging ||
+        _scrollUnderwayCount > 0 ||
+        !_tabController.indexIsChanging) {
+      return;
+    }
+    if (_tabController.index != _currentTabIndex) {
+      _currentTabIndex = _tabController.index;
+      _warpToCurrentIndex();
+    }
+  }
+
+  void _jumpToPage(int page) {
+    _warpUnderwayCount += 1;
+    try {
+      _pageController.jumpToPage(page);
+    } finally {
+      _warpUnderwayCount -= 1;
+    }
+  }
+
+  Future<void> _animateToPage(
+    int page, {
+    required Duration duration,
+    required Curve curve,
+  }) async {
+    _warpUnderwayCount += 1;
+    try {
+      await _pageController.animateToPage(
+        page,
+        duration: duration,
+        curve: curve,
+      );
+    } finally {
+      _warpUnderwayCount -= 1;
+    }
+  }
+
+  void _warpToCurrentIndex() {
+    if (!mounted ||
+        !_pageController.hasClients ||
+        _pageController.page == _currentTabIndex.toDouble()) {
+      return;
+    }
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final duration = disableAnimations
+        ? Duration.zero
+        : _tabController.animationDuration;
+    if (duration == Duration.zero) {
+      _jumpToPage(_currentTabIndex);
+    } else {
+      unawaited(
+        _animateToPage(
+          _currentTabIndex,
+          duration: duration,
+          curve: Curves.ease,
+        ),
+      );
+    }
+  }
+
+  bool _handlePageScrollNotification(ScrollNotification notification) {
+    if (_isTabBarDragging ||
+        _warpUnderwayCount > 0 ||
+        _scrollUnderwayCount > 0) {
+      return false;
+    }
+    if (notification.depth != 0 || !_pageController.hasClients) {
+      return false;
+    }
+    final page = _pageController.page;
+    if (page == null) return false;
+
+    _scrollUnderwayCount += 1;
+    try {
+      if (notification is ScrollUpdateNotification &&
+          !_tabController.indexIsChanging) {
+        if ((page - _tabController.index).abs() > 1.0) {
+          _tabController.index = page.round().clamp(0, _kTabCount - 1);
+          _currentTabIndex = _tabController.index;
+        }
+        _tabController.offset = clampDouble(
+          page - _tabController.index,
+          -1.0,
+          1.0,
+        );
+      } else if (notification is ScrollEndNotification) {
+        final settledIndex = page.round().clamp(0, _kTabCount - 1);
+        _tabController.index = settledIndex;
+        _currentTabIndex = settledIndex;
+        if (!_tabController.indexIsChanging) {
+          _tabController.offset = clampDouble(
+            page - _tabController.index,
+            -1.0,
+            1.0,
+          );
+        }
+      }
+    } finally {
+      _scrollUnderwayCount -= 1;
+    }
+    return false;
   }
 
   @override
@@ -389,54 +640,92 @@ class _SettingsPanelState extends State<SettingsPanel>
 
     return Column(
       children: [
-        TabBar(
-          key: const Key('settings_tab_bar'),
-          controller: _tabController,
-          onTap: (_) => FocusManager.instance.primaryFocus?.unfocus(),
-          tabs: [
-            Tab(
-              key: const Key('settings_tab_general'),
-              icon: const Icon(Icons.tune_outlined),
-              text: t.general,
-            ),
-            Tab(
-              key: const Key('settings_tab_connection'),
-              icon: const Icon(Icons.settings_ethernet_rounded),
-              text: t.connection,
-            ),
-            Tab(
-              key: const Key('settings_tab_about'),
-              icon: const Icon(Icons.info_outline),
-              text: t.about,
-            ),
-          ],
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final barWidth = constraints.maxWidth;
+            final isRtl = Directionality.of(context) == TextDirection.rtl;
+            return GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              excludeFromSemantics: true,
+              onHorizontalDragStart: (details) => _handleTabBarDragStart(
+                details.localPosition.dx,
+                barWidth: barWidth,
+                isRtl: isRtl,
+              ),
+              onHorizontalDragUpdate: (details) => _handleTabBarDragUpdate(
+                details.localPosition.dx,
+                barWidth: barWidth,
+                isRtl: isRtl,
+              ),
+              onHorizontalDragEnd: (_) => _finishTabBarDrag(),
+              onHorizontalDragCancel: _finishTabBarDrag,
+              child: TabBar(
+                key: const Key('settings_tab_bar'),
+                controller: _tabController,
+                onTap: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+                tabs: [
+                  Tab(
+                    key: const Key('settings_tab_general'),
+                    icon: const Icon(Icons.tune_outlined),
+                    text: t.general,
+                  ),
+                  Tab(
+                    key: const Key('settings_tab_connection'),
+                    icon: const Icon(Icons.settings_ethernet_rounded),
+                    text: t.connection,
+                  ),
+                  Tab(
+                    key: const Key('settings_tab_about'),
+                    icon: const Icon(Icons.info_outline),
+                    text: t.about,
+                  ),
+                ],
+              ),
+            );
+          },
         ),
         Expanded(
-          child: TabBarView(
-            key: const Key('settings_tab_view'),
-            controller: _tabController,
-            // Lock horizontal tab swipes while any text field is focused or selecting text.
-            physics: _anyTextInputFocused
-                ? const NeverScrollableScrollPhysics()
-                : null,
-            children: [
-              _KeepAliveTabPage(child: _buildGeneralTab(t, languageSummary)),
-              _KeepAliveTabPage(
-                child: _buildConnectionTab(
-                  t,
-                  proxyMode: proxyMode,
-                  splitTunnelSettings: splitTunnelSettings,
-                  isInclusive: isInclusive,
-                  activePackagesEmpty: activePackagesEmpty,
-                  splitTunnelSubtitle: splitTunnelSubtitle,
-                  proxyDisplayHosts: proxyDisplayHosts,
-                  proxyHttpPort: proxyHttpPort,
-                  proxySocksPort: proxySocksPort,
-                  proxyEndpointStatus: proxyEndpointStatus,
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _handlePageScrollNotification,
+            child: PageView(
+              key: const Key('settings_tab_view'),
+              controller: _pageController,
+              // Lock horizontal tab swipes while any text field is focused or selecting text.
+              physics: _anyTextInputFocused
+                  ? const NeverScrollableScrollPhysics()
+                  : const PageScrollPhysics().applyTo(
+                      const ClampingScrollPhysics(),
+                    ),
+              children: [
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(
+                    child: _buildGeneralTab(t, languageSummary),
+                  ),
                 ),
-              ),
-              _KeepAliveTabPage(child: _buildAboutTab(t)),
-            ],
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(
+                    child: _buildConnectionTab(
+                      t,
+                      proxyMode: proxyMode,
+                      splitTunnelSettings: splitTunnelSettings,
+                      isInclusive: isInclusive,
+                      activePackagesEmpty: activePackagesEmpty,
+                      splitTunnelSubtitle: splitTunnelSubtitle,
+                      proxyDisplayHosts: proxyDisplayHosts,
+                      proxyHttpPort: proxyHttpPort,
+                      proxySocksPort: proxySocksPort,
+                      proxyEndpointStatus: proxyEndpointStatus,
+                    ),
+                  ),
+                ),
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(child: _buildAboutTab(t)),
+                ),
+              ],
+            ),
           ),
         ),
       ],
