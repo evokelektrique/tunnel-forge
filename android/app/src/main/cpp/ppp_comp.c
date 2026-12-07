@@ -257,9 +257,11 @@ int ppp_comp_mppc_compress_body(ppp_comp_state_t *s, const uint8_t *plain, size_
   *ccount_out = ccount;
 
   if (expanded) {
+    /* RFC 2118 §3 Data Expansion: flush TX history and set FLUSHED on the next outgoing packet. */
     mppc_reset_tx(m);
+    s->tx_reset_pending = 1;
     memcpy(out, plain, plain_len);
-    *flags_out = PPP_COMP_HDR_FLAG_FLUSHED;
+    *flags_out = (uint8_t)(flags & PPP_COMP_HDR_FLAG_FLUSHED);
     return (int)plain_len;
   }
 
@@ -304,15 +306,11 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
     }
   }
 
-  /* Raw bytes still fill the receive history for subsequent back-references. */
+  /* Uncompressed expansion frames bypass history insertion; sender flushes on the next packet. */
   if (!compressed) {
     if (in_len > cap)
       return PPP_COMP_ERR;
     memcpy(out, in, in_len);
-    for (size_t k = 0u; k < in_len; k++) {
-      m->rx_hist[m->rx_pos & (MPPC_HIST_SIZE - 1u)] = in[k];
-      m->rx_pos = (uint16_t)((m->rx_pos + 1u) & (MPPC_HIST_SIZE - 1u));
-    }
     s->rx_seq = (uint16_t)((pkt_ccount + 1u) & MPPC_CCOUNT_MASK);
     m->rx_packets_seen = 1;
     *out_len = in_len;

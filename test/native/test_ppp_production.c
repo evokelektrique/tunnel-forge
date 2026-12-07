@@ -622,6 +622,80 @@ static void test_ppp_policies_and_dataplane(void) {
     assert(mock_off.tx[2][4] == 4u && util_read_be16(mock_off.tx[2] + 2u) == PROTO_CCP);  /* CCP Reject Deflate */
     ppp_session_clear_secrets(&sess);
   }
+
+  /* 6. Standalone MPPC over L2TP/RRAS (allow_mppe=0, sw_comp=auto): proposes RFC 2118 0x00000001 only. */
+  {
+    static const uint8_t rras_ccp_cr[] = {0xff, 0x03, 0x80, 0xfd, 1, 1, 0, 10, 18, 6, 0x00, 0x00, 0x00, 0x01};
+    static const uint8_t rras_ccp_rej[] = {0xff, 0x03, 0x80, 0xfd, 4, 1, 0, 11, 26, 4, 0x78, 0, 21, 3, 0x2f};
+    static const uint8_t rras_ccp_ack[] = {0xff, 0x03, 0x80, 0xfd, 2, 2, 0, 10, 18, 6, 0x00, 0x00, 0x00, 0x01};
+    static const uint8_t rras_ipcp_cr[] = {0xff, 0x03, 0x80, 0x21, 1, 5, 0, 10, 3, 6, 192, 168, 0, 201};
+    static const uint8_t rras_ipcp_rej[] = {0xff, 0x03, 0x80, 0x21, 4, 1, 0, 10, 2, 6, 0x00, 0x2d, 15, 1};
+    static const uint8_t rras_ipcp_ack[] = {0xff, 0x03, 0x80, 0x21, 2, 2, 0, 10, 3, 6, 192, 168, 0, 207};
+    dp_mock_t mock_rras = {
+        .frames = {rras_ccp_cr, rras_ipcp_cr, rras_ccp_rej, rras_ipcp_rej, rras_ccp_ack, rras_ipcp_ack},
+        .lens = {sizeof(rras_ccp_cr), sizeof(rras_ipcp_cr), sizeof(rras_ccp_rej), sizeof(rras_ipcp_rej),
+                 sizeof(rras_ccp_ack), sizeof(rras_ipcp_ack)},
+        .count = 6};
+    ppp_transport_t t = {.ctx = &mock_rras,
+                         .send_frame = dp_mock_send,
+                         .recv_frame = dp_mock_recv,
+                         .enable_mppe = 0,
+                         .sw_compression_mode = TUNNEL_PPP_POLICY_AUTO,
+                         .disable_ipv6 = 1};
+    ppp_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.link_mtu = 1450u;
+    sess.peer_mru = 1400u;
+    assert(ppp_ipcp_negotiate_transport(&t, &sess) == 0);
+    assert(sess.ccp_algo == PPP_COMP_ALGO_MPPC && sess.ccp_rx_algo == PPP_COMP_ALGO_MPPC);
+    assert(sess.comp.stateful == 1 && sess.comp_rx_separate == 0);
+    /* Verify client's retried CCP CR id=2 proposed exactly 0x00000001 (no stateless bit). */
+    int found_cr2 = 0;
+    for (size_t k = 0u; k < mock_rras.tx_count; k++) {
+      if (mock_rras.tx_lens[k] == 14u && util_read_be16(mock_rras.tx[k] + 2u) == PROTO_CCP &&
+          mock_rras.tx[k][4] == 1u && mock_rras.tx[k][5] == 2u) {
+        assert(util_read_be32(mock_rras.tx[k] + 10u) == MPPE_BIT_MPPC);
+        found_cr2 = 1;
+      }
+    }
+    assert(found_cr2 == 1);
+
+    /* Round-trip an incompressible IPv4 packet followed by a compressible one through stateful MPPC. */
+    ppp_session_t peer_sess;
+    memset(&peer_sess, 0, sizeof(peer_sess));
+    peer_sess.have_ipv4 = 1;
+    assert(ppp_comp_init(&peer_sess.comp, PPP_COMP_ALGO_MPPC, 1, 0u) == 0);
+    peer_sess.ccp_algo = PPP_COMP_ALGO_MPPC;
+    peer_sess.ccp_rx_algo = PPP_COMP_ALGO_MPPC;
+
+    audit_ep_ctx_t ep_ctx = {0};
+    packet_endpoint_t ep = {.ctx = &ep_ctx, .write_packet = audit_ep_write, .name = "audit"};
+    uint8_t ip_rand[80];
+    size_t ip_rand_len = make_test_tcp_ipv4(ip_rand, 1u, 0x13579bdfu, 40u);
+    uint32_t rng = 0x2468ace1u;
+    for (size_t i = 40u; i < ip_rand_len; i++) {
+      rng ^= rng << 13u;
+      rng ^= rng >> 17u;
+      rng ^= rng << 5u;
+      ip_rand[i] = (uint8_t)(rng & 0xffu);
+    }
+    mock_rras.tx_count = 0u;
+    assert(ppp_encapsulate_and_send_over_transport(&t, &sess, ip_rand, ip_rand_len) == 0);
+    assert(mock_rras.tx_count == 1u);
+    assert(ppp_dispatch_ppp_frame_over_transport(NULL, &peer_sess, mock_rras.tx[0], mock_rras.tx_lens[0], &ep) == 0);
+    assert(ep_ctx.write_count == 1u && ep_ctx.last_len == ip_rand_len);
+
+    uint8_t ip_comp[240];
+    size_t ip_comp_len = make_test_tcp_ipv4(ip_comp, 2u, 0x13579c07u, 180u);
+    mock_rras.tx_count = 0u;
+    assert(ppp_encapsulate_and_send_over_transport(&t, &sess, ip_comp, ip_comp_len) == 0);
+    assert(mock_rras.tx_count == 1u);
+    assert(ppp_dispatch_ppp_frame_over_transport(NULL, &peer_sess, mock_rras.tx[0], mock_rras.tx_lens[0], &ep) == 0);
+    assert(ep_ctx.write_count == 2u && ep_ctx.last_len == ip_comp_len);
+
+    ppp_session_clear_secrets(&sess);
+    ppp_session_clear_secrets(&peer_sess);
+  }
 }
 
 int main(void) {

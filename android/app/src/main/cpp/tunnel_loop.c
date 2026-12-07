@@ -1072,6 +1072,10 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
   uint8_t vpn_dns_pending_response[65536];
   size_t vpn_dns_pending_response_len = 0u;
   time_t last_outbound_to_peer = time(NULL);
+  uint64_t tx_ip_pkts = 0u;
+  uint64_t tx_ip_err = 0u;
+  uint64_t rx_esp_ok = 0u;
+  uint64_t rx_esp_fail = 0u;
   tunnel_liveness_t liveness;
   tunnel_liveness_init(&liveness, monotonic_ms());
 
@@ -1259,6 +1263,7 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
           break;
         }
         if (encap_rc < 0) {
+          tx_ip_err++;
           int send_err = errno;
           tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "egress failed errno=%d", send_err);
           if (is_pptp ? tunnel_is_fatal_pptp_errno(send_err) : tunnel_is_fatal_socket_errno(send_err)) {
@@ -1269,6 +1274,7 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
             break;
           }
         } else {
+          tx_ip_pkts++;
           last_outbound_to_peer = time(NULL);
         }
       }
@@ -1356,6 +1362,7 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
         uint8_t plain[65536];
         size_t plain_len = sizeof(plain);
         if (esp_try_decrypt(&g_state.esp, esp_buf, (size_t)n, plain, &plain_len) == 0 && plain_len > 0) {
+          rx_esp_ok++;
           tunnel_liveness_on_inbound(&liveness, monotonic_ms());
           int dispatch_rc =
               l2tp_dispatch_incoming(g_state.ike.esp_fd, &g_state.esp, (struct sockaddr *)&g_state.ike.peer,
@@ -1381,6 +1388,7 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
             break;
           }
         } else {
+          rx_esp_fail++;
           static time_t s_last_esp_plain_warn;
           time_t now = time(NULL);
           if (now - s_last_esp_plain_warn >= 3) {
@@ -1397,8 +1405,11 @@ static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint
 
     tunnel_liveness_action_t action = tunnel_liveness_check(&liveness, monotonic_ms());
     if (action == TUNNEL_LIVENESS_SEND_PROBE) {
-      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "peer inbound silent >= 15s; sending liveness probe #%d",
-                        liveness.probes_sent);
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                        "peer inbound silent >= 15s; sending liveness probe #%d (tx_ip=%llu tx_err=%llu rx_ok=%llu "
+                        "rx_fail=%llu)",
+                        liveness.probes_sent, (unsigned long long)tx_ip_pkts, (unsigned long long)tx_ip_err,
+                        (unsigned long long)rx_esp_ok, (unsigned long long)rx_esp_fail);
       int probe_rc;
       if (is_pptp) {
         probe_rc = send_dead_peer_probes_pptp(&g_state.pptp, &pptp_transport, &g_state.ppp, liveness.next_probe_id);
