@@ -1666,6 +1666,10 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
           Semantics(
             checked: widget.multiSelect ? widget.checked : null,
             child: ListTile(
+              contentPadding: const EdgeInsetsDirectional.only(
+                start: 32,
+                end: 16,
+              ),
               selected: widget.multiSelect ? widget.checked : widget.active,
               leading: widget.multiSelect
                   ? ExcludeSemantics(
