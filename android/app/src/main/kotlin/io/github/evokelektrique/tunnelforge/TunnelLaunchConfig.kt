@@ -1,6 +1,7 @@
 package io.github.evokelektrique.tunnelforge
 
 import android.content.Intent
+import androidx.core.content.IntentCompat
 
 /** Parsed tunnel launch parameters shared by channel handlers, Quick Settings, and tunnel services. */
 internal data class TunnelLaunchConfig(
@@ -193,9 +194,9 @@ internal data class TunnelLaunchConfig(
         fun sanitizeMtu(raw: Int): Int =
             if (raw <= 0) DEFAULT_TUN_MTU else raw.coerceIn(MIN_TUN_MTU, MAX_TUN_MTU)
 
-        @Suppress("DEPRECATION")
         fun fromIntent(intent: Intent?): TunnelLaunchConfig? {
-            val raw = intent?.getSerializableExtra(EXTRA_LAUNCH_CONFIG) as? Map<*, *> ?: return null
+            if (intent == null) return null
+            val raw = IntentCompat.getSerializableExtra(intent, EXTRA_LAUNCH_CONFIG, HashMap::class.java) ?: return null
             return fromMap(raw, requireNonBlankServer = false)
         }
 
