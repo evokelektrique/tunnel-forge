@@ -161,6 +161,7 @@ class ProfileTransferEnvelope {
   static const String fileExtension = 'tfp';
   static const String mimeType = 'application/vnd.tunnelforge.profile+json';
   static const String uriScheme = 'tf';
+  static const int maxFileBytes = 256 * 1024;
   static const int maxDnsServers = 2;
   static final RegExp _malformedPercentEscapePattern = RegExp(
     r'%(?![0-9A-Fa-f]{2})',
@@ -1502,20 +1503,40 @@ class IncomingProfileTransfer {
     this.data,
     this.message,
     this.source,
+    this.items = const <IncomingProfileTransfer>[],
   });
 
   final String type;
   final String? data;
   final String? message;
   final String? source;
+  final List<IncomingProfileTransfer> items;
 
   bool get isError => type == ProfileTransferContract.typeError;
+  bool get isBatch => type == ProfileTransferContract.typeTfpBatch;
 
   static IncomingProfileTransfer? tryFromMap(Object? raw) {
     if (raw is! Map) return null;
     final map = Map<String, Object?>.from(raw);
     final type = map[ProfileTransferContract.argType];
     if (type is! String || type.isEmpty) return null;
+    if (type == ProfileTransferContract.typeTfpBatch) {
+      final rawItems = map[ProfileTransferContract.argItems];
+      if (rawItems is! List) return null;
+      final items = <IncomingProfileTransfer>[];
+      for (final entry in rawItems) {
+        final parsed = tryFromMap(entry);
+        if (parsed != null && !parsed.isBatch) {
+          items.add(parsed);
+        }
+      }
+      if (items.isEmpty) return null;
+      return IncomingProfileTransfer(
+        type: type,
+        source: map[ProfileTransferContract.argSource] as String?,
+        items: List<IncomingProfileTransfer>.unmodifiable(items),
+      );
+    }
     return IncomingProfileTransfer(
       type: type,
       data: map[ProfileTransferContract.argData] as String?,

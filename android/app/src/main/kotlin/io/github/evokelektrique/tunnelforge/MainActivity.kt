@@ -21,6 +21,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Log
 import android.view.accessibility.AccessibilityManager
@@ -58,7 +59,7 @@ class MainActivity : FlutterActivity() {
     private var quickSettingsConnectConsumerReady = false
     private var pendingQuickSettingsConnect = false
     private var freshColdLaunchPending = false
-    private val pendingProfileTransfers = mutableListOf<Map<String, String?>>()
+    private val pendingProfileTransfers = mutableListOf<Map<String, Any?>>()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val diagnosticsExecutor =
         Executors.newSingleThreadExecutor { runnable ->
@@ -1206,10 +1207,11 @@ class MainActivity : FlutterActivity() {
         when (intent.action) {
             Intent.ACTION_VIEW -> handleViewTransferIntent(intent)
             Intent.ACTION_SEND -> handleSendTransferIntent(intent)
+            Intent.ACTION_SEND_MULTIPLE -> handleSendMultipleTransferIntent(intent)
         }
     }
 
-    private fun deliverOrQueueProfileTransfer(transfer: Map<String, String?>) {
+    private fun deliverOrQueueProfileTransfer(transfer: Map<String, Any?>) {
         if (isFinishing || isDestroyed) return
         val channel = profileTransferChannel
         if (!profileTransferConsumerReady || channel == null) {
@@ -1242,13 +1244,161 @@ class MainActivity : FlutterActivity() {
         enqueueProfileFileTransfer(uri)
     }
 
-    private fun looksLikeProfileFile(intent: Intent, uri: Uri): Boolean {
-        val mime = intent.type?.lowercase().orEmpty()
-        if (mime == ProfileTransferMimeType) {
-            return true
+    private fun handleSendMultipleTransferIntent(intent: Intent) {
+        val streamUris =
+            IntentCompat.getParcelableArrayListExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                .orEmpty()
+        val rawUris = if (streamUris.isNotEmpty()) streamUris else urisFromClipData(intent)
+        val uris = ProfileImportBatchPolicy.deduplicateAndCap(rawUris)
+        if (uris.isEmpty()) return
+
+        val intentMime = intent.type
+        val completed = AtomicBoolean(false)
+        val activeStream = AtomicReference<InputStream?>(null)
+        val workerThread = AtomicReference<Thread?>(null)
+        val results = java.util.Collections.synchronizedList(mutableListOf<Map<String, String?>>())
+        val timeoutMs = minOf(
+            PROFILE_IMPORT_READ_TIMEOUT_MS * uris.size,
+            PROFILE_IMPORT_BATCH_MAX_TIMEOUT_MS,
+        )
+        val timeoutRunnable = Runnable {
+            if (completed.compareAndSet(false, true)) {
+                AppLog.e(TAG, "profile_transfer batch read timed out count=${uris.size}")
+                workerThread.get()?.interrupt()
+                closeStreamQuietlyAsync(activeStream.getAndSet(null))
+                val partial = synchronized(results) { results.toList() }
+                val timeoutError = transferError("Timed out reading the selected .tfp files", null)
+                deliverOrQueueProfileTransfer(
+                    if (partial.isEmpty()) timeoutError else transferBatchPayload(partial + timeoutError),
+                )
+            }
         }
-        val path = uri.lastPathSegment?.lowercase().orEmpty()
-        return path.endsWith(".tfp")
+        mainHandler.postAtTime(
+            timeoutRunnable,
+            PROFILE_IMPORT_CALLBACK_TOKEN,
+            SystemClock.uptimeMillis() + timeoutMs,
+        )
+
+        try {
+            profileTransferExecutor.execute {
+                workerThread.set(Thread.currentThread())
+                try {
+                    for (uri in uris) {
+                        if (completed.get()) break
+                        val item = readBatchUriTransfer(uri, intentMime, activeStream, completed)
+                        if (item != null) {
+                            synchronized(results) { results.add(item) }
+                        }
+                    }
+                } finally {
+                    closeStreamQuietly(activeStream.getAndSet(null))
+                    workerThread.set(null)
+                    Thread.interrupted()
+                }
+                val finalItems = synchronized(results) { results.toList() }
+                mainHandler.post {
+                    mainHandler.removeCallbacks(timeoutRunnable)
+                    if (completed.compareAndSet(false, true)) {
+                        when (finalItems.size) {
+                            0 -> Unit
+                            1 -> deliverOrQueueProfileTransfer(finalItems.single())
+                            else -> deliverOrQueueProfileTransfer(transferBatchPayload(finalItems))
+                        }
+                    }
+                }
+            }
+        } catch (e: RejectedExecutionException) {
+            mainHandler.removeCallbacks(timeoutRunnable)
+            if (completed.compareAndSet(false, true)) {
+                AppLog.e(TAG, "profile_transfer batch executor busy count=${uris.size}", e)
+                deliverOrQueueProfileTransfer(
+                    transferError("Too many profile imports in progress", null),
+                )
+            }
+        }
+    }
+
+    private fun readBatchUriTransfer(
+        uri: Uri,
+        intentMime: String?,
+        activeStream: AtomicReference<InputStream?>,
+        completed: AtomicBoolean,
+    ): Map<String, String?>? {
+        val fallbackSource = uri.lastPathSegment
+        val validated =
+            try {
+                ProfileImportUriValidator.validate(uri, packageName)
+            } catch (e: Exception) {
+                AppLog.e(TAG, "profile_transfer rejected uri=$uri", e)
+                return if (ProfileImportBatchPolicy.matchesProfileFile(
+                        intentMime = intentMime,
+                        profileMimeType = ProfileTransferMimeType,
+                        lastPathSegment = fallbackSource,
+                    )
+                ) {
+                    transferError("Couldn't read the selected .tfp file", fallbackSource)
+                } else {
+                    null
+                }
+            }
+
+        val displayName = queryDisplayName(validated.uri)
+        if (!ProfileImportBatchPolicy.matchesProfileFile(
+                intentMime = intentMime,
+                profileMimeType = ProfileTransferMimeType,
+                lastPathSegment = fallbackSource,
+                displayName = displayName,
+            )
+        ) {
+            return null
+        }
+
+        val source = displayName ?: fallbackSource
+        return try {
+            val data = readUtf8Text(validated, activeStream, completed)
+            transferPayload(
+                type = ProfileTransferContract.TYPE_TFP_JSON,
+                data = data,
+                source = source,
+            )
+        } catch (e: ProfileImportTooLargeException) {
+            AppLog.e(TAG, "profile_transfer oversized uri=$uri", e)
+            transferError("Selected .tfp file is too large", source)
+        } catch (e: Exception) {
+            AppLog.e(TAG, "profile_transfer read failed uri=$uri", e)
+            transferError("Couldn't read the selected .tfp file", source)
+        } finally {
+            closeStreamQuietly(activeStream.getAndSet(null))
+        }
+    }
+
+    private fun urisFromClipData(intent: Intent): List<Uri> {
+        val clip = intent.clipData ?: return emptyList()
+        return buildList(clip.itemCount) {
+            for (i in 0 until clip.itemCount) {
+                clip.getItemAt(i)?.uri?.let(::add)
+            }
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? {
+        return try {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (!cursor.moveToFirst()) return null
+                val index = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (index < 0) null else cursor.getString(index)?.takeIf { it.isNotBlank() }
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun looksLikeProfileFile(intent: Intent, uri: Uri): Boolean {
+        return ProfileImportBatchPolicy.matchesProfileFile(
+            intentMime = intent.type,
+            profileMimeType = ProfileTransferMimeType,
+            lastPathSegment = uri.lastPathSegment,
+        )
     }
 
     private fun enqueueProfileFileTransfer(uri: Uri) {
@@ -1380,6 +1530,13 @@ class MainActivity : FlutterActivity() {
         )
     }
 
+    private fun transferBatchPayload(items: List<Map<String, String?>>): Map<String, Any?> {
+        return mapOf(
+            ProfileTransferContract.ARG_TYPE to ProfileTransferContract.TYPE_TFP_BATCH,
+            ProfileTransferContract.ARG_ITEMS to items,
+        )
+    }
+
     private fun transferError(message: String, source: String?): Map<String, String?> {
         return mapOf(
             ProfileTransferContract.ARG_TYPE to ProfileTransferContract.TYPE_ERROR,
@@ -1401,6 +1558,7 @@ class MainActivity : FlutterActivity() {
         private const val ProfileTransferMimeType = "application/vnd.tunnelforge.profile+json"
         private const val MAX_PROFILE_IMPORT_BYTES = ProfileImportStreamReader.DEFAULT_MAX_BYTES
         private const val PROFILE_IMPORT_READ_TIMEOUT_MS = 5_000L
+        private const val PROFILE_IMPORT_BATCH_MAX_TIMEOUT_MS = 30_000L
         private const val PROFILE_IMPORT_MAX_CONCURRENT_READS = 4
         private val PROFILE_IMPORT_CALLBACK_TOKEN = Any()
         private const val BATTERY_RESULT_POLL_INTERVAL_MS = 150L

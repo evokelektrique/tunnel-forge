@@ -1,3 +1,4 @@
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -79,7 +80,7 @@ void main() {
       var gesture = await tester.startGesture(
         tester.getCenter(find.text('Profile p3')),
       );
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(kLongPressTimeout);
       await gesture.up();
       await tester.pumpAndSettle();
 
@@ -111,7 +112,7 @@ void main() {
       gesture = await tester.startGesture(
         tester.getCenter(find.text('Profile p3')),
       );
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(kLongPressTimeout);
       await gesture.up();
       await tester.pumpAndSettle();
       expect(find.text('1 selected'), findsOneWidget);
@@ -167,7 +168,7 @@ void main() {
   );
 
   testWidgets(
-    'continuous 1-second hold enters multi-select and drags without lifting',
+    'continuous long-press hold enters multi-select and drags without lifting',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(480, 1200));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -187,7 +188,7 @@ void main() {
       final gesture = await tester.startGesture(
         tester.getCenter(find.text('Profile p3')),
       );
-      await tester.pump(const Duration(seconds: 1));
+      await tester.pump(kLongPressTimeout);
       expect(find.text('1 selected'), findsOneWidget);
 
       const steps = 6;

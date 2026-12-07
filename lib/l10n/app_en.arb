@@ -339,7 +339,7 @@
   },
   "addProfile": "Add profile",
   "createNewProfile": "Create new profile",
-  "importFromFile": "Import from file",
+  "importFromFile": "Import from file(s)",
   "importFromClipboard": "Import from clipboard",
   "noProfilesYet": "No profiles yet. Tap + to create or import your first profile.",
   "profileActions": "Profile actions",
@@ -398,6 +398,8 @@
   "profileImportTimedOut": "Profile import timed out",
   "couldNotReadSelectedFile": "Couldn't read the selected file",
   "couldNotImportTfp": "Couldn't import .tfp file",
+  "couldNotImportTfpFiles": "Couldn't import .tfp files",
+  "selectedTfpFileTooLarge": "Selected .tfp file is too large",
   "clipboardEmpty": "Clipboard is empty",
   "clipboardInvalidProfile": "Clipboard does not contain a valid TunnelForge profile",
   "couldNotImportClipboard": "Couldn't import a profile from the clipboard",
@@ -535,6 +537,18 @@
   "importSourceClipboard": "the clipboard",
   "importSourceShareLink": "a share link",
   "importSourceTfpFile": "a .tfp file",
+  "importSourceTfpFiles": ".tfp files",
+  "importedProfilesWithFailedFiles": "{importMessage} ({failedCount, plural, =1{1 file failed} other{{failedCount} files failed}})",
+  "@importedProfilesWithFailedFiles": {
+    "placeholders": {
+      "importMessage": {
+        "type": "String"
+      },
+      "failedCount": {
+        "type": "int"
+      }
+    }
+  },
   "importedProfileNamedFromSource": "Imported profile \"{name}\" from {source}",
   "@importedProfileNamedFromSource": {
     "placeholders": {

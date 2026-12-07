@@ -10,6 +10,7 @@ import 'package:flutter/gestures.dart'
         MultiDragGestureRecognizer,
         MultiDragPointerState,
         computeHitSlop,
+        kLongPressTimeout,
         kTouchSlop;
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
@@ -347,20 +348,23 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
   }
 
   Future<void> _importTransferBatch(
-    List<IncomingProfileTransfer> transfers,
-  ) async {
+    List<IncomingProfileTransfer> transfers, {
+    ProfileBatchImportOrigin origin = ProfileBatchImportOrigin.clipboard,
+  }) async {
     final initialMessageId = _profilesBloc.state.message?.id ?? 0;
+    final timeoutSeconds = (5 + transfers.length).clamp(5, 30);
     final importResult = _profilesBloc.stream
         .firstWhere((state) {
           return !state.loading &&
               state.message != null &&
               state.message!.id > initialMessageId;
         })
-        .timeout(const Duration(seconds: 5));
+        .timeout(Duration(seconds: timeoutSeconds));
     _profilesBloc.add(
       ProfilesImportBatchRequested(
         transfers,
         selectAsLastProfile: _profilesBloc.state.selectImportedProfileWhenIdle,
+        origin: origin,
       ),
     );
     try {
@@ -378,37 +382,97 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
 
   Future<void> _importFromFile() async {
     try {
-      final file = await FilePicker.pickFile(
+      final files = await FilePicker.pickFiles(
         type: FileType.custom,
-
         allowedExtensions: const [ProfileTransferEnvelope.fileExtension],
       );
-      if (!mounted) return;
-      if (file == null) return;
+      if (!mounted || files.isEmpty) return;
 
-      final bytes = await file.readAsBytes();
-      if (!mounted) return;
-      if (bytes.isEmpty) {
-        widget.logsRepository?.logDart(
-          LogLevel.warning,
-          'profiles',
-          'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=empty_file',
-        );
-        showAppSnackBar(
-          context,
-          AppL10n.of(context).couldNotReadSelectedFile,
-          error: true,
-        );
-        return;
+      final t = AppL10n.of(context);
+      final transfers = <IncomingProfileTransfer>[];
+      for (final file in files) {
+        final knownSize = file.lengthSync();
+        if (knownSize != null &&
+            knownSize > ProfileTransferEnvelope.maxFileBytes) {
+          widget.logsRepository?.logDart(
+            LogLevel.warning,
+            'profiles',
+            'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=file_too_large',
+          );
+          transfers.add(
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeError,
+              message: t.selectedTfpFileTooLarge,
+              source: file.name,
+            ),
+          );
+          continue;
+        }
+        try {
+          final bytes = await file.readAsBytes();
+          if (!mounted) return;
+          if (bytes.isEmpty) {
+            widget.logsRepository?.logDart(
+              LogLevel.warning,
+              'profiles',
+              'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=empty_file',
+            );
+            transfers.add(
+              IncomingProfileTransfer(
+                type: ProfileTransferContract.typeError,
+                message: t.couldNotReadSelectedFile,
+                source: file.name,
+              ),
+            );
+            continue;
+          }
+          if (bytes.length > ProfileTransferEnvelope.maxFileBytes) {
+            widget.logsRepository?.logDart(
+              LogLevel.warning,
+              'profiles',
+              'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=file_too_large',
+            );
+            transfers.add(
+              IncomingProfileTransfer(
+                type: ProfileTransferContract.typeError,
+                message: t.selectedTfpFileTooLarge,
+                source: file.name,
+              ),
+            );
+            continue;
+          }
+          final contents = utf8.decode(bytes);
+          transfers.add(
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: contents,
+              source: file.name,
+            ),
+          );
+        } catch (error) {
+          widget.logsRepository?.logDart(
+            LogLevel.warning,
+            'profiles',
+            'Profile import failed origin=file file=${quoteLogValue(file.name)} reason=${error.runtimeType}',
+          );
+          transfers.add(
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeError,
+              message: t.couldNotImportTfp,
+              source: file.name,
+            ),
+          );
+        }
       }
-      final contents = utf8.decode(bytes);
-      await _importTransfer(
-        IncomingProfileTransfer(
-          type: ProfileTransferContract.typeTfpJson,
-          data: contents,
-          source: file.name,
-        ),
-      );
+      if (!mounted || transfers.isEmpty) return;
+      if (transfers.length == 1) {
+        await _importTransfer(transfers.single);
+      } else {
+        await _importTransferBatch(
+          transfers,
+          origin: ProfileBatchImportOrigin.tfpFiles,
+        );
+      }
     } catch (error) {
       widget.logsRepository?.logDart(
         LogLevel.warning,
@@ -1471,7 +1535,7 @@ class _HoldToSelectTile extends StatefulWidget {
     this.trailing,
   });
 
-  static const Duration holdDuration = Duration(seconds: 1);
+  static const Duration holdDuration = kLongPressTimeout;
 
   final int index;
   final bool canReorder;
@@ -1490,24 +1554,13 @@ class _HoldToSelectTile extends StatefulWidget {
   State<_HoldToSelectTile> createState() => _HoldToSelectTileState();
 }
 
-class _HoldToSelectTileState extends State<_HoldToSelectTile>
-    with SingleTickerProviderStateMixin {
-  late final AnimationController _holdController;
+class _HoldToSelectTileState extends State<_HoldToSelectTile> {
   Timer? _holdTimer;
   int? _activePointer;
   Offset? _downPosition;
   bool _usingRecognizer = false;
   final Set<int> _ignoredPointers = <int>{};
   bool _suppressNextTap = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _holdController = AnimationController(
-      vsync: this,
-      duration: _HoldToSelectTile.holdDuration,
-    );
-  }
 
   @override
   void didUpdateWidget(covariant _HoldToSelectTile oldWidget) {
@@ -1522,7 +1575,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
   @override
   void dispose() {
     _holdTimer?.cancel();
-    _holdController.dispose();
     super.dispose();
   }
 
@@ -1532,7 +1584,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
     _activePointer = null;
     _downPosition = null;
     _suppressNextTap = true;
-    _holdController.reset();
     unawaited(HapticFeedback.mediumImpact());
     widget.onHoldTriggered();
   }
@@ -1542,7 +1593,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
     _activePointer = null;
     _downPosition = null;
     _usingRecognizer = false;
-    _holdController.reset();
     unawaited(HapticFeedback.mediumImpact());
     widget.onHoldTriggered();
   }
@@ -1558,9 +1608,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
     _activePointer = null;
     _downPosition = null;
     _usingRecognizer = false;
-    if (_holdController.isAnimating || _holdController.value > 0) {
-      _holdController.reset();
-    }
   }
 
   void _handleTrailingPointerDown(PointerDownEvent event) {
@@ -1579,7 +1626,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
     _holdTimer?.cancel();
     if (reorderableList != null) {
       _usingRecognizer = true;
-      _holdController.forward(from: 0);
       reorderableList.startItemDragReorder(
         index: widget.index,
         event: event,
@@ -1594,7 +1640,6 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
     }
     _usingRecognizer = false;
     _holdTimer = Timer(_HoldToSelectTile.holdDuration, _completeHold);
-    _holdController.forward(from: 0);
   }
 
   void _handlePointerMove(PointerMoveEvent event) {
@@ -1643,98 +1688,70 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile>
       onPointerMove: _handlePointerMove,
       onPointerUp: _handlePointerEnd,
       onPointerCancel: _handlePointerEnd,
-      child: Stack(
-        children: [
-          Positioned.fill(
-            child: IgnorePointer(
-              child: AnimatedBuilder(
-                animation: _holdController,
-                builder: (context, _) {
-                  final progress = _holdController.value;
-                  if (progress <= 0) return const SizedBox.shrink();
-                  return FractionallySizedBox(
-                    alignment: AlignmentDirectional.centerStart,
-                    widthFactor: progress,
-                    child: ColoredBox(
-                      color: cs.primary.withValues(alpha: 0.14),
-                    ),
-                  );
-                },
-              ),
-            ),
-          ),
-          Semantics(
-            checked: widget.multiSelect ? widget.checked : null,
-            child: ListTile(
-              contentPadding: const EdgeInsetsDirectional.only(
-                start: 32,
-                end: 16,
-              ),
-              selected: widget.multiSelect ? widget.checked : widget.active,
-              leading: widget.multiSelect
-                  ? ExcludeSemantics(
-                      child: Checkbox(
-                        value: widget.checked,
-                        onChanged: widget.enabled ? (_) => _handleTap() : null,
-                      ),
-                    )
-                  : null,
-              title: Wrap(
-                crossAxisAlignment: WrapCrossAlignment.center,
-                spacing: 8,
-                runSpacing: 4,
-                children: [
-                  Text(
-                    widget.title,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: tt.titleSmall?.copyWith(
-                      color: highlightTitle ? cs.primary : null,
-                      fontWeight: highlightTitle ? FontWeight.w600 : null,
-                    ),
+      child: Semantics(
+        checked: widget.multiSelect ? widget.checked : null,
+        child: ListTile(
+          contentPadding: const EdgeInsetsDirectional.only(start: 32, end: 16),
+          selected: widget.multiSelect ? widget.checked : widget.active,
+          leading: widget.multiSelect
+              ? ExcludeSemantics(
+                  child: Checkbox(
+                    value: widget.checked,
+                    onChanged: widget.enabled ? (_) => _handleTap() : null,
                   ),
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 6,
-                      vertical: 2,
-                    ),
-                    decoration: BoxDecoration(
-                      color: cs.secondaryContainer,
-                      borderRadius: BorderRadius.circular(6),
-                    ),
-                    child: Text(
-                      widget.protocol.shortLabel,
-                      style: tt.labelSmall?.copyWith(
-                        color: cs.onSecondaryContainer,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                  ),
-                ],
-              ),
-              subtitle: Text(
-                widget.subtitle,
+                )
+              : null,
+          title: Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            runSpacing: 4,
+            children: [
+              Text(
+                widget.title,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
-                style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+                style: tt.titleSmall?.copyWith(
+                  color: highlightTitle ? cs.primary : null,
+                  fontWeight: highlightTitle ? FontWeight.w600 : null,
+                ),
               ),
-              trailing: widget.trailing == null
-                  ? null
-                  : Listener(
-                      behavior: HitTestBehavior.translucent,
-                      onPointerDown: _handleTrailingPointerDown,
-                      child: widget.trailing,
-                    ),
-              onTap: widget.enabled ? _handleTap : null,
-            ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                decoration: BoxDecoration(
+                  color: cs.secondaryContainer,
+                  borderRadius: BorderRadius.circular(6),
+                ),
+                child: Text(
+                  widget.protocol.shortLabel,
+                  style: tt.labelSmall?.copyWith(
+                    color: cs.onSecondaryContainer,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+          subtitle: Text(
+            widget.subtitle,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: tt.bodySmall?.copyWith(color: cs.onSurfaceVariant),
+          ),
+          trailing: widget.trailing == null
+              ? null
+              : Listener(
+                  behavior: HitTestBehavior.translucent,
+                  onPointerDown: _handleTrailingPointerDown,
+                  child: widget.trailing,
+                ),
+          onTap: widget.enabled ? _handleTap : null,
+        ),
       ),
     );
   }
 }
 
-/// Recognizes a 1 s hold to enter multi-select and starts dragging only after
+/// Recognizes a long-press hold to enter multi-select and starts dragging only after
 /// the pointer moves past touch slop so lifting immediately causes no bounce.
 class _HoldThenMoveDragRecognizer extends MultiDragGestureRecognizer {
   _HoldThenMoveDragRecognizer({

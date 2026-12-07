@@ -11,8 +11,10 @@ object ProfileTransferContract {
     const val ARG_DATA = "data"
     const val ARG_MESSAGE = "message"
     const val ARG_SOURCE = "source"
+    const val ARG_ITEMS = "items"
 
     const val TYPE_TFP_JSON = "tfpJson"
+    const val TYPE_TFP_BATCH = "tfpBatch"
     const val TYPE_TF_URI = "tfUri"
     const val TYPE_ERROR = "error"
 }

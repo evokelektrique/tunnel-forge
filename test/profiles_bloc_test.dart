@@ -915,4 +915,164 @@ void main() {
       }
     },
   );
+
+  test(
+    'ProfilesBloc best-effort tfpFiles batch imports single and bundled files, reports partial failures, and handles total failure',
+    () async {
+      final bloc = ProfilesBloc(
+        profilesRepository,
+        transferRepository,
+        logsRepository: logsRepository,
+        isRootDetected: () async => false,
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const ProfilesStarted());
+      await Future<void>.delayed(Duration.zero);
+
+      const singleEnv = ProfileTransferEnvelope(
+        displayName: 'Alpha',
+        server: 'alpha.example.com',
+        user: 'alice',
+        password: 'pw1',
+        psk: 'psk1',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+      const bundleEnv1 = ProfileTransferEnvelope(
+        displayName: 'Beta',
+        server: 'beta.example.com',
+        user: 'bob',
+        password: 'pw2',
+        psk: 'psk2',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+      const bundleEnv2 = ProfileTransferEnvelope(
+        protocol: TunnelProtocol.l2tpv3,
+        l2tpv3Mode: L2tpv3Mode.ip115,
+        displayName: 'Gamma V3',
+        server: 'gamma.example.com',
+        user: 'carol',
+        password: 'pw3',
+        psk: '',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+
+      // Partial batch: 2 valid files (3 profiles total, 1 downgraded) + 1 invalid file.
+      bloc.add(
+        ProfilesImportBatchRequested(
+          [
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: singleEnv.toFileJson(),
+              source: 'alpha.tfp',
+            ),
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: ProfileTransferEnvelope.toBundleFileJson([
+                bundleEnv1,
+                bundleEnv2,
+              ]),
+              source: 'bundle.tfp',
+            ),
+            const IncomingProfileTransfer(
+              type: ProfileTransferContract.typeError,
+              message: 'Selected .tfp file is too large',
+              source: 'huge.tfp',
+            ),
+          ],
+          selectAsLastProfile: true,
+          origin: ProfileBatchImportOrigin.tfpFiles,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(bloc.state.message?.error, isFalse);
+      expect(
+        bloc.state.message?.text,
+        'Imported 3 profiles from .tfp files (1 file failed). Due to root being absent, 1 profile will now use L2TPv3 over UDP.',
+      );
+      final saved = await store.loadProfiles();
+      expect(saved.map((p) => p.displayName), ['Alpha', 'Beta', 'Gamma V3']);
+      expect(saved.last.l2tpv3Mode, L2tpv3Mode.udp1701);
+
+      // All-failed multi-file batch leaves existing profiles untouched and reports error.
+      bloc.add(
+        const ProfilesImportBatchRequested(
+          [
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeTfpJson,
+              data: '{bad',
+              source: 'bad1.tfp',
+            ),
+            IncomingProfileTransfer(
+              type: ProfileTransferContract.typeError,
+              message: "Couldn't read the selected file",
+              source: 'bad2.tfp',
+            ),
+          ],
+          selectAsLastProfile: false,
+          origin: ProfileBatchImportOrigin.tfpFiles,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      expect(bloc.state.message?.error, isTrue);
+      expect(bloc.state.message?.text, "Couldn't import .tfp files");
+      expect((await store.loadProfiles()).length, 3);
+    },
+  );
+
+  test(
+    'IncomingProfileTransfer.tryFromMap parses tfpBatch payloads and drops invalid entries',
+    () {
+      final parsed = IncomingProfileTransfer.tryFromMap({
+        ProfileTransferContract.argType: ProfileTransferContract.typeTfpBatch,
+        ProfileTransferContract.argItems: [
+          {
+            ProfileTransferContract.argType:
+                ProfileTransferContract.typeTfpJson,
+            ProfileTransferContract.argData: '{}',
+            ProfileTransferContract.argSource: 'a.tfp',
+          },
+          'not-a-map',
+          {
+            ProfileTransferContract.argType:
+                ProfileTransferContract.typeTfpBatch,
+            ProfileTransferContract.argItems: [],
+          },
+          {
+            ProfileTransferContract.argType: ProfileTransferContract.typeError,
+            ProfileTransferContract.argMessage: 'read error',
+            ProfileTransferContract.argSource: 'b.tfp',
+          },
+        ],
+      });
+
+      expect(parsed, isNotNull);
+      expect(parsed!.isBatch, isTrue);
+      expect(parsed.items, hasLength(2));
+      expect(parsed.items[0].source, 'a.tfp');
+      expect(parsed.items[1].isError, isTrue);
+
+      expect(
+        IncomingProfileTransfer.tryFromMap({
+          ProfileTransferContract.argType: ProfileTransferContract.typeTfpBatch,
+          ProfileTransferContract.argItems: const <Object?>[],
+        }),
+        isNull,
+      );
+    },
+  );
 }

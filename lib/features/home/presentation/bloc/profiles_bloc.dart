@@ -46,17 +46,21 @@ final class ProfilesImportRequested extends ProfilesEvent {
   List<Object?> get props => [request];
 }
 
+enum ProfileBatchImportOrigin { clipboard, tfpFiles }
+
 final class ProfilesImportBatchRequested extends ProfilesEvent {
   const ProfilesImportBatchRequested(
     this.transfers, {
     required this.selectAsLastProfile,
+    this.origin = ProfileBatchImportOrigin.clipboard,
   });
 
   final List<IncomingProfileTransfer> transfers;
   final bool selectAsLastProfile;
+  final ProfileBatchImportOrigin origin;
 
   @override
-  List<Object?> get props => [transfers, selectAsLastProfile];
+  List<Object?> get props => [transfers, selectAsLastProfile, origin];
 }
 
 final class ProfilesDeleteRequested extends ProfilesEvent {
@@ -693,6 +697,10 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
     Emitter<ProfilesState> emit,
   ) async {
     if (event.transfers.isEmpty) return;
+    if (event.origin == ProfileBatchImportOrigin.tfpFiles) {
+      await _importTfpFileBatch(event, emit);
+      return;
+    }
     final t = AppL10n.current;
     try {
       final envelopes = <ProfileTransferEnvelope>[];
@@ -742,6 +750,102 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
       emit(
         state.copyWith(
           message: _nextMessage(t.couldNotImportProfiles, error: true),
+        ),
+      );
+    }
+  }
+
+  Future<void> _importTfpFileBatch(
+    ProfilesImportBatchRequested event,
+    Emitter<ProfilesState> emit,
+  ) async {
+    final t = AppL10n.current;
+    final envelopes = <ProfileTransferEnvelope>[];
+    var failedFiles = 0;
+    String? firstErrorMessage;
+
+    for (final transfer in event.transfers) {
+      final sourceDesc = _describeTransferSource(transfer);
+      if (transfer.isError) {
+        failedFiles += 1;
+        firstErrorMessage ??= transfer.message ?? t.couldNotOpenIncomingProfile;
+        _log(
+          LogLevel.warning,
+          'Profile import failed $sourceDesc type=${transfer.type} reason=transfer_error',
+        );
+        continue;
+      }
+      try {
+        envelopes.addAll(
+          ProfileTransferEnvelope.fromIncomingTransferList(transfer),
+        );
+      } on ProfileTransferFormatException catch (error) {
+        failedFiles += 1;
+        firstErrorMessage ??= error.localizedMessage(t);
+        _log(
+          LogLevel.warning,
+          'Profile import failed $sourceDesc type=${transfer.type} reason=${error.runtimeType}',
+        );
+      } on FormatException catch (error) {
+        failedFiles += 1;
+        firstErrorMessage ??= t.profileTransferInvalidFile;
+        _log(
+          LogLevel.warning,
+          'Profile import failed $sourceDesc type=${transfer.type} reason=${error.runtimeType}',
+        );
+      } catch (error) {
+        failedFiles += 1;
+        firstErrorMessage ??= t.couldNotImportTfp;
+        _log(
+          LogLevel.warning,
+          'Profile import failed $sourceDesc type=${transfer.type} reason=${error.runtimeType}',
+        );
+      }
+    }
+
+    if (envelopes.isEmpty) {
+      final errorText = event.transfers.length == 1 && firstErrorMessage != null
+          ? firstErrorMessage
+          : t.couldNotImportTfpFiles;
+      emit(state.copyWith(message: _nextMessage(errorText, error: true)));
+      return;
+    }
+
+    final fileCount = event.transfers.length;
+    final source = fileCount == 1
+        ? t.importSourceTfpFile
+        : t.importSourceTfpFiles;
+    try {
+      await _importEnvelopes(
+        envelopes: envelopes,
+        selectAsLastProfile: event.selectAsLastProfile,
+        emit: emit,
+        summaryPrefix: 'Imported profiles batch',
+        sourceDesc: 'origin=file_batch files=$fileCount failed=$failedFiles',
+        baseMessageBuilder: (count, imported) {
+          final base = count == 1
+              ? t.importedProfileNamedFromSource(
+                  imported.single.displayName,
+                  source,
+                )
+              : t.importedProfilesCountFromSource(count, source);
+          if (failedFiles > 0) {
+            return t.importedProfilesWithFailedFiles(base, failedFiles);
+          }
+          return base;
+        },
+      );
+    } catch (error) {
+      _log(
+        LogLevel.warning,
+        'Profile batch import failed origin=file_batch files=$fileCount reason=${error.runtimeType}',
+      );
+      emit(
+        state.copyWith(
+          message: _nextMessage(
+            fileCount == 1 ? t.couldNotImportTfp : t.couldNotImportTfpFiles,
+            error: true,
+          ),
         ),
       );
     }
@@ -1570,6 +1674,16 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
   }
 
   void _queueIncomingTransfer(IncomingProfileTransfer transfer) {
+    if (transfer.isBatch) {
+      add(
+        ProfilesImportBatchRequested(
+          transfer.items,
+          selectAsLastProfile: state.selectImportedProfileWhenIdle,
+          origin: ProfileBatchImportOrigin.tfpFiles,
+        ),
+      );
+      return;
+    }
     add(
       ProfilesImportRequested(
         ImportTransferRequest(

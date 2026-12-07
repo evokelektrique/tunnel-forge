@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -725,7 +726,7 @@ void main() {
           final gesture = await tester.startGesture(
             tester.getCenter(find.text('Primary VPN')),
           );
-          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(kLongPressTimeout);
           await gesture.up();
           await tester.pumpAndSettle();
           expect(find.byTooltip('Add profile'), findsNothing);
