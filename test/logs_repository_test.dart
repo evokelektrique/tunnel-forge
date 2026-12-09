@@ -98,8 +98,9 @@ void main() {
       final msg =
           workingBridge.appendedEntries.single[DiagnosticsContract.argMessage]
               as String;
-      expect(msg, startsWith('legacy log blob (unparsed): {corrupt-'));
-      expect(utf8.encode(msg).length, lessThanOrEqualTo(256 * 1024 + 64));
+      expect(msg, startsWith('legacy log blob skipped (corrupt JSON,'));
+      expect(msg, contains('bytes)'));
+      expect(msg, isNot(contains('corrupt-')));
       expect(prefs.getString(DiagnosticsLogStore.prefsKeyLogsJson), isNull);
     },
   );

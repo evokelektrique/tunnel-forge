@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
@@ -448,5 +450,133 @@ void main() {
         expect(afterReset.single.urlMissing, isTrue);
       },
     );
+
+    test(
+      'preserves inline URL for failed legacy migration and rolls back secrets on sync failure',
+      () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          SubscriptionStore.prefsKeySubscriptionsJson: jsonEncode([
+            {'id': 'sub-ok', 'name': 'OK', 'url': 'https://ok.example/sub'},
+            {
+              'id': 'sub-fail',
+              'name': 'Fail',
+              'url': 'https://fail.example/sub',
+            },
+          ]),
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final failingSecrets = _ScriptedSecretStore()
+          ..failWriteKey = SubscriptionStore.subscriptionUrlKey('sub-fail');
+        final profileStore = ProfileStore(
+          prefsOverride: prefs,
+          secretsOverride: failingSecrets,
+        );
+        final subStore = SubscriptionStore(profileStore: profileStore);
+
+        final loaded = await subStore.loadSubscriptions();
+        expect(
+          loaded.firstWhere((s) => s.id == 'sub-ok').url,
+          'https://ok.example/sub',
+        );
+        expect(
+          loaded.firstWhere((s) => s.id == 'sub-fail').url,
+          'https://fail.example/sub',
+        );
+        final savedJson = prefs.getString(
+          SubscriptionStore.prefsKeySubscriptionsJson,
+        )!;
+        expect(savedJson, isNot(contains('ok.example')));
+        expect(savedJson, contains('fail.example'));
+
+        // Now test mid-sync rollback of updated and newly added profiles.
+        failingSecrets.failWriteKey = null;
+        await subStore.saveSubscription(
+          const Subscription(
+            id: 'sub-rb',
+            name: 'Rollback',
+            url: 'https://rb.example/sub',
+          ),
+        );
+        await subStore.applySubscriptionSync(
+          subscription: const Subscription(
+            id: 'sub-rb',
+            name: 'Rollback',
+            url: 'https://rb.example/sub',
+          ),
+          envelopes: [_env(name: 'One', server: 'one.example.com')],
+          trigger: SubscriptionSyncTrigger.initialAdd,
+          syncedAt: DateTime.utc(2026, 11, 20),
+        );
+        final existingId = (await profileStore.loadProfiles()).single.id;
+        expect(
+          await failingSecrets.read(ProfileStore.passwordKey(existingId)),
+          'pw',
+        );
+
+        // Fail on the 2nd profile's password write (newly added profile).
+        var passwordWrites = 0;
+        failingSecrets.failWriteWhen = (key) =>
+            key.endsWith('/password') && (++passwordWrites == 2);
+        await expectLater(
+          subStore.applySubscriptionSync(
+            subscription: const Subscription(
+              id: 'sub-rb',
+              name: 'Rollback',
+              url: 'https://rb.example/sub',
+            ),
+            envelopes: [
+              _env(
+                name: 'One',
+                server: 'one.example.com',
+                user: 'u',
+                password: 'new-pw',
+              ),
+              _env(name: 'Two', server: 'two.example.com'),
+            ],
+            trigger: SubscriptionSyncTrigger.manual,
+            syncedAt: DateTime.utc(2026, 11, 21),
+          ),
+          throwsStateError,
+        );
+        failingSecrets.failWriteWhen = null;
+        expect(
+          await failingSecrets.read(ProfileStore.passwordKey(existingId)),
+          'pw',
+        );
+        expect(failingSecrets.keys.where((k) => k.contains('/password')), [
+          ProfileStore.passwordKey(existingId),
+        ]);
+      },
+    );
   });
+}
+
+class _ScriptedSecretStore extends MemorySecretStore {
+  String? failWriteKey;
+  bool Function(String key)? failWriteWhen;
+
+  final Set<String> _writtenKeys = <String>{};
+
+  Iterable<String> get keys => _writtenKeys;
+
+  @override
+  Future<void> delete(String key) async {
+    _writtenKeys.remove(key);
+    await super.delete(key);
+  }
+
+  @override
+  Future<void> deleteAll() async {
+    _writtenKeys.clear();
+    await super.deleteAll();
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == failWriteKey || (failWriteWhen?.call(key) ?? false)) {
+      throw StateError('Simulated Keystore write failure on $key');
+    }
+    _writtenKeys.add(key);
+    await super.write(key, value);
+  }
 }

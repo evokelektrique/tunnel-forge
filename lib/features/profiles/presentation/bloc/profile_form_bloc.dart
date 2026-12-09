@@ -1,4 +1,5 @@
 import 'dart:async' show unawaited;
+import 'dart:convert' show utf8;
 import 'dart:typed_data';
 
 import 'package:bloc/bloc.dart';
@@ -230,6 +231,7 @@ class ProfileFormState extends Equatable {
     this.swCompression = PppSettingMode.auto,
     this.multilink = PppSettingMode.auto,
     this.rootDetected = false,
+    this.rootDetectionLoaded = false,
     this.forceUserspaceVpn = false,
     this.l2tpv3Mode = L2tpv3Mode.udp1701,
     this.disableIpv6 = false,
@@ -275,6 +277,7 @@ class ProfileFormState extends Equatable {
   final PppSettingMode swCompression;
   final PppSettingMode multilink;
   final bool rootDetected;
+  final bool rootDetectionLoaded;
   final bool forceUserspaceVpn;
   final L2tpv3Mode l2tpv3Mode;
   final bool disableIpv6;
@@ -369,6 +372,7 @@ class ProfileFormState extends Equatable {
     PppSettingMode? swCompression,
     PppSettingMode? multilink,
     bool? rootDetected,
+    bool? rootDetectionLoaded,
     bool? forceUserspaceVpn,
     L2tpv3Mode? l2tpv3Mode,
     bool? disableIpv6,
@@ -418,6 +422,7 @@ class ProfileFormState extends Equatable {
       swCompression: swCompression ?? this.swCompression,
       multilink: multilink ?? this.multilink,
       rootDetected: rootDetected ?? this.rootDetected,
+      rootDetectionLoaded: rootDetectionLoaded ?? this.rootDetectionLoaded,
       forceUserspaceVpn: forceUserspaceVpn ?? this.forceUserspaceVpn,
       l2tpv3Mode: l2tpv3Mode ?? this.l2tpv3Mode,
       disableIpv6: disableIpv6 ?? this.disableIpv6,
@@ -469,6 +474,7 @@ class ProfileFormState extends Equatable {
     swCompression,
     multilink,
     rootDetected,
+    rootDetectionLoaded,
     forceUserspaceVpn,
     l2tpv3Mode,
     disableIpv6,
@@ -572,7 +578,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           emit(state.copyWith(caCert: '', caCertSummary: '', saved: false)),
     );
     on<_ProfileFormRootDetectedLoaded>(
-      (event, emit) => emit(state.copyWith(rootDetected: event.value)),
+      (event, emit) => emit(
+        state.copyWith(rootDetected: event.value, rootDetectionLoaded: true),
+      ),
     );
     on<ProfileFormSaveRequested>(_onSaveRequested);
     on<ProfileFormSecureStorageResetRequested>(_onSecureStorageResetRequested);
@@ -781,6 +789,12 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           ),
         );
       } else {
+        if (state.clientKey.trim().isNotEmpty) {
+          await _certificateParser.parsePrivateKey(
+            Uint8List.fromList(utf8.encode(state.clientKey)),
+            expectedCertPem: parsed.certPem,
+          );
+        }
         emit(
           state.copyWith(
             importingCert: false,
@@ -1013,7 +1027,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
 
   Future<void> _refreshRootDetection() async {
     final detected = await _isRootDetected();
-    if (!isClosed && detected != state.rootDetected) {
+    if (!isClosed) {
       add(_ProfileFormRootDetectedLoaded(detected));
     }
   }
@@ -1066,6 +1080,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
           swCompression: PppSettingMode.auto,
           multilink: PppSettingMode.auto,
           rootDetected: false,
+          rootDetectionLoaded: false,
           forceUserspaceVpn: false,
           l2tpv3Mode: L2tpv3Mode.udp1701,
           disableIpv6: false,
@@ -1133,6 +1148,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
         swCompression: profile.swCompression,
         multilink: profile.multilink,
         rootDetected: false,
+        rootDetectionLoaded: false,
         forceUserspaceVpn:
             !profile.protocol.isPptp && profile.forceUserspaceVpn,
         l2tpv3Mode: profile.protocol == TunnelProtocol.l2tpv3
@@ -1297,7 +1313,9 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
       favorite: state.favorite,
       subscriptionId: state.subscriptionId,
       forceUserspaceVpn: !state.protocol.isPptp && state.forceUserspaceVpn,
-      l2tpv3Mode: state.protocol == TunnelProtocol.l2tpv3 && state.rootDetected
+      l2tpv3Mode:
+          state.protocol == TunnelProtocol.l2tpv3 &&
+              (state.rootDetected || !state.rootDetectionLoaded)
           ? state.l2tpv3Mode
           : L2tpv3Mode.udp1701,
       disableIpv6: state.disableIpv6,
@@ -1316,6 +1334,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     ProfileFormSaveRequested event,
     Emitter<ProfileFormState> emit,
   ) async {
+    if (state.loading || state.saving || state.importingCert) return;
     final fallbackDisplayName = await _resolveFallbackDisplayName();
     final profile = _validateAndBuildProfile(
       emit,
@@ -1369,6 +1388,7 @@ class ProfileFormBloc extends Bloc<ProfileFormEvent, ProfileFormState> {
     ProfileFormSecureStorageResetRequested event,
     Emitter<ProfileFormState> emit,
   ) async {
+    if (state.loading || state.saving || state.importingCert) return;
     final fallbackDisplayName = await _resolveFallbackDisplayName();
     final profile = _validateAndBuildProfile(
       emit,

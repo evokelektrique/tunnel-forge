@@ -120,10 +120,17 @@ class SubscriptionSyncService {
         ? null
         : Uri.tryParse(cleanUrl);
     if (uri == null) {
-      throw const SubscriptionException(
+      const error = SubscriptionException(
         'Invalid subscription URL',
-        code: SubscriptionErrorCode.unexpected,
+        code: SubscriptionErrorCode.invalidUrl,
       );
+      if (persistErrorOnFailure) {
+        await _store.recordSubscriptionError(
+          subscription.id,
+          error.code.wireValue,
+        );
+      }
+      throw error;
     }
 
     final showProgress = trigger.isAuto;

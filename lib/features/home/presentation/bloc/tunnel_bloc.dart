@@ -379,7 +379,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           ? 'automatic(ppp)'
           : config.dnsServers
                 .map((entry) => '${entry.host}[${entry.protocol.shortLabel}]')
-                .join(', ');
+                .join(',');
       final effectiveIpsecAuth = config.effectiveIpsecAuth;
       final pskSummary = config.protocol.isPptp
           ? 'n/a (PPTP)'
@@ -390,7 +390,7 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
                 'cert (verifyServer=${config.verifyServerCert} customCa=${config.caCert.isNotEmpty})',
             };
       _logDebug(
-        'Profile: protocol=${config.protocol.jsonValue} pppAuth=${config.pppAuth.jsonValue} mppe=${config.mppeMode.jsonValue} lcpExt=${config.lcpExtensions.jsonValue} swComp=${config.swCompression.jsonValue} multilink=${config.multilink.jsonValue} server=$host user=${config.user.isEmpty ? '(empty)' : config.user} dns=$dnsLog mtu=${config.mtu?.toString() ?? 'auto'} '
+        'Profile: protocol=${config.protocol.jsonValue} pppAuth=${config.pppAuth.jsonValue} mppe=${config.mppeMode.jsonValue} lcpExt=${config.lcpExtensions.jsonValue} swComp=${config.swCompression.jsonValue} multilink=${config.multilink.jsonValue} server=$host user=${config.user.isEmpty ? '(empty)' : _quoteLogValue(config.user)} dns=${_quoteLogValue(dnsLog)} mtu=${config.mtu?.toString() ?? 'auto'} '
         'psk=$pskSummary '
         'mode=${config.connectionMode.jsonValue} splitTunnelEnabled=${splitTunnelSettings.enabled} splitTunnelMode=${splitTunnelSettings.mode.jsonValue} '
         'inclusiveApps=${splitTunnelSettings.inclusivePackages.length} exclusiveApps=${splitTunnelSettings.exclusivePackages.length} '
@@ -432,6 +432,19 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
           detail: redactLogMessage(error.message ?? ''),
         ),
       );
+      emit(
+        state.copyWith(
+          busy: false,
+          awaitingTunnel: false,
+          clearActiveAttemptId: true,
+          clearConnectStartedAt: true,
+          clearProxyExposure: true,
+        ),
+      );
+    } catch (error) {
+      _cancelAwaitTimer();
+      _logError('Connect error: $error attempt=$attemptId', tag: 'tunnel');
+      _toast(emit, AppL10n.current.couldNotEstablishTunnel, error: true);
       emit(
         state.copyWith(
           busy: false,
@@ -508,19 +521,29 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       if (currentAttemptId == null) {
         if (!state.busy &&
             !state.stopRequested &&
-            update.attemptId.startsWith('qs-') &&
-            !_isTerminalTunnelState(update.state)) {
-          add(const TunnelRuntimeSyncRequested());
+            update.attemptId.startsWith('qs-')) {
+          if (update.state == VpnTunnelState.failed) {
+            // Fall through and surface fast Quick Settings failure directly.
+          } else if (!_isTerminalTunnelState(update.state)) {
+            add(const TunnelRuntimeSyncRequested());
+            return;
+          } else {
+            _logWarning(
+              'Ignoring stale Android event without active attempt: state=${update.state} attempt=${update.attemptId}',
+              source: LogSource.kotlin,
+              tag: 'TunnelState',
+            );
+            return;
+          }
+        } else {
+          _logWarning(
+            'Ignoring stale Android event without active attempt: state=${update.state} attempt=${update.attemptId}',
+            source: LogSource.kotlin,
+            tag: 'TunnelState',
+          );
           return;
         }
-        _logWarning(
-          'Ignoring stale Android event without active attempt: state=${update.state} attempt=${update.attemptId}',
-          source: LogSource.kotlin,
-          tag: 'TunnelState',
-        );
-        return;
-      }
-      if (update.attemptId != currentAttemptId) {
+      } else if (update.attemptId != currentAttemptId) {
         _logWarning(
           'Ignoring stale Android event: state=${update.state} attempt=${update.attemptId} active=$currentAttemptId',
           source: LogSource.kotlin,
@@ -669,8 +692,11 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
             clearProxyExposure: true,
           ),
         );
+        final loggedAttempt =
+            currentAttemptId ??
+            (update.attemptId.isEmpty ? null : update.attemptId);
         _logError(
-          'Android${currentAttemptId == null ? '' : ' attempt=$currentAttemptId'}: tunnel failed: ${update.detail}',
+          'Android${loggedAttempt == null ? '' : ' attempt=$loggedAttempt'}: tunnel failed: ${update.detail}',
           source: LogSource.kotlin,
           tag: 'TunnelState',
         );
@@ -787,6 +813,10 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       return;
     }
     final runtimeState = await _vpnClient.getRuntimeState();
+    if (!state.stopRequested ||
+        (state.activeAttemptId ?? '') != event.attemptId) {
+      return;
+    }
     if (runtimeState.state == VpnTunnelState.stopped) {
       _logWarning(
         'Android stop event did not arrive; runtime snapshot is idle${event.attemptId.isEmpty ? '' : ' attempt=${event.attemptId}'}',
@@ -911,21 +941,33 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         : reconnecting
         ? TunnelRecoveryPhase.reconnecting
         : TunnelRecoveryPhase.none;
+    final nextAwaiting = connecting || waitingForNetwork || reconnecting;
+    final nextIpStack = connected
+        ? runtimeState.tunnelIpStack
+        : TunnelIpStack.unknown;
+    final nextAttemptId = runtimeState.attemptId.isEmpty
+        ? null
+        : runtimeState.attemptId;
+    if (state.tunnelUp == connected &&
+        state.awaitingTunnel == nextAwaiting &&
+        state.recoveryPhase == recoveryPhase &&
+        state.connectionMode == runtimeState.connectionMode &&
+        state.tunnelIpStack == nextIpStack &&
+        state.activeAttemptId == nextAttemptId &&
+        state.proxyExposure == runtimeState.proxyExposure) {
+      return;
+    }
     emit(
       state.copyWith(
         busy: false,
         tunnelUp: connected,
-        awaitingTunnel: connecting || waitingForNetwork || reconnecting,
+        awaitingTunnel: nextAwaiting,
         recoveryPhase: recoveryPhase,
         stopRequested: false,
         timedOutThisAttempt: false,
         connectionMode: runtimeState.connectionMode,
-        tunnelIpStack: connected
-            ? runtimeState.tunnelIpStack
-            : TunnelIpStack.unknown,
-        activeAttemptId: runtimeState.attemptId.isEmpty
-            ? null
-            : runtimeState.attemptId,
+        tunnelIpStack: nextIpStack,
+        activeAttemptId: nextAttemptId,
         connectStartedAt: connecting ? DateTime.now() : null,
         clearConnectStartedAt: !connecting,
         proxyExposure: runtimeState.proxyExposure,
@@ -943,6 +985,8 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
       tag: 'TunnelState',
     );
   }
+
+  String _quoteLogValue(String value) => '"${value.replaceAll('"', "'")}"';
 
   void _cancelAwaitTimer() {
     _awaitTimer?.cancel();

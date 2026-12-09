@@ -427,17 +427,12 @@ class DualStackHttpProbe implements NetworkProbe {
           )
         : timeout;
 
-    // Preserve single-client behavior for injected mock HttpClient tests and
-    // legacy proxy-challenge tests with unspecified tunnel stack.
+    // Preserve single-client behavior for injected mock HttpClient tests.
     final cleanHost = unwrapBracketedHost(uri.host);
-    if ((_hasCustomClientFactory &&
-            request.route == NetworkProbeRoute.direct &&
-            request.tunnelIpStack == TunnelIpStack.unknown &&
-            !request.disableIpv6) ||
-        (request.route == NetworkProbeRoute.localHttpProxy &&
-            request.tunnelIpStack == TunnelIpStack.unknown &&
-            !request.disableIpv6 &&
-            !isIpv6Literal(cleanHost))) {
+    if (_hasCustomClientFactory &&
+        request.route == NetworkProbeRoute.direct &&
+        request.tunnelIpStack == TunnelIpStack.unknown &&
+        !request.disableIpv6) {
       final raw = await _runSingleHttpClient(
         uri,
         request,
@@ -521,6 +516,19 @@ class DualStackHttpProbe implements NetworkProbe {
         totalMs: primary.totalMs,
         ipv4: primary,
         ipv6: v6,
+      );
+    }
+    final fallbackV6 = v6;
+    if (fallbackV6 != null &&
+        fallbackV6.reachable &&
+        fallbackV6.latencyMs != null) {
+      return ConnectivityPingResult.success(
+        latencyMs: fallbackV6.latencyMs!,
+        statusCode: fallbackV6.statusCode ?? 204,
+        setupMs: fallbackV6.setupMs,
+        totalMs: fallbackV6.totalMs,
+        ipv4: primary,
+        ipv6: fallbackV6,
       );
     }
     return ConnectivityPingResult.failure(
@@ -793,25 +801,26 @@ class DualStackHttpProbe implements NetworkProbe {
         }
 
         try {
-          final httpRequest = await client
-              .getUrl(uri)
-              .timeout(readBody ? remaining() : effectiveTimeout);
+          final httpRequest = await client.getUrl(uri).timeout(remaining());
           final setupMs = watch.elapsedMilliseconds;
-          httpRequest.followRedirects = true;
+          httpRequest.followRedirects = maxRedirects > 0;
           if (maxRedirects > 0) {
             httpRequest.maxRedirects = maxRedirects;
           }
           if (readBody) {
             httpRequest.headers.set(HttpHeaders.userAgentHeader, 'TunnelForge');
           }
-          final response = await httpRequest.close().timeout(
-            readBody ? remaining() : effectiveTimeout,
-          );
+          final response = await httpRequest.close().timeout(remaining());
           final responseMs = watch.elapsedMilliseconds - setupMs;
           final code = response.statusCode;
 
           if (!readBody) {
-            await response.drain<void>().timeout(effectiveTimeout);
+            final drainSub = response.listen(
+              (_) {},
+              onError: (_) {},
+              cancelOnError: true,
+            );
+            await drainSub.cancel().timeout(remaining());
             watch.stop();
             return _RawFamilyResponse(
               statusCode: code,
@@ -1123,8 +1132,10 @@ Future<ConnectionTask<Socket>> openFamilyPinnedConnection(
       if (remaining <= Duration.zero) {
         throw TimeoutException('Timed out');
       }
+      Socket? openedSocket;
       try {
         final rawSocket = await Socket.connect(addr, port, timeout: remaining);
+        openedSocket = rawSocket;
         if (cancelled) {
           rawSocket.destroy();
           throw const SocketException('Cancelled');
@@ -1140,11 +1151,20 @@ Future<ConnectionTask<Socket>> openFamilyPinnedConnection(
             rawSocket,
             host: cleanHost,
           ).timeout(tlsRemaining);
+          openedSocket = secure;
+          if (cancelled) {
+            secure.destroy();
+            throw const SocketException('Cancelled');
+          }
           activeSocket = secure;
           return secure;
         }
         return rawSocket;
       } catch (error) {
+        openedSocket?.destroy();
+        if (identical(activeSocket, openedSocket)) {
+          activeSocket = null;
+        }
         lastError = error;
       }
     }
@@ -1241,6 +1261,8 @@ openProxyConnectTransport(
 }
 
 class SocketHeaderReader {
+  static const int maxHeaderBytes = 64 * 1024;
+
   SocketHeaderReader(Socket socket) {
     _sub = socket.listen(
       (chunk) {
@@ -1437,6 +1459,13 @@ class SocketHeaderReader {
       if (!_sub.isPaused) _sub.pause();
       _pending = null;
       pending.complete(header);
+    } else if (_buffer.length > maxHeaderBytes) {
+      if (!_sub.isPaused) _sub.pause();
+      _closed = true;
+      _pending = null;
+      const error = HttpException('HTTP response headers too large');
+      _error = error;
+      pending.completeError(error);
     }
   }
 

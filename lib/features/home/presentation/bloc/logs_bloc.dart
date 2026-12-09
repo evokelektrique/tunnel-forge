@@ -114,6 +114,7 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
   final AppSettingsStore _settingsStore;
   final VpnClient _vpnClient;
   StreamSubscription<List<LogEntry>>? _entriesSub;
+  bool _userChangedLevelDuringStartup = false;
 
   Future<void> _onStarted(LogsStarted event, Emitter<LogsState> emit) async {
     final level = await _settingsStore.loadLogDisplayLevel();
@@ -126,7 +127,7 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
     final initialEntries = _logStore.entries;
     emit(
       state.copyWith(
-        level: level,
+        level: _userChangedLevelDuringStartup ? state.level : level,
         entries: initialEntries,
         revision: initialEntries.isEmpty ? state.revision : state.revision + 1,
       ),
@@ -141,6 +142,7 @@ class LogsBloc extends Bloc<LogsEvent, LogsState> {
     LogsLevelChangeRequested event,
     Emitter<LogsState> emit,
   ) async {
+    _userChangedLevelDuringStartup = true;
     if (state.level == event.level) return;
     final previous = state.level;
     emit(state.copyWith(level: event.level));

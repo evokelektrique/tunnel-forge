@@ -337,11 +337,17 @@ class VpnClient {
         });
   }
 
-  Future<void> setLogLevel(LogDisplayLevel level) {
-    return _channel.invokeMethod<void>(
-      VpnContract.setLogLevel,
-      <String, Object?>{VpnContract.argLogLevel: level.storageValue},
-    );
+  Future<void> setLogLevel(LogDisplayLevel level) async {
+    try {
+      await _channel.invokeMethod<void>(
+        VpnContract.setLogLevel,
+        <String, Object?>{VpnContract.argLogLevel: level.storageValue},
+      );
+    } on MissingPluginException {
+      // Ignored in tests or headless environments without a native channel.
+    } on PlatformException {
+      // Do not block startup log loading if the native level setter fails.
+    }
   }
 
   /// Checks whether [port] can bind on Android; null if unsupported or check fails.

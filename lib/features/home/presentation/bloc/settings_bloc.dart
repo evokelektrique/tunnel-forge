@@ -252,6 +252,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   bool _batteryRefreshQueued = false;
   bool _batteryUnrestrictedLoggedThisSession = false;
   bool _pendingExternalBatterySettingsLog = false;
+  Future<void> _proxyWriteQueue = Future<void>.value();
   final Map<String, Timer> _debouncedLogTimers = <String, Timer>{};
 
   @override
@@ -295,7 +296,6 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final connectivityCheckSettings = await connectivityCheckSettingsFuture;
     final ipCheckSettings = await ipCheckSettingsFuture;
     final connectionHapticsEnabled = await connectionHapticsEnabledFuture;
-    final batteryOptimizationStatus = await batteryOptimizationStatusFuture;
 
     emit(
       state.copyWith(
@@ -306,11 +306,17 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         connectivityCheckSettings: connectivityCheckSettings,
         ipCheckSettings: ipCheckSettings,
         connectionHapticsEnabled: connectionHapticsEnabled,
-        batteryOptimizationStatus: batteryOptimizationStatus,
         clearConnectivityUrlError: true,
         clearIpCheckUrlError: true,
       ),
     );
+    final batteryOptimizationStatus = await batteryOptimizationStatusFuture;
+    if (!isClosed &&
+        batteryOptimizationStatus != state.batteryOptimizationStatus) {
+      emit(
+        state.copyWith(batteryOptimizationStatus: batteryOptimizationStatus),
+      );
+    }
   }
 
   Future<void> _onBatteryOptimizationRefreshRequested(
@@ -559,7 +565,11 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final authChanged =
         state.proxySettings.authEnabled != event.settings.authEnabled;
     emit(state.copyWith(proxySettings: event.settings));
-    await _settingsStore.saveProxySettings(event.settings);
+    final writeFuture = _proxyWriteQueue.then(
+      (_) => _settingsStore.saveProxySettings(event.settings),
+    );
+    _proxyWriteQueue = writeFuture.catchError((_) {});
+    await writeFuture;
     final message =
         'Proxy settings updated http=${event.settings.httpPort} '
         'socks=${event.settings.socksPort} '

@@ -59,6 +59,8 @@ class AppLanguageController extends ChangeNotifier {
 
   /// Explicit user-selected locale, or `null` when following system default.
   Locale? _locale;
+  bool _disposed = false;
+  bool _explicitlySet = false;
 
   Locale? get locale => _locale;
 
@@ -73,6 +75,7 @@ class AppLanguageController extends ChangeNotifier {
 
   Future<void> _load() async {
     final prefs = await _prefs();
+    if (_disposed || _explicitlySet) return;
     final raw = prefs.getString(_prefsKey);
     final next = raw == null || raw == _systemPrefsValue
         ? null
@@ -81,12 +84,14 @@ class AppLanguageController extends ChangeNotifier {
       resolveLocale(next, PlatformDispatcher.instance.locales),
     );
     _onLocaleLoaded?.call(next);
-    if (_sameLocale(_locale, next)) return;
+    if (_disposed || _explicitlySet || _sameLocale(_locale, next)) return;
     _locale = next;
     notifyListeners();
   }
 
   Future<void> setLocale(Locale? locale) async {
+    if (_disposed) return;
+    _explicitlySet = true;
     final next = locale == null ? null : matchSupportedLocale(locale);
     if (_sameLocale(_locale, next)) return;
     final previous = _locale;
@@ -95,11 +100,18 @@ class AppLanguageController extends ChangeNotifier {
     notifyListeners();
     _onLocaleChanged?.call(previous, next);
     final prefs = await _prefs();
+    if (_disposed) return;
     if (next == null) {
       await prefs.remove(_prefsKey);
     } else {
       await prefs.setString(_prefsKey, localeTag(next));
     }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    super.dispose();
   }
 
   void handleSystemLocalesChanged() {

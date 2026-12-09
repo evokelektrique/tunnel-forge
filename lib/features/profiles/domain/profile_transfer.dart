@@ -1234,35 +1234,35 @@ class ProfileTransferEnvelope {
         code: ProfileTransferErrorCode.ipv6ServerDisabledConflict,
       );
     }
-    final invalidDns1 = Profile.invalidDnsServer(dns1Host, dns1Protocol);
-    if (invalidDns1 != null) {
-      throw ProfileTransferFormatException(
-        Profile.englishValidationMessageForDnsServer(
-          'DNS 1',
-          dns1Host,
-          dns1Protocol,
-        ),
-        code: ProfileTransferErrorCode.invalidDns,
-        field: 'DNS 1',
-        dnsHost: dns1Host,
-        dnsProtocol: dns1Protocol,
-      );
-    }
-    final invalidDns2 = Profile.invalidDnsServer(dns2Host, dns2Protocol);
-    if (invalidDns2 != null) {
-      throw ProfileTransferFormatException(
-        Profile.englishValidationMessageForDnsServer(
-          'DNS 2',
-          dns2Host,
-          dns2Protocol,
-        ),
-        code: ProfileTransferErrorCode.invalidDns,
-        field: 'DNS 2',
-        dnsHost: dns2Host,
-        dnsProtocol: dns2Protocol,
-      );
-    }
     if (!dnsAutomatic) {
+      final invalidDns1 = Profile.invalidDnsServer(dns1Host, dns1Protocol);
+      if (invalidDns1 != null) {
+        throw ProfileTransferFormatException(
+          Profile.englishValidationMessageForDnsServer(
+            'DNS 1',
+            dns1Host,
+            dns1Protocol,
+          ),
+          code: ProfileTransferErrorCode.invalidDns,
+          field: 'DNS 1',
+          dnsHost: dns1Host,
+          dnsProtocol: dns1Protocol,
+        );
+      }
+      final invalidDns2 = Profile.invalidDnsServer(dns2Host, dns2Protocol);
+      if (invalidDns2 != null) {
+        throw ProfileTransferFormatException(
+          Profile.englishValidationMessageForDnsServer(
+            'DNS 2',
+            dns2Host,
+            dns2Protocol,
+          ),
+          code: ProfileTransferErrorCode.invalidDns,
+          field: 'DNS 2',
+          dnsHost: dns2Host,
+          dnsProtocol: dns2Protocol,
+        );
+      }
       if (Profile.isIpv6DnsDisabledConflict(
         disableIpv6,
         dns1Host,

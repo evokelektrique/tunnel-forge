@@ -1,11 +1,11 @@
-import 'dart:typed_data';
-
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 import 'support/fake_certificate_parser.dart';
@@ -382,6 +382,110 @@ void main() {
         (state) => state.pendingPassphrase == null,
       );
       expect(cancelled.clientCertSummary, 'alice@corp • 2030-01-01');
+    },
+  );
+
+  test(
+    'importing client cert after private key re-runs key match check and MethodChannelCertificateParser maps errors',
+    () async {
+      await dispatch(
+        const ProfileFormStarted(null),
+        (state) => !state.loading && state.profileId.isNotEmpty,
+      );
+      String? checkedCertPem;
+      certParser.onParsePrivateKey =
+          (bytes, {String? password, String? expectedCertPem}) async {
+            checkedCertPem = expectedCertPem;
+            if (expectedCertPem != null && expectedCertPem.contains('NEW')) {
+              throw const CertificateParseException(
+                CertificateParseException.keyMismatch,
+              );
+            }
+            return '-----BEGIN PRIVATE KEY-----\nEXISTING\n-----END PRIVATE KEY-----';
+          };
+      certParser.onParseX509Cert = (bytes) async => const ParsedX509CertResult(
+        certPem: '-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----',
+        summary: 'new-cert',
+      );
+
+      await dispatch(
+        ProfileFormClientKeyPicked(Uint8List.fromList([1, 2, 3])),
+        (state) => state.clientKey.contains('EXISTING'),
+      );
+      final prevMsg = bloc.state.messageId;
+      final afterMismatch = await dispatch(
+        ProfileFormClientCertPicked(Uint8List.fromList([4, 5, 6])),
+        (state) => state.messageId > prevMsg && !state.importingCert,
+      );
+      expect(checkedCertPem, contains('NEW'));
+      expect(afterMismatch.messageIsError, isTrue);
+      expect(afterMismatch.clientCert, isEmpty);
+
+      // MethodChannelCertificateParser preserves native error codes from PlatformException.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(VpnContract.channel),
+            (call) async => throw PlatformException(
+              code: CertificateParseException.noRsaKey,
+              message: 'RSA required',
+            ),
+          );
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(VpnContract.channel),
+              null,
+            ),
+      );
+      const channelParser = MethodChannelCertificateParser();
+      await expectLater(
+        channelParser.parsePrivateKey(Uint8List.fromList([1])),
+        throwsA(
+          isA<CertificateParseException>().having(
+            (e) => e.code,
+            'code',
+            CertificateParseException.noRsaKey,
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'preserving existing L2TPv3 IP115 before async root check finishes does not downgrade to UDP1701',
+    () async {
+      await store.upsertProfile(
+        const Profile(
+          id: 'p-ip115',
+          displayName: 'IP115 Profile',
+          server: 'vpn.example.com',
+          user: 'alice',
+          protocol: TunnelProtocol.l2tpv3,
+          ipsecAuth: IpsecAuthMethod.psk,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+        ),
+        password: 'pw',
+        psk: 'psk',
+      );
+      final slowRootBloc = ProfileFormBloc(
+        store,
+        certificateParser: certParser,
+        isRootDetected: () =>
+            Future<bool>.delayed(const Duration(milliseconds: 50), () => true),
+      );
+      addTearDown(slowRootBloc.close);
+
+      final loadedFuture = slowRootBloc.stream.firstWhere((s) => !s.loading);
+      slowRootBloc.add(const ProfileFormStarted('p-ip115'));
+      final loaded = await loadedFuture;
+      expect(loaded.rootDetectionLoaded, isFalse);
+
+      final savedFuture = slowRootBloc.stream.firstWhere((s) => s.saved);
+      slowRootBloc.add(const ProfileFormSaveRequested());
+      await savedFuture;
+
+      final persisted = (await store.loadProfiles()).single;
+      expect(persisted.l2tpv3Mode, L2tpv3Mode.ip115);
     },
   );
 }

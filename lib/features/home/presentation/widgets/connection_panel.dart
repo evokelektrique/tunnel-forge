@@ -408,7 +408,10 @@ class _ConnectionPanelState extends State<ConnectionPanel>
     final tunnel = widget.tunnel;
     final actions = widget.actions;
     final pickerEnabled = !profile.loading;
-    final profileMissing = !profile.canStartConnection && !tunnel.tunnelUp;
+    final profileMissing =
+        !profile.canStartConnection &&
+        !tunnel.tunnelUp &&
+        !tunnel.awaitingTunnel;
     final waitingToConnect = tunnel.awaitingTunnel && !tunnel.tunnelUp;
     final locked = tunnel.busy || tunnel.stopRequested;
     final showProgress =
@@ -1367,16 +1370,30 @@ class _IpFamilyRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Flexible(
-            child: Text(
-              ip ?? unavailableLabel,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: textTheme.bodySmall?.copyWith(
-                color: valueColor,
-                fontWeight: resolved ? FontWeight.w600 : FontWeight.w500,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
+            child: resolved
+                ? Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      ip!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: valueColor,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  )
+                : Text(
+                    unavailableLabel,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: valueColor,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
           ),
         ],
       ),

@@ -49,7 +49,12 @@ class SubscriptionStore {
 
   Future<void> reloadPreferences() => _profileStore.reloadPreferences();
 
-  Future<List<Subscription>> loadSubscriptions() async {
+  Future<List<Subscription>> loadSubscriptions() =>
+      _loadSubscriptionsUnlocked(inSerialized: false);
+
+  Future<List<Subscription>> _loadSubscriptionsUnlocked({
+    required bool inSerialized,
+  }) async {
     final p = await _prefs();
     final raw = p.getString(prefsKeySubscriptionsJson);
     if (raw == null || raw.isEmpty) return const <Subscription>[];
@@ -57,11 +62,16 @@ class SubscriptionStore {
       final decoded = jsonDecode(raw);
       if (decoded is! List) return const <Subscription>[];
       final out = <Subscription>[];
+      final failedMigrationIds = <String>{};
       var migrated = false;
       for (final entry in decoded) {
         final sub = Subscription.tryFromJson(entry);
         if (sub == null) continue;
         if (sub.url.isNotEmpty) {
+          if (!inSerialized) {
+            migrated = true;
+            break;
+          }
           try {
             await _secrets.write(subscriptionUrlKey(sub.id), sub.url);
             migrated = true;
@@ -71,6 +81,7 @@ class SubscriptionStore {
               LogLevel.warning,
               'Subscription URL secret migration failed id=${sub.id} error=${e.runtimeType}',
             );
+            failedMigrationIds.add(sub.id);
             out.add(sub.copyWith(urlMissing: false));
           }
         } else {
@@ -92,8 +103,13 @@ class SubscriptionStore {
           }
         }
       }
+      if (migrated && !inSerialized) {
+        return await _profileStore.runSerialized(
+          () => _loadSubscriptionsUnlocked(inSerialized: true),
+        );
+      }
       if (migrated) {
-        await _saveSubscriptions(out);
+        await _saveSubscriptions(out, preserveUrlIds: failedMigrationIds);
       }
       return out;
     } catch (e) {
@@ -105,19 +121,26 @@ class SubscriptionStore {
     }
   }
 
-  Future<void> _saveSubscriptions(List<Subscription> subscriptions) async {
+  Future<void> _saveSubscriptions(
+    List<Subscription> subscriptions, {
+    Set<String> preserveUrlIds = const <String>{},
+  }) async {
     final p = await _prefs();
     await p.setString(
       prefsKeySubscriptionsJson,
       jsonEncode(
-        subscriptions.map((s) => s.toJson(includeUrl: false)).toList(),
+        subscriptions
+            .map((s) => s.toJson(includeUrl: preserveUrlIds.contains(s.id)))
+            .toList(),
       ),
     );
   }
 
   Future<void> saveSubscription(Subscription subscription) {
     return _profileStore.runSerialized(() async {
-      final list = List<Subscription>.of(await loadSubscriptions());
+      final list = List<Subscription>.of(
+        await _loadSubscriptionsUnlocked(inSerialized: true),
+      );
       final cleanUrl = subscription.url.trim();
       if (cleanUrl.isNotEmpty) {
         await _secrets.write(subscriptionUrlKey(subscription.id), cleanUrl);
@@ -141,7 +164,9 @@ class SubscriptionStore {
     String errorMessage,
   ) {
     return _profileStore.runSerialized(() async {
-      final list = List<Subscription>.of(await loadSubscriptions());
+      final list = List<Subscription>.of(
+        await _loadSubscriptionsUnlocked(inSerialized: true),
+      );
       final idx = list.indexWhere((s) => s.id == subscriptionId);
       if (idx < 0) return;
       list[idx] = list[idx].copyWith(lastError: errorMessage);
@@ -161,7 +186,9 @@ class SubscriptionStore {
   }) {
     return _profileStore.runSerialized(() async {
       await _profileStore.reloadPreferences();
-      final subs = List<Subscription>.of(await loadSubscriptions());
+      final subs = List<Subscription>.of(
+        await _loadSubscriptionsUnlocked(inSerialized: true),
+      );
       final subIdx = subs.indexWhere((s) => s.id == subscription.id);
       if (trigger != SubscriptionSyncTrigger.initialAdd && subIdx < 0) {
         return SubscriptionSyncSummary(
@@ -203,154 +230,216 @@ class SubscriptionStore {
       var importedCount = 0;
       var updatedCount = 0;
       final total = envelopes.length;
+      final secretSnapshots =
+          <
+            ({
+              Profile profile,
+              String password,
+              String psk,
+              String clientCert,
+              String clientKey,
+              String caCert,
+            })
+          >[];
+      final createdProfileIds = <String>[];
+      final removedIds = <String>[];
 
-      for (var i = 0; i < total; i++) {
-        final envelope = envelopes[i];
-        final key = subscriptionMatchKey(
-          protocol: envelope.protocol,
-          server: envelope.server,
-          user: envelope.user,
-        );
-        final queue = queues[key];
-        final matched = (queue != null && queue.isNotEmpty)
-            ? queue.removeFirst()
-            : null;
-        final desiredAuth = envelope.effectiveIpsecAuth;
-        final desiredPsk = desiredAuth == IpsecAuthMethod.psk
-            ? envelope.psk
-            : '';
-
-        if (matched != null) {
-          final fallbackName = envelope.displayName.trim().isEmpty
-              ? matched.displayName
+      try {
+        for (var i = 0; i < total; i++) {
+          final envelope = envelopes[i];
+          final key = subscriptionMatchKey(
+            protocol: envelope.protocol,
+            server: envelope.server,
+            user: envelope.user,
+          );
+          final queue = queues[key];
+          final matched = (queue != null && queue.isNotEmpty)
+              ? queue.removeFirst()
               : null;
-          final rawCandidate = envelope.toProfile(
-            matched.id,
-            fallbackDisplayName: fallbackName,
-            subscriptionId: subscription.id,
-            favorite: matched.favorite,
-          );
-          final preserveLocalCerts =
-              desiredAuth == IpsecAuthMethod.certificate &&
-              matched.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
-              envelope.clientCert.isEmpty &&
-              envelope.clientKey.isEmpty;
-          final candidate = preserveLocalCerts
-              ? rawCandidate.copyWith(
-                  clientCertSummary: matched.effectiveClientCertSummary,
-                  caCertSummary: matched.effectiveCaCertSummary,
-                )
-              : rawCandidate;
-          usedNames.add(candidate.displayName.trim().toLowerCase());
-          final existingPassword = await _profileStore.readSecretField(
-            ProfileStore.passwordKey(matched.id),
-            matched.id,
-            'password',
-          );
-          final existingPsk = matched.effectiveIpsecAuth != IpsecAuthMethod.psk
-              ? ''
-              : await _profileStore.readSecretField(
-                  ProfileStore.pskKey(matched.id),
-                  matched.id,
-                  'psk',
+          final desiredAuth = envelope.effectiveIpsecAuth;
+          final desiredPsk = desiredAuth == IpsecAuthMethod.psk
+              ? envelope.psk
+              : '';
+
+          if (matched != null) {
+            final fallbackName = envelope.displayName.trim().isEmpty
+                ? matched.displayName
+                : null;
+            final rawCandidate = envelope.toProfile(
+              matched.id,
+              fallbackDisplayName: fallbackName,
+              subscriptionId: subscription.id,
+              favorite: matched.favorite,
+            );
+            final preserveLocalCerts =
+                desiredAuth == IpsecAuthMethod.certificate &&
+                matched.effectiveIpsecAuth == IpsecAuthMethod.certificate &&
+                envelope.clientCert.isEmpty &&
+                envelope.clientKey.isEmpty;
+            final candidate = preserveLocalCerts
+                ? rawCandidate.copyWith(
+                    clientCertSummary: matched.effectiveClientCertSummary,
+                    caCertSummary: matched.effectiveCaCertSummary,
+                  )
+                : rawCandidate;
+            usedNames.add(candidate.displayName.trim().toLowerCase());
+            final existingPassword = await _profileStore.readSecretField(
+              ProfileStore.passwordKey(matched.id),
+              matched.id,
+              'password',
+            );
+            final existingPsk =
+                matched.effectiveIpsecAuth != IpsecAuthMethod.psk
+                ? ''
+                : await _profileStore.readSecretField(
+                    ProfileStore.pskKey(matched.id),
+                    matched.id,
+                    'psk',
+                  );
+            final passwordChanged =
+                existingPassword == null ||
+                existingPassword != envelope.password;
+            final pskChanged =
+                desiredAuth == IpsecAuthMethod.psk &&
+                (existingPsk == null || existingPsk != desiredPsk);
+            final certAuthTransition =
+                matched.effectiveIpsecAuth != desiredAuth ||
+                (desiredAuth == IpsecAuthMethod.certificate &&
+                    !preserveLocalCerts);
+            final secretsChanged =
+                passwordChanged || pskChanged || certAuthTransition;
+            final changedProfileFields = Profile.changedFieldNames(
+              matched,
+              candidate,
+              caseInsensitiveServer: true,
+            );
+            final fieldsChanged = changedProfileFields.isNotEmpty;
+            if (secretsChanged) {
+              var snapClientCert = '';
+              var snapClientKey = '';
+              var snapCaCert = '';
+              if (matched.effectiveIpsecAuth == IpsecAuthMethod.certificate) {
+                snapClientCert =
+                    await _secrets.read(
+                      ProfileStore.clientCertKey(matched.id),
+                    ) ??
+                    '';
+                snapClientKey =
+                    await _secrets.read(
+                      ProfileStore.clientKeyKey(matched.id),
+                    ) ??
+                    '';
+                snapCaCert =
+                    await _secrets.read(ProfileStore.caCertKey(matched.id)) ??
+                    '';
+              }
+              secretSnapshots.add((
+                profile: matched,
+                password: existingPassword ?? '',
+                psk: existingPsk ?? '',
+                clientCert: snapClientCert,
+                clientKey: snapClientKey,
+                caCert: snapCaCert,
+              ));
+              if (preserveLocalCerts) {
+                await _secrets.write(
+                  ProfileStore.passwordKey(matched.id),
+                  envelope.password,
                 );
-          final passwordChanged =
-              existingPassword == null || existingPassword != envelope.password;
-          final pskChanged =
-              desiredAuth == IpsecAuthMethod.psk &&
-              (existingPsk == null || existingPsk != desiredPsk);
-          final certAuthTransition =
-              matched.effectiveIpsecAuth != desiredAuth ||
-              (desiredAuth == IpsecAuthMethod.certificate &&
-                  !preserveLocalCerts);
-          final secretsChanged =
-              passwordChanged || pskChanged || certAuthTransition;
-          final changedProfileFields = Profile.changedFieldNames(
-            matched,
-            candidate,
-            caseInsensitiveServer: true,
-          );
-          final fieldsChanged = changedProfileFields.isNotEmpty;
-          if (secretsChanged) {
-            if (preserveLocalCerts) {
-              await _secrets.write(
-                ProfileStore.passwordKey(matched.id),
-                envelope.password,
-              );
-              await _secrets.write(ProfileStore.pskKey(matched.id), '');
-            } else {
-              await _profileStore.writeProfileSecretsUnlocked(
-                candidate,
-                password: envelope.password,
-                psk: desiredPsk,
-                clientCert: envelope.clientCert,
-                clientKey: envelope.clientKey,
-                caCert: envelope.caCert,
-              );
+                await _secrets.write(ProfileStore.pskKey(matched.id), '');
+              } else {
+                await _profileStore.writeProfileSecretsUnlocked(
+                  candidate,
+                  password: envelope.password,
+                  psk: desiredPsk,
+                  clientCert: envelope.clientCert,
+                  clientKey: envelope.clientKey,
+                  caCert: envelope.caCert,
+                );
+              }
             }
-          }
-          if (fieldsChanged || secretsChanged) {
-            final changedFields = <String>[
-              ...changedProfileFields,
-              if (passwordChanged) 'password',
-              if (pskChanged) 'psk',
-            ];
+            if (fieldsChanged || secretsChanged) {
+              final changedFields = <String>[
+                ...changedProfileFields,
+                if (passwordChanged) 'password',
+                if (pskChanged) 'psk',
+              ];
+              _onLog?.call(
+                LogLevel.debug,
+                'Subscription profile updated sub=${subscription.id} '
+                'profile=${candidate.id} changed=[${changedFields.join(',')}]'
+                '${candidate.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${candidate.l2tpv3Mode.jsonValue}' : ''}',
+              );
+              updatedCount += 1;
+              nextSubProfiles.add(candidate);
+            } else {
+              nextSubProfiles.add(matched);
+            }
+          } else {
+            final fallbackName = envelope.displayName.trim().isEmpty
+                ? ProfileStore.nextDefaultProfileName(usedNames)
+                : null;
+            final newProfile = envelope.toProfile(
+              ProfileStore.newProfileId(),
+              fallbackDisplayName: fallbackName,
+              subscriptionId: subscription.id,
+            );
+            usedNames.add(newProfile.displayName.trim().toLowerCase());
+            createdProfileIds.add(newProfile.id);
+            // Write secrets before saving profile list so a failed keystore write never leaves a secretless profile.
+            await _profileStore.writeProfileSecretsUnlocked(
+              newProfile,
+              password: envelope.password,
+              psk: desiredPsk,
+              clientCert: envelope.clientCert,
+              clientKey: envelope.clientKey,
+              caCert: envelope.caCert,
+            );
             _onLog?.call(
               LogLevel.debug,
-              'Subscription profile updated sub=${subscription.id} '
-              'profile=${candidate.id} changed=[${changedFields.join(',')}]'
-              '${candidate.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${candidate.l2tpv3Mode.jsonValue}' : ''}',
+              'Subscription profile added sub=${subscription.id} '
+              'profile=${newProfile.id} protocol=${newProfile.protocol.jsonValue}'
+              '${newProfile.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${newProfile.l2tpv3Mode.jsonValue}' : ''}'
+              ' forceUserspace=${newProfile.forceUserspaceVpn} '
+              'dnsAuto=${newProfile.dnsAutomatic} '
+              'mtu=${newProfile.mtu?.toString() ?? 'auto'}',
             );
-            updatedCount += 1;
-            nextSubProfiles.add(candidate);
-          } else {
-            nextSubProfiles.add(matched);
+            nextSubProfiles.add(newProfile);
+            importedCount += 1;
           }
-        } else {
-          final fallbackName = envelope.displayName.trim().isEmpty
-              ? ProfileStore.nextDefaultProfileName(usedNames)
-              : null;
-          final newProfile = envelope.toProfile(
-            ProfileStore.newProfileId(),
-            fallbackDisplayName: fallbackName,
-            subscriptionId: subscription.id,
-          );
-          usedNames.add(newProfile.displayName.trim().toLowerCase());
-          // Write secrets before saving profile list so a failed keystore write never leaves a secretless profile.
-          await _profileStore.writeProfileSecretsUnlocked(
-            newProfile,
-            password: envelope.password,
-            psk: desiredPsk,
-            clientCert: envelope.clientCert,
-            clientKey: envelope.clientKey,
-            caCert: envelope.caCert,
-          );
-          _onLog?.call(
-            LogLevel.debug,
-            'Subscription profile added sub=${subscription.id} '
-            'profile=${newProfile.id} protocol=${newProfile.protocol.jsonValue}'
-            '${newProfile.protocol == TunnelProtocol.l2tpv3 ? ' l2tpv3Mode=${newProfile.l2tpv3Mode.jsonValue}' : ''}'
-            ' forceUserspace=${newProfile.forceUserspaceVpn} '
-            'dnsAuto=${newProfile.dnsAutomatic} '
-            'mtu=${newProfile.mtu?.toString() ?? 'auto'}',
-          );
-          nextSubProfiles.add(newProfile);
-          importedCount += 1;
+          onProgress?.call(i + 1, total);
         }
-        onProgress?.call(i + 1, total);
-      }
 
-      final removedIds = <String>[];
-      for (final queue in queues.values) {
-        for (final leftover in queue) {
-          removedIds.add(leftover.id);
+        for (final queue in queues.values) {
+          for (final leftover in queue) {
+            removedIds.add(leftover.id);
+          }
         }
-      }
 
-      await _profileStore.saveProfileListUnlocked(<Profile>[
-        ...otherProfiles,
-        ...nextSubProfiles,
-      ]);
+        await _profileStore.saveProfileListUnlocked(<Profile>[
+          ...otherProfiles,
+          ...nextSubProfiles,
+        ]);
+      } catch (_) {
+        for (final snapshot in secretSnapshots.reversed) {
+          try {
+            await _profileStore.writeProfileSecretsUnlocked(
+              snapshot.profile,
+              password: snapshot.password,
+              psk: snapshot.psk,
+              clientCert: snapshot.clientCert,
+              clientKey: snapshot.clientKey,
+              caCert: snapshot.caCert,
+            );
+          } catch (_) {}
+        }
+        for (final id in createdProfileIds) {
+          try {
+            await _profileStore.deleteProfileSecretsUnlocked(id);
+          } catch (_) {}
+        }
+        rethrow;
+      }
       for (final id in removedIds) {
         await _profileStore.deleteProfileSecretsUnlocked(id);
       }
@@ -400,7 +489,9 @@ class SubscriptionStore {
     String subscriptionId,
   ) {
     return _profileStore.runSerialized(() async {
-      final subs = List<Subscription>.of(await loadSubscriptions());
+      final subs = List<Subscription>.of(
+        await _loadSubscriptionsUnlocked(inSerialized: true),
+      );
       subs.removeWhere((s) => s.id == subscriptionId);
       await _saveSubscriptions(subs);
       await _secrets.delete(subscriptionUrlKey(subscriptionId));

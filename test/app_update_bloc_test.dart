@@ -704,5 +704,37 @@ void main() {
         expect(bloc.state.downloadState.phase, AppUpdateDialogPhase.idle);
       },
     );
+
+    test(
+      'AppUpdateService validates redirect/fetch hosts and enforces response size cap',
+      () async {
+        expect(
+          AppUpdateService.isAllowedFetchUri(
+            Uri.parse('https://api.github.com/repos/a/b/releases'),
+          ),
+          isTrue,
+        );
+        expect(
+          AppUpdateService.isAllowedFetchUri(
+            Uri.parse('https://github.com:8443/a/b'),
+          ),
+          isFalse,
+        );
+        expect(
+          AppUpdateService.isAllowedFetchUri(
+            Uri.parse('https://evil.example.com/a/b'),
+          ),
+          isFalse,
+        );
+        await expectLater(
+          AppUpdateService.readResponseTextBounded(
+            Stream<List<int>>.value(List<int>.filled(32, 65)),
+            maxBytes: 16,
+            remaining: () => const Duration(seconds: 1),
+          ),
+          throwsA(isA<AppUpdateException>()),
+        );
+      },
+    );
   });
 }

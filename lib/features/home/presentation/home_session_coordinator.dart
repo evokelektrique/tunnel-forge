@@ -54,6 +54,7 @@ class HomeSessionCoordinator {
   int _lastTunnelMessageIdForHaptic = 0;
   bool _lastTunnelUp = false;
   bool _connectionAttemptActive = false;
+  bool _pendingAutoProbes = false;
 
   StreamSubscription<void>? _quickSettingsConnectSub;
   StreamSubscription<ProfilesState>? _profilesSub;
@@ -66,7 +67,8 @@ class HomeSessionCoordinator {
   void start() {
     if (_started || _disposed) return;
     _started = true;
-    _lastTunnelUp = _tunnelBloc.state.tunnelUp;
+    final currentTunnel = _tunnelBloc.state;
+    _lastTunnelUp = currentTunnel.tunnelUp;
 
     _quickSettingsConnectSub = _vpnClient.quickSettingsConnectRequests.listen(
       (_) => _handleQuickSettingsConnectSignal(),
@@ -74,6 +76,15 @@ class HomeSessionCoordinator {
     _profilesSub = _profilesBloc.stream.listen(_handleProfilesState);
     _settingsSub = _settingsBloc.stream.listen(_handleSettingsState);
     _tunnelSub = _tunnelBloc.stream.listen(_handleTunnelState);
+
+    final selectWhenIdle = !currentTunnel.isBusyOrActive;
+    if (_profilesBloc.state.selectImportedProfileWhenIdle != selectWhenIdle) {
+      _profilesBloc.add(ProfilesImportSelectionPolicyChanged(selectWhenIdle));
+    }
+    if (currentTunnel.tunnelUp && !currentTunnel.stopRequested) {
+      _pendingAutoProbes = true;
+      _triggerPendingAutoProbesIfReady();
+    }
 
     unawaited(_consumePendingQuickSettingsConnect());
     if (_dueSubscriptionsInterval > Duration.zero) {
@@ -114,7 +125,10 @@ class HomeSessionCoordinator {
     required TunnelState tunnelState,
     required bool disableIpv6,
   }) {
-    if (settingsState.connectionMode == ConnectionMode.proxyOnly) {
+    final effectiveMode = tunnelState.isActiveForAction
+        ? tunnelState.connectionMode
+        : settingsState.connectionMode;
+    if (effectiveMode == ConnectionMode.proxyOnly) {
       final proxySettings = settingsState.proxySettings;
       final proxyPort = tunnelState.proxyExposure?.httpPort;
       final useProxyAuth =
@@ -186,6 +200,9 @@ class HomeSessionCoordinator {
     if (tunnelState.tunnelUp ||
         (tunnelState.awaitingTunnel && !tunnelState.tunnelUp)) {
       _tunnelBloc.add(const TunnelDisconnectRequested());
+      return;
+    }
+    if (settingsState.loading || profilesState.loading) {
       return;
     }
     final row = profilesState.activeProfileRow;
@@ -308,6 +325,7 @@ class HomeSessionCoordinator {
       }
     }
     _syncQuickSettings(state, _settingsBloc.state);
+    _triggerPendingAutoProbesIfReady();
   }
 
   void _handleSettingsState(SettingsState state) {
@@ -319,6 +337,17 @@ class HomeSessionCoordinator {
       _networkProbeBloc.add(const NetworkProbeIpCheckReset());
     }
     _syncQuickSettings(_profilesBloc.state, state);
+    _triggerPendingAutoProbesIfReady();
+  }
+
+  void _triggerPendingAutoProbesIfReady() {
+    if (_disposed || !_pendingAutoProbes) return;
+    if (_settingsBloc.state.loading || _profilesBloc.state.loading) return;
+    _pendingAutoProbes = false;
+    final current = _tunnelBloc.state;
+    if (!current.tunnelUp || current.stopRequested) return;
+    triggerConnectivityCheck(retryOnTransientFailure: true);
+    triggerIpCheck(retryOnTransientFailure: true);
   }
 
   void _handleTunnelState(TunnelState current) {
@@ -343,9 +372,10 @@ class HomeSessionCoordinator {
         }
       }
       _connectionAttemptActive = false;
-      triggerConnectivityCheck(retryOnTransientFailure: true);
-      triggerIpCheck(retryOnTransientFailure: true);
+      _pendingAutoProbes = true;
+      _triggerPendingAutoProbesIfReady();
     } else if (_lastTunnelUp && !current.tunnelUp) {
+      _pendingAutoProbes = false;
       _networkProbeBloc.add(const NetworkProbeAllReset());
     }
     final selectWhenIdle = !current.isBusyOrActive;

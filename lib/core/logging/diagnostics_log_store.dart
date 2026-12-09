@@ -21,7 +21,6 @@ class DiagnosticsLogStore {
 
   static const String prefsKeyLogsJson = 'logs_entries_json_v1';
   static const int _maxLines = 5000;
-  static const int _maxLegacyBlobBytes = 256 * 1024;
   static const Duration _flushInterval = Duration(milliseconds: 200);
   static final RegExp _lineHeaderPattern = RegExp(
     r'^(\S+) (DEBUG|INFO|WARNING|ERROR) (dart|kotlin|native)/(\S*) (.*)$',
@@ -30,11 +29,17 @@ class DiagnosticsLogStore {
   final SharedPreferences? _prefsOverride;
   final DiagnosticsBridge? _bridgeOverride;
   final ListQueue<LogEntry> _entries = ListQueue<LogEntry>();
+  final ListQueue<int> _entrySeqs = ListQueue<int>();
   final List<LogEntry> _pendingBridgeWrites = <LogEntry>[];
   final StreamController<List<LogEntry>> _controller =
       StreamController<List<LogEntry>>.broadcast();
   List<LogEntry>? _entriesCache;
   Timer? _flushTimer;
+  Future<void>? _inFlightBridgeFlush;
+  int _appendSeq = 0;
+  int _pendingMaxSeq = 0;
+  int _sentToBridgeSeq = 0;
+  int _clearGeneration = 0;
   bool _hasPendingEmit = false;
   bool _loaded = false;
   bool _disposed = false;
@@ -60,24 +65,40 @@ class DiagnosticsLogStore {
   }
 
   Future<void> loadPersisted() async {
-    if (_loaded) return;
+    if (_loaded || _disposed) return;
     _loaded = true;
+    final gen = _clearGeneration;
     final prefs = await _prefs();
+    if (_disposed || gen != _clearGeneration) return;
     final legacyRaw = prefs.getString(prefsKeyLogsJson);
     if (legacyRaw != null) {
       await _migrateLegacyLogs(prefs, legacyRaw);
+      if (_disposed || gen != _clearGeneration) return;
     }
 
+    await _inFlightBridgeFlush;
+    if (_disposed || gen != _clearGeneration) return;
+    final cutoffSeq = _sentToBridgeSeq;
     final tail = await _bridge.readLogTail(maxLines: _maxLines);
+    if (_disposed || gen != _clearGeneration) return;
     final loaded = _parseTail(tail);
     if (loaded.isEmpty && _entries.isEmpty) return;
 
-    final currentSessionEntries = List<LogEntry>.from(_entries);
+    final unpersistedEntries = <LogEntry>[];
+    final seqIt = _entrySeqs.iterator;
+    for (final entry in _entries) {
+      if (!seqIt.moveNext()) break;
+      if (seqIt.current > cutoffSeq) {
+        unpersistedEntries.add(entry);
+      }
+    }
     _entries.clear();
-    final merged = <LogEntry>[...loaded, ...currentSessionEntries];
+    _entrySeqs.clear();
+    final merged = <LogEntry>[...loaded, ...unpersistedEntries];
     final start = merged.length > _maxLines ? merged.length - _maxLines : 0;
     for (var i = start; i < merged.length; i++) {
       _entries.addLast(merged[i]);
+      _entrySeqs.addLast(_appendSeq);
     }
     _entriesCache = null;
     if (!_controller.isClosed) {
@@ -97,24 +118,32 @@ class DiagnosticsLogStore {
             tag: entry.tag,
             message: sanitizedMessage,
           );
+    _appendSeq += 1;
     _entries.addLast(sanitizedEntry);
+    _entrySeqs.addLast(_appendSeq);
     while (_entries.length > _maxLines) {
       _entries.removeFirst();
+      if (_entrySeqs.isNotEmpty) {
+        _entrySeqs.removeFirst();
+      }
     }
     _entriesCache = null;
     _hasPendingEmit = true;
     if (sanitizedEntry.source == LogSource.dart) {
       _pendingBridgeWrites.add(sanitizedEntry);
+      _pendingMaxSeq = _appendSeq;
     }
     _flushTimer ??= Timer(_flushInterval, _flush);
   }
 
   void clear() {
+    _clearGeneration += 1;
     _flushTimer?.cancel();
     _flushTimer = null;
     _pendingBridgeWrites.clear();
     _hasPendingEmit = false;
     _entries.clear();
+    _entrySeqs.clear();
     _entriesCache = const <LogEntry>[];
     if (!_controller.isClosed) {
       _controller.add(entries);
@@ -143,7 +172,16 @@ class DiagnosticsLogStore {
     if (_pendingBridgeWrites.isNotEmpty) {
       final batch = List<LogEntry>.from(_pendingBridgeWrites);
       _pendingBridgeWrites.clear();
-      unawaited(_sendBridgeBatchSafely(batch));
+      _sentToBridgeSeq = _pendingMaxSeq;
+      final flushFuture = _sendBridgeBatchSafely(batch);
+      _inFlightBridgeFlush = flushFuture;
+      unawaited(
+        flushFuture.whenComplete(() {
+          if (identical(_inFlightBridgeFlush, flushFuture)) {
+            _inFlightBridgeFlush = null;
+          }
+        }),
+      );
     }
   }
 
@@ -198,26 +236,18 @@ class DiagnosticsLogStore {
         }
       }
     } catch (_) {
-      // Preserve corrupt legacy blobs verbatim in a capped entry instead of dropping them.
+      // Never log raw corrupt JSON payloads which may contain unredacted secrets/hosts.
     }
+    final byteCount = utf8.encode(legacyRaw).length;
     return <LogEntry>[
       LogEntry(
         timestamp: DateTime.now(),
         level: LogLevel.warning,
         source: LogSource.dart,
         tag: 'LogsMigration',
-        message: 'legacy log blob (unparsed): ${_capUtf8Bytes(legacyRaw)}',
+        message: 'legacy log blob skipped (corrupt JSON, $byteCount bytes)',
       ),
     ];
-  }
-
-  String _capUtf8Bytes(String text) {
-    final bytes = utf8.encode(text);
-    if (bytes.length <= _maxLegacyBlobBytes) return text;
-    return utf8.decode(
-      bytes.sublist(0, _maxLegacyBlobBytes),
-      allowMalformed: true,
-    );
   }
 
   List<LogEntry> _parseTail(String tail) {
@@ -291,7 +321,7 @@ class DiagnosticsLogStore {
       level: _logLevelFromStorage(raw['level']),
       source: LogSource.parse(raw['source']?.toString()),
       tag: raw['tag']?.toString() ?? '',
-      message: raw['message']?.toString() ?? '',
+      message: redactLogMessage(raw['message']?.toString() ?? ''),
     );
   }
 

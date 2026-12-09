@@ -327,7 +327,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
               state.message != null &&
               state.message!.id > initialMessageId;
         })
-        .timeout(const Duration(seconds: 5));
+        .timeout(const Duration(seconds: 30));
     _profilesBloc.add(
       ProfilesImportRequested(
         ImportTransferRequest(
@@ -347,6 +347,8 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         AppL10n.of(context).profileImportTimedOut,
         error: true,
       );
+    } on StateError {
+      // Stream closed while importing (e.g. sheet disposed).
     }
   }
 
@@ -380,6 +382,8 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
         AppL10n.of(context).profileImportTimedOut,
         error: true,
       );
+    } on StateError {
+      // Stream closed while batch import was pending.
     }
   }
 
@@ -639,6 +643,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
       builder: (ctx) {
         final t = AppL10n.of(ctx);
         return AlertDialog(
+          scrollable: true,
           title: Text(t.exportTfp),
           content: Column(
             mainAxisSize: MainAxisSize.min,
@@ -1669,6 +1674,9 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile> {
       onPointerCancel: _handlePointerEnd,
       child: Semantics(
         checked: widget.multiSelect ? widget.checked : null,
+        onLongPress: widget.enabled && !widget.multiSelect
+            ? widget.onHoldTriggered
+            : null,
         child: ListTile(
           contentPadding: const EdgeInsetsDirectional.only(start: 32, end: 16),
           selected: widget.multiSelect ? widget.checked : widget.active,

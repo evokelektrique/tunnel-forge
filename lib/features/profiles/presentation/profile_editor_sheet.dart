@@ -120,6 +120,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   late final FocusNode _mtuFocusNode;
   late final List<FocusNode> _textInputFocusNodes;
   bool _anyTextInputFocused = false;
+  bool _pickingCert = false;
   bool _passwordVisible = false;
   bool _pskVisible = false;
   int _lastMessageId = 0;
@@ -748,10 +749,20 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     ProfileFormEvent Function(Uint8List bytes) eventBuilder,
   ) async {
     final bloc = context.read<ProfileFormBloc>();
-    if (bloc.state.importingCert) return;
+    if (_pickingCert || bloc.state.importingCert) return;
+    _pickingCert = true;
     try {
       final file = await FilePicker.pickFile(type: FileType.any);
       if (!mounted || file == null) return;
+      final knownSize = file.lengthSync();
+      if (knownSize != null && knownSize > 128 * 1024) {
+        showAppSnackBar(
+          this.context,
+          AppL10n.of(this.context).certImportInvalidFormat,
+          error: true,
+        );
+        return;
+      }
       final bytes = await file.readAsBytes();
       if (!mounted) return;
       bloc.add(eventBuilder(bytes));
@@ -762,6 +773,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         AppL10n.of(this.context).certImportInvalidFormat,
         error: true,
       );
+    } finally {
+      _pickingCert = false;
     }
   }
 
@@ -1448,7 +1461,8 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 ),
                 actions: [
                   TextButton(
-                    onPressed: state.loading || state.saving
+                    onPressed:
+                        state.loading || state.saving || state.importingCert
                         ? null
                         : () => context.read<ProfileFormBloc>().add(
                             const ProfileFormSaveRequested(),

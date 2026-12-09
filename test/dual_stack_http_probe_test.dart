@@ -97,51 +97,62 @@ void main() {
     );
 
     test(
-      'authenticates HTTP proxy challenges when proxy credentials are provided',
+      'authenticates HTTP proxy CONNECT when proxy credentials are provided even if tunnel stack is unknown',
       () async {
         final server = await ServerSocket.bind(InternetAddress.loopbackIPv4, 0);
         addTearDown(server.close);
         final expectedAuth =
             'Basic ${base64Encode(utf8.encode('user:secret'))}';
-        final authHeadersSeen = <String?>[];
+        final connectAuthSeen = <String?>[];
 
         unawaited(() async {
           await for (final socket in server) {
-            final buffer = StringBuffer();
-            await for (final chunk in socket) {
-              buffer.write(utf8.decode(chunk, allowMalformed: true));
-              if (buffer.toString().contains('\r\n\r\n')) break;
-            }
-            final lines = buffer.toString().split('\r\n');
-            String? authHeader;
-            for (final line in lines) {
-              final idx = line.indexOf(':');
-              if (idx > 0 &&
-                  line.substring(0, idx).trim().toLowerCase() ==
-                      'proxy-authorization') {
-                authHeader = line.substring(idx + 1).trim();
+            unawaited(() async {
+              final iterator = StreamIterator<List<int>>(socket);
+              final buf = <int>[];
+              while (await iterator.moveNext()) {
+                buf.addAll(iterator.current);
+                if (utf8
+                    .decode(buf, allowMalformed: true)
+                    .contains('\r\n\r\n')) {
+                  break;
+                }
               }
-            }
-            authHeadersSeen.add(authHeader);
-            if (authHeader == expectedAuth) {
+              final headerBlock = utf8.decode(buf, allowMalformed: true);
+              final lines = headerBlock.split('\r\n');
+              expect(lines.first, startsWith('CONNECT example.com:80 '));
+              String? authHeader;
+              for (final line in lines) {
+                final idx = line.indexOf(':');
+                if (idx > 0 &&
+                    line.substring(0, idx).trim().toLowerCase() ==
+                        'proxy-authorization') {
+                  authHeader = line.substring(idx + 1).trim();
+                }
+              }
+              connectAuthSeen.add(authHeader);
+              socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+              await socket.flush();
+              // Read inner HTTP GET request and reply with 204.
+              buf.clear();
+              while (await iterator.moveNext()) {
+                buf.addAll(iterator.current);
+                if (utf8
+                    .decode(buf, allowMalformed: true)
+                    .contains('\r\n\r\n')) {
+                  break;
+                }
+              }
               socket.write(
                 'HTTP/1.1 204 No Content\r\n'
                 'Content-Length: 0\r\n'
                 'Connection: close\r\n'
                 '\r\n',
               );
-            } else {
-              socket.write(
-                'HTTP/1.1 407 Proxy Authentication Required\r\n'
-                'Proxy-Authenticate: Basic realm="TunnelForge"\r\n'
-                'Content-Length: 0\r\n'
-                'Connection: close\r\n'
-                '\r\n',
-              );
-            }
-            await socket.flush();
-            await socket.close();
-            if (authHeader == expectedAuth) break;
+              await socket.flush();
+              await iterator.cancel();
+              await socket.close();
+            }());
           }
         }());
 
@@ -156,7 +167,7 @@ void main() {
 
         expect(result.reachable, isTrue);
         expect(result.statusCode, 204);
-        expect(authHeadersSeen, [null, expectedAuth]);
+        expect(connectAuthSeen, [expectedAuth, expectedAuth]);
       },
     );
 
@@ -541,6 +552,92 @@ void main() {
         expect(result.ipv4?.ip, '198.51.100.10');
         expect(result.ipv6?.ok, isTrue);
         expect(result.ipv6?.ip, '2001:db8::99');
+      },
+    );
+
+    test(
+      'dual-stack ping promotes IPv6 success when IPv4 fails and SocketHeaderReader caps >64 KiB',
+      () async {
+        final proxyServer = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(proxyServer.close);
+
+        unawaited(() async {
+          await for (final socket in proxyServer) {
+            unawaited(() async {
+              final iterator = StreamIterator<List<int>>(socket);
+              final buf = <int>[];
+              while (await iterator.moveNext()) {
+                buf.addAll(iterator.current);
+                if (utf8
+                    .decode(buf, allowMalformed: true)
+                    .contains('\r\n\r\n')) {
+                  break;
+                }
+              }
+              final headerBlock = utf8.decode(buf, allowMalformed: true);
+              if (headerBlock.toLowerCase().contains('x-tf-ip-family: ipv4')) {
+                socket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n');
+              } else {
+                socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+                await socket.flush();
+                buf.clear();
+                while (await iterator.moveNext()) {
+                  buf.addAll(iterator.current);
+                  if (utf8
+                      .decode(buf, allowMalformed: true)
+                      .contains('\r\n\r\n')) {
+                    break;
+                  }
+                }
+                socket.write(
+                  'HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n',
+                );
+              }
+              await socket.flush();
+              await iterator.cancel();
+              await socket.close();
+            }());
+          }
+        }());
+
+        final result = await DualStackHttpProbe().ping(
+          NetworkProbeRequest.localHttpProxy(
+            url: 'http://example.com/generate_204',
+            proxyPort: proxyServer.port,
+            tunnelIpStack: TunnelIpStack.dualStack,
+          ),
+        );
+        expect(result.reachable, isTrue);
+        expect(result.ipv4?.reachable, isFalse);
+        expect(result.ipv6?.reachable, isTrue);
+
+        // Verify SocketHeaderReader enforces 64 KiB header cap.
+        final oversizedServer = await ServerSocket.bind(
+          InternetAddress.loopbackIPv4,
+          0,
+        );
+        addTearDown(oversizedServer.close);
+        unawaited(() async {
+          final clientSock = await oversizedServer.first;
+          clientSock.add(
+            ascii.encode('HTTP/1.1 200 OK\r\nX-Pad: ${'a' * (65 * 1024)}'),
+          );
+          await clientSock.flush();
+          await clientSock.close();
+        }());
+        final s = await Socket.connect(
+          InternetAddress.loopbackIPv4,
+          oversizedServer.port,
+        );
+        addTearDown(s.destroy);
+        final reader = SocketHeaderReader(s);
+        await expectLater(
+          reader.readStatusCode(const Duration(seconds: 2)),
+          throwsA(isA<HttpException>()),
+        );
       },
     );
   });

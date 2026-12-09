@@ -116,10 +116,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
       onMissingSecrets: _handleMissingSecrets,
       onConnectionHaptic: _playConnectionHaptic,
     );
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted) return;
-      _coordinator.start();
-    });
+    _coordinator.start();
   }
 
   @override
@@ -405,6 +402,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
       builder: (ctx) {
         final t = AppL10n.of(ctx);
         return AlertDialog(
+          scrollable: true,
           title: Text(t.includeNativeCrashDumpTitle),
           content: Text(t.includeNativeCrashDumpBody),
           actions: [
@@ -654,8 +652,10 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                         key: const ValueKey<bool>(true),
                         builder: (context, logsState) {
                           final hasDebugLogs = logsState.entries.isNotEmpty;
+                          final compactActions =
+                              MediaQuery.textScalerOf(context).scale(14) > 18;
                           return Padding(
-                            padding: const EdgeInsets.only(right: 4),
+                            padding: const EdgeInsetsDirectional.only(end: 4),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
@@ -700,50 +700,97 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                                             Icons.filter_list_rounded,
                                             size: 20,
                                           ),
-                                          const SizedBox(width: 6),
-                                          Text(
-                                            logsState.levelLabel,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .labelMedium
-                                                ?.copyWith(
-                                                  color: Theme.of(context)
-                                                      .colorScheme
-                                                      .onSurfaceVariant,
-                                                ),
-                                          ),
+                                          if (!compactActions) ...[
+                                            const SizedBox(width: 6),
+                                            Text(
+                                              logsState.levelLabel,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .labelMedium
+                                                  ?.copyWith(
+                                                    color: Theme.of(context)
+                                                        .colorScheme
+                                                        .onSurfaceVariant,
+                                                  ),
+                                            ),
+                                          ],
                                         ],
                                       ),
                                     ),
                                   ),
                                 ),
-                                IconButton(
-                                  tooltip: logsState.wordWrap
-                                      ? t.wordWrapOff
-                                      : t.wordWrapOn,
-                                  onPressed: () => context.read<LogsBloc>().add(
-                                    const LogsWordWrapToggled(),
+                                if (compactActions)
+                                  PopupMenuButton<String>(
+                                    tooltip: MaterialLocalizations.of(
+                                      context,
+                                    ).moreButtonTooltip,
+                                    onSelected: (action) {
+                                      switch (action) {
+                                        case 'wrap':
+                                          context.read<LogsBloc>().add(
+                                            const LogsWordWrapToggled(),
+                                          );
+                                        case 'share':
+                                          if (hasDebugLogs) {
+                                            _shareDebugLogs(logsState);
+                                          }
+                                        case 'clear':
+                                          if (hasDebugLogs) {
+                                            _clearLogs();
+                                          }
+                                      }
+                                    },
+                                    itemBuilder: (context) => [
+                                      PopupMenuItem<String>(
+                                        value: 'wrap',
+                                        child: Text(
+                                          logsState.wordWrap
+                                              ? t.wordWrapOff
+                                              : t.wordWrapOn,
+                                        ),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        value: 'share',
+                                        enabled: hasDebugLogs,
+                                        child: Text(t.shareDebugLogs),
+                                      ),
+                                      PopupMenuItem<String>(
+                                        value: 'clear',
+                                        enabled: hasDebugLogs,
+                                        child: Text(t.clear),
+                                      ),
+                                    ],
+                                    icon: const Icon(Icons.more_vert),
+                                  )
+                                else ...[
+                                  IconButton(
+                                    tooltip: logsState.wordWrap
+                                        ? t.wordWrapOff
+                                        : t.wordWrapOn,
+                                    onPressed: () => context
+                                        .read<LogsBloc>()
+                                        .add(const LogsWordWrapToggled()),
+                                    icon: Icon(
+                                      logsState.wordWrap
+                                          ? Icons.wrap_text
+                                          : Icons.swap_horiz,
+                                    ),
                                   ),
-                                  icon: Icon(
-                                    logsState.wordWrap
-                                        ? Icons.wrap_text
-                                        : Icons.swap_horiz,
+                                  IconButton(
+                                    tooltip: t.shareDebugLogs,
+                                    onPressed: hasDebugLogs
+                                        ? () => _shareDebugLogs(logsState)
+                                        : null,
+                                    icon: const Icon(Icons.ios_share_rounded),
                                   ),
-                                ),
-                                IconButton(
-                                  tooltip: t.shareDebugLogs,
-                                  onPressed: hasDebugLogs
-                                      ? () => _shareDebugLogs(logsState)
-                                      : null,
-                                  icon: const Icon(Icons.ios_share_rounded),
-                                ),
-                                IconButton(
-                                  tooltip: t.clear,
-                                  onPressed: logsState.entries.isEmpty
-                                      ? null
-                                      : _clearLogs,
-                                  icon: const Icon(Icons.delete_outline),
-                                ),
+                                  IconButton(
+                                    tooltip: t.clear,
+                                    onPressed: logsState.entries.isEmpty
+                                        ? null
+                                        : _clearLogs,
+                                    icon: const Icon(Icons.delete_outline),
+                                  ),
+                                ],
                               ],
                             ),
                           );
@@ -787,7 +834,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                             summaryTitle: profileSummaryTitle,
                             summarySubtitle: profileSummarySubtitle,
                             protocol: activeProfile?.protocol,
-                            canStartConnection: profilesState.hasActiveProfile,
+                            canStartConnection:
+                                !settingsState.loading &&
+                                profilesState.hasActiveProfile,
                           ),
                           tunnel: ConnectionTunnelView(
                             connectionMode: settingsState.connectionMode,

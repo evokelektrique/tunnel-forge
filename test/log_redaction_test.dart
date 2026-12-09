@@ -72,4 +72,23 @@ void main() {
     expect(redacted, contains('caCert=[REDACTED]'));
     expect(redacted, contains('passphrase=[REDACTED]'));
   });
+
+  test('redacts two DNS servers, spaced usernames, and quoted JSON keys', () {
+    final redacted = redactLogMessage(
+      'Profile: server=vpn.corp.example user="alice smith" dns="dns1.corp[UDP],dns2.corp[DoH]" '
+      'json={"password":"secretpw","server":"hidden.example.com","uri":"https://a.example/x"}',
+    );
+    expect(redacted, isNot(contains('vpn.corp.example')));
+    expect(redacted, isNot(contains('alice')));
+    expect(redacted, isNot(contains('smith')));
+    expect(redacted, isNot(contains('dns1.corp')));
+    expect(redacted, isNot(contains('dns2.corp')));
+    expect(redacted, isNot(contains('secretpw')));
+    expect(redacted, isNot(contains('hidden.example.com')));
+    expect(redacted, isNot(contains('a.example')));
+    expect(redacted, contains('user="[REDACTED]"'));
+    expect(redacted, contains('dns="[REDACTED_HOST]"'));
+    expect(redacted, contains('"password":"[REDACTED]"'));
+    expect(redacted, contains('"server":"[REDACTED_HOST]"'));
+  });
 }

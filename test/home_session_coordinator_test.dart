@@ -246,4 +246,56 @@ void main() {
       expect(h.vpnClient.disconnectCalls, 1);
     },
   );
+
+  test(
+    'already-connected tunnel defers auto-probes until settings and profiles load and uses tunnel mode',
+    () async {
+      final h = await createHarness();
+      h.vpnClient.runtimeState = const TunnelRuntimeState(
+        state: VpnTunnelState.connected,
+        detail: 'Proxy ready',
+        connectionMode: ConnectionMode.proxyOnly,
+        attemptId: 'qs-1',
+        tunnelIpStack: TunnelIpStack.dualStack,
+        proxyExposure: ProxyExposure(
+          active: true,
+          bindAddress: '127.0.0.1',
+          displayAddress: '127.0.0.1',
+          httpPort: 18080,
+          socksPort: 11080,
+          lanRequested: false,
+          lanActive: false,
+        ),
+      );
+      h.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // Before settings/profiles finish loading, primaryAction does not launch and probes wait.
+      h.coordinator.start();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(h.probe.pingCalls, isEmpty);
+      expect(h.probe.ipCalls, isEmpty);
+
+      // Build probe request directly: must follow active tunnel mode (proxyOnly), not default settings mode.
+      final activeReq = HomeSessionCoordinator.buildProbeRequest(
+        endpoint: const ConnectivityCheckSettings(),
+        settingsState: h.settingsBloc.state,
+        tunnelState: h.tunnelBloc.state,
+        disableIpv6: false,
+      );
+      expect(activeReq.route, NetworkProbeRoute.localHttpProxy);
+      expect(activeReq.proxyPort, 18080);
+
+      h.profilesBloc.add(const ProfilesStarted());
+      h.settingsBloc.add(const SettingsStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(h.probe.pingCalls, hasLength(1));
+      expect(h.probe.ipCalls, hasLength(1));
+      expect(
+        h.probe.pingCalls.single.request.route,
+        NetworkProbeRoute.localHttpProxy,
+      );
+    },
+  );
 }

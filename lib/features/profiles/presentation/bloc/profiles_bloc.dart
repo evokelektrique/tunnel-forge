@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:bloc/bloc.dart';
 import 'package:equatable/equatable.dart';
+import 'package:flutter/foundation.dart' show listEquals;
 
 import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
@@ -1350,6 +1351,7 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         preferredActiveId: state.activeProfileId,
         showLoading: false,
       );
+      await _subscriptionBridge?.syncSchedules(state.subscriptions);
       final msg = error.localizedMessage(t);
       emit(
         state.copyWith(
@@ -1364,6 +1366,12 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
         LogLevel.warning,
         'Subscription update failed id=${event.subscription.id} error=${error.runtimeType}',
       );
+      await _reloadProfiles(
+        emit,
+        preferredActiveId: state.activeProfileId,
+        showLoading: false,
+      );
+      await _subscriptionBridge?.syncSchedules(state.subscriptions);
       final msg = t.couldNotSaveSubscription;
       emit(
         state.copyWith(
@@ -1516,6 +1524,11 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
       emit(state.copyWith(updatingSubscriptionIds: nextUpdating));
     } catch (_) {
       outcome = SubscriptionContract.outcomeRetry;
+      await _reloadProfiles(
+        emit,
+        preferredActiveId: state.activeProfileId,
+        showLoading: false,
+      );
       final nextUpdating = Set<String>.of(state.updatingSubscriptionIds)
         ..remove(event.subscriptionId);
       emit(state.copyWith(updatingSubscriptionIds: nextUpdating));
@@ -1588,7 +1601,7 @@ class ProfilesBloc extends Bloc<ProfilesEvent, ProfilesState> {
     final loadedSubscriptions = await subsStore.loadSubscriptions();
 
     if (pendingSummaries.isNotEmpty ||
-        loadedSubscriptions != state.subscriptions) {
+        !listEquals(loadedSubscriptions, state.subscriptions)) {
       final previousActiveId = state.activeProfileId;
       final previousActiveRow = state.activeProfileRow;
       await _reloadProfiles(

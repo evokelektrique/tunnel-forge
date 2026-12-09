@@ -94,6 +94,7 @@ class _TunnelForgeAppState extends State<TunnelForgeApp>
     );
     _languageController = AppLanguageController(
       onLocaleLoaded: (loaded) {
+        if (!mounted) return;
         unawaited(
           _locator<AppInfoBridge>().setAppLocale(
             loaded == null ? null : AppLanguageController.localeTag(loaded),
@@ -268,10 +269,14 @@ void _appendGlobalError(String tag, Object error, StackTrace? stack) {
 
 void installGlobalErrorHooks() {
   FlutterError.onError = (FlutterErrorDetails details) {
-    FlutterError.presentError(details);
-    debugPrint('FlutterError: ${details.exceptionAsString()}');
+    if (!kReleaseMode) {
+      FlutterError.presentError(details);
+    }
+    debugPrint(
+      'FlutterError: ${redactLogMessage(details.exceptionAsString())}',
+    );
     if (details.stack != null) {
-      debugPrintStack(stackTrace: details.stack);
+      debugPrint(redactLogMessage('${details.stack}'));
     }
     _appendGlobalError(
       'FlutterError',
@@ -281,8 +286,8 @@ void installGlobalErrorHooks() {
   };
 
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
-    debugPrint('PlatformDispatcher.onError: $error');
-    debugPrintStack(stackTrace: stack);
+    debugPrint('PlatformDispatcher.onError: ${redactLogMessage('$error')}');
+    debugPrint(redactLogMessage('$stack'));
     _appendGlobalError('PlatformDispatcher', error, stack);
     return true;
   };

@@ -587,7 +587,11 @@ class AppUpdateBloc extends Bloc<AppUpdateEvent, AppUpdateState> {
   ) async {
     if (!state.updaterEnabled) return;
     final current = state.downloadState;
-    if (current.phase != AppUpdateDialogPhase.readyToInstall) return;
+    final canInstall =
+        current.phase == AppUpdateDialogPhase.readyToInstall ||
+        (current.phase == AppUpdateDialogPhase.failed &&
+            current.errorCode == 'install_failed');
+    if (!canInstall) return;
     final fileName = current.downloadedFileName;
     if (fileName == null || fileName.isEmpty) return;
 
@@ -692,7 +696,10 @@ class AppUpdateBloc extends Bloc<AppUpdateEvent, AppUpdateState> {
     Emitter<AppUpdateState> emit,
   ) {
     final current = state.downloadState;
-    if (current.phase == AppUpdateDialogPhase.idle) return;
+    if (current.phase != AppUpdateDialogPhase.downloading &&
+        current.phase != AppUpdateDialogPhase.verifying) {
+      return;
+    }
     final payload = event.event;
     switch (payload.phase) {
       case AppUpdateDownloadEventPhase.downloading:

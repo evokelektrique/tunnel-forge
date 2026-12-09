@@ -992,5 +992,62 @@ void main() {
         });
       },
     );
+
+    testWidgets(
+      'compact 360dp confirmation dialog and scaled Logs actions fit without overflow at 2.0x text scale',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 640));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await _withSemantics(tester, () async {
+          await tester.pumpWidget(
+            _wrapScreen(
+              locale: const Locale('fa'),
+              textScale: 2.0,
+              disableAnimations: true,
+              child: Builder(
+                builder: (context) {
+                  final t = AppL10n.of(context);
+                  return Scaffold(
+                    appBar: AppBar(
+                      title: Text(t.logs),
+                      actions: [
+                        PopupMenuButton<String>(
+                          tooltip: MaterialLocalizations.of(
+                            context,
+                          ).moreButtonTooltip,
+                          itemBuilder: (ctx) => [
+                            PopupMenuItem(
+                              value: 'wrap',
+                              child: Text(t.wordWrapOn),
+                            ),
+                            PopupMenuItem(
+                              value: 'share',
+                              child: Text(t.shareDebugLogs),
+                            ),
+                          ],
+                          icon: const Icon(Icons.more_vert),
+                        ),
+                      ],
+                    ),
+                    body: AlertDialog(
+                      scrollable: true,
+                      title: Text(t.includeNativeCrashDumpTitle),
+                      content: Text(t.includeNativeCrashDumpBody),
+                      actions: [
+                        TextButton(onPressed: () {}, child: Text(t.noLabel)),
+                        FilledButton(onPressed: () {}, child: Text(t.yesLabel)),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          await _expectGuidelines(tester);
+        });
+      },
+    );
   });
 }

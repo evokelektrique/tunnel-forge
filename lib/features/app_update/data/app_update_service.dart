@@ -19,7 +19,17 @@ class AppUpdateService {
        _bridge = bridge ?? AppUpdateBridge(),
        _ownsBridge = bridge == null || ownsBridge;
 
+  static const int maxReleaseJsonBytes = 2 * 1024 * 1024;
+  static const int maxChecksumBytes = 256 * 1024;
+  static const int _maxRedirects = 5;
+  static const Duration _requestTotalTimeout = Duration(seconds: 15);
   static const Set<String> _allowedAssetHosts = <String>{
+    'github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+  };
+  static const Set<String> _allowedFetchHosts = <String>{
+    'api.github.com',
     'github.com',
     'objects.githubusercontent.com',
     'release-assets.githubusercontent.com',
@@ -149,7 +159,9 @@ class AppUpdateService {
     final uri = Uri.tryParse(rawUrl.trim());
     if (!_isAllowedAssetUri(uri)) return null;
     try {
-      final body = await _fetcher(uri!);
+      final body = _hasCustomFetcher
+          ? await _fetcher(uri!)
+          : await _fetchText(uri!, maxBytes: maxChecksumBytes);
       return parseSha256FromChecksumText(
         body,
         targetAssetName,
@@ -159,6 +171,8 @@ class AppUpdateService {
       return null;
     }
   }
+
+  bool get _hasCustomFetcher => !identical(_fetcher, _fetchText);
 
   static String? parseSha256FromChecksumText(
     String text,
@@ -191,7 +205,40 @@ class AppUpdateService {
       return false;
     }
     if (uri.userInfo.isNotEmpty) return false;
+    if (uri.hasPort && uri.port != 443) return false;
     return _allowedAssetHosts.contains(uri.host.toLowerCase());
+  }
+
+  static bool isAllowedFetchUri(Uri? uri) {
+    if (uri == null || !uri.hasScheme || uri.scheme.toLowerCase() != 'https') {
+      return false;
+    }
+    if (uri.userInfo.isNotEmpty) return false;
+    if (uri.hasPort && uri.port != 443) return false;
+    return _allowedFetchHosts.contains(uri.host.toLowerCase());
+  }
+
+  static Future<String> readResponseTextBounded(
+    Stream<List<int>> stream, {
+    required int maxBytes,
+    required Duration Function() remaining,
+  }) async {
+    final bytes = <int>[];
+    Future<void> collect() async {
+      await for (final chunk in stream) {
+        remaining();
+        if (bytes.length + chunk.length > maxBytes) {
+          throw const AppUpdateException(
+            kind: AppUpdateErrorKind.response,
+            userMessage: 'GitHub Releases response exceeded size limit.',
+          );
+        }
+        bytes.addAll(chunk);
+      }
+    }
+
+    await collect().timeout(remaining());
+    return utf8.decode(bytes);
   }
 
   AppReleaseInfo? _parseRelease(Map<String, dynamic> json) {
@@ -241,30 +288,82 @@ class AppUpdateService {
     );
   }
 
-  static Future<String> _fetchText(Uri uri) async {
+  static Future<String> _fetchText(
+    Uri uri, {
+    int maxBytes = maxReleaseJsonBytes,
+  }) async {
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 5);
+    final deadline = DateTime.now().add(_requestTotalTimeout);
+    Duration remaining() {
+      final left = deadline.difference(DateTime.now());
+      if (left <= Duration.zero) {
+        throw TimeoutException('GitHub Releases request timed out.');
+      }
+      return left;
+    }
+
     try {
-      final isApi = uri.host.toLowerCase() == 'api.github.com';
-      final request = await client.getUrl(uri);
-      request.headers.set(
-        HttpHeaders.acceptHeader,
-        isApi ? 'application/json' : 'text/plain, */*',
-      );
-      request.headers.set(HttpHeaders.userAgentHeader, 'TunnelForgeApp/1.0');
-      if (isApi) {
-        request.headers.set('X-GitHub-Api-Version', '2022-11-28');
-      }
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      if (response.statusCode < 200 || response.statusCode >= 300) {
-        throw AppUpdateException(
-          kind: AppUpdateErrorKind.http,
-          userMessage: 'GitHub Releases returned HTTP ${response.statusCode}.',
-          statusCode: response.statusCode,
-          details: body.isEmpty ? null : body,
+      var currentUri = uri;
+      for (var redirects = 0; ; redirects += 1) {
+        if (!isAllowedFetchUri(currentUri)) {
+          throw const AppUpdateException(
+            kind: AppUpdateErrorKind.response,
+            userMessage: 'GitHub Releases redirected to an untrusted host.',
+          );
+        }
+        final isApi = currentUri.host.toLowerCase() == 'api.github.com';
+        final request = await client.getUrl(currentUri).timeout(remaining());
+        request.followRedirects = false;
+        request.headers.set(
+          HttpHeaders.acceptHeader,
+          isApi ? 'application/json' : 'text/plain, */*',
         );
+        request.headers.set(HttpHeaders.userAgentHeader, 'TunnelForgeApp/1.0');
+        if (isApi) {
+          request.headers.set('X-GitHub-Api-Version', '2022-11-28');
+        }
+        final response = await request.close().timeout(remaining());
+        final status = response.statusCode;
+        if (status == HttpStatus.movedPermanently ||
+            status == HttpStatus.found ||
+            status == HttpStatus.movedTemporarily ||
+            status == HttpStatus.seeOther ||
+            status == HttpStatus.temporaryRedirect ||
+            status == HttpStatus.permanentRedirect) {
+          final location = response.headers.value(HttpHeaders.locationHeader);
+          await response
+              .listen((_) {}, onError: (_) {}, cancelOnError: true)
+              .cancel();
+          if (redirects >= _maxRedirects) {
+            throw const AppUpdateException(
+              kind: AppUpdateErrorKind.response,
+              userMessage: 'GitHub Releases returned too many redirects.',
+            );
+          }
+          if (location == null || location.trim().isEmpty) {
+            throw const AppUpdateException(
+              kind: AppUpdateErrorKind.response,
+              userMessage: 'GitHub Releases returned an invalid redirect.',
+            );
+          }
+          currentUri = currentUri.resolve(location.trim());
+          continue;
+        }
+        final body = await readResponseTextBounded(
+          response,
+          maxBytes: maxBytes,
+          remaining: remaining,
+        );
+        if (status < 200 || status >= 300) {
+          throw AppUpdateException(
+            kind: AppUpdateErrorKind.http,
+            userMessage: 'GitHub Releases returned HTTP $status.',
+            statusCode: status,
+            details: body.isEmpty ? null : body,
+          );
+        }
+        return body;
       }
-      return body;
     } on TimeoutException {
       throw const AppUpdateException(
         kind: AppUpdateErrorKind.timeout,

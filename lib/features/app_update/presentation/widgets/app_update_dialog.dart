@@ -157,8 +157,14 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
                 onPressed: switch (phase) {
                   AppUpdateDialogPhase.ready ||
                   AppUpdateDialogPhase.failed => () {
+                    final retryInstall =
+                        phase == AppUpdateDialogPhase.failed &&
+                        downloadState.errorCode == 'install_failed' &&
+                        (downloadState.downloadedFileName?.isNotEmpty ?? false);
                     context.read<AppUpdateBloc>().add(
-                      const AppUpdateDownloadRequested(),
+                      retryInstall
+                          ? const AppUpdateInstallRequested()
+                          : const AppUpdateDownloadRequested(),
                     );
                   },
                   AppUpdateDialogPhase.readyToInstall => () {
@@ -200,7 +206,9 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
       AppUpdateDialogPhase.failed => switch (state.errorCode) {
         'sha256_mismatch' => t.updateSha256Mismatch,
         'install_failed' => t.updateInstallLaunchFailed,
-        _ => state.errorMessage ?? t.updateDownloadFailed,
+        'network_error' => t.updateErrorNetwork,
+        'timeout' => t.updateErrorTimeout,
+        _ => t.updateDownloadFailed,
       },
       _ => '',
     };

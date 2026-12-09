@@ -214,8 +214,10 @@ class _SettingsPanelState extends State<SettingsPanel>
     _proxyAuthPasswordController = TextEditingController(
       text: widget.connection.proxySettings.authPassword,
     );
-    _proxyAuthUsernameFocusNode = FocusNode();
-    _proxyAuthPasswordFocusNode = FocusNode();
+    _proxyAuthUsernameFocusNode = FocusNode()
+      ..addListener(_handleProxyAuthFocusChanged);
+    _proxyAuthPasswordFocusNode = FocusNode()
+      ..addListener(_handleProxyAuthFocusChanged);
     _connectivityUrlController = TextEditingController(
       text: widget.connection.connectivityCheckSettings.url,
     );
@@ -280,10 +282,12 @@ class _SettingsPanelState extends State<SettingsPanel>
       );
     }
     if (oldConn.proxySettings.authUsername != conn.proxySettings.authUsername &&
+        !_proxyAuthUsernameFocusNode.hasFocus &&
         _proxyAuthUsernameController.text != conn.proxySettings.authUsername) {
       _proxyAuthUsernameController.text = conn.proxySettings.authUsername;
     }
     if (oldConn.proxySettings.authPassword != conn.proxySettings.authPassword &&
+        !_proxyAuthPasswordFocusNode.hasFocus &&
         _proxyAuthPasswordController.text != conn.proxySettings.authPassword) {
       _proxyAuthPasswordController.text = conn.proxySettings.authPassword;
     }
@@ -349,6 +353,8 @@ class _SettingsPanelState extends State<SettingsPanel>
 
   @override
   void dispose() {
+    _commitProxyPortsOnDispose();
+    _commitProxyAuth();
     _commitConnectivitySettingsIfValid();
     _commitIpCheckSettingsIfValid();
     for (final node in _textInputFocusNodes) {
@@ -357,8 +363,12 @@ class _SettingsPanelState extends State<SettingsPanel>
     _tabController.animation?.removeListener(_handleTabControllerAnimationTick);
     _tabController.dispose();
     _pageController.dispose();
-    _proxyAuthUsernameFocusNode.dispose();
-    _proxyAuthPasswordFocusNode.dispose();
+    _proxyAuthUsernameFocusNode
+      ..removeListener(_handleProxyAuthFocusChanged)
+      ..dispose();
+    _proxyAuthPasswordFocusNode
+      ..removeListener(_handleProxyAuthFocusChanged)
+      ..dispose();
     _connectivityUrlFocusNode
       ..removeListener(_handleConnectivityUrlFocusChanged)
       ..dispose();
@@ -1101,9 +1111,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                   focusNode: _proxyAuthUsernameFocusNode,
                   enabled: !conn.routingLocked,
                   decoration: InputDecoration(labelText: t.proxyAuthUsername),
-                  onChanged: (value) => actions.onProxySettingsChanged(
-                    conn.proxySettings.copyWith(authUsername: value),
-                  ),
+                  onFieldSubmitted: (_) => _commitProxyAuth(),
                 ),
               ),
               const SizedBox(height: 12),
@@ -1131,9 +1139,7 @@ class _SettingsPanelState extends State<SettingsPanel>
                       ),
                     ),
                   ),
-                  onChanged: (value) => actions.onProxySettingsChanged(
-                    conn.proxySettings.copyWith(authPassword: value),
-                  ),
+                  onFieldSubmitted: (_) => _commitProxyAuth(),
                 ),
               ),
               if (!conn.proxySettings.hasCompleteAuthCredentials) ...[
@@ -1150,12 +1156,15 @@ class _SettingsPanelState extends State<SettingsPanel>
             const SizedBox(height: 12),
             _sectionHeading(t.proxyEndpoints),
             const SizedBox(height: 8),
-            _cardText(
-              [
-                'HTTP: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxyHttpPort)).join(', ')}',
-                'SOCKS5: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxySocksPort)).join(', ')}',
-                proxyEndpointStatus,
-              ].join('\n'),
+            Directionality(
+              textDirection: TextDirection.ltr,
+              child: _cardText(
+                [
+                  'HTTP: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxyHttpPort)).join(', ')}',
+                  'SOCKS5: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxySocksPort)).join(', ')}',
+                  proxyEndpointStatus,
+                ].join('\n'),
+              ),
             ),
           ],
         ),
@@ -1568,6 +1577,7 @@ class _SettingsPanelState extends State<SettingsPanel>
     final granted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(t.updateCheckConsentTitle),
         content: Text(t.updateCheckConsentMessage),
         actions: [
@@ -1726,6 +1736,51 @@ class _SettingsPanelState extends State<SettingsPanel>
       return true;
     }
     return false;
+  }
+
+  void _handleProxyAuthFocusChanged() {
+    if (!_proxyAuthUsernameFocusNode.hasFocus ||
+        !_proxyAuthPasswordFocusNode.hasFocus) {
+      _commitProxyAuth();
+    }
+  }
+
+  void _commitProxyAuth() {
+    if (widget.connection.routingLocked) return;
+    final current = widget.connection.proxySettings;
+    final nextUsername = _proxyAuthUsernameController.text;
+    final nextPassword = _proxyAuthPasswordController.text;
+    if (nextUsername == current.authUsername &&
+        nextPassword == current.authPassword) {
+      return;
+    }
+    widget.actions.onProxySettingsChanged(
+      current.copyWith(authUsername: nextUsername, authPassword: nextPassword),
+    );
+  }
+
+  void _commitProxyPortsOnDispose() {
+    if (widget.connection.routingLocked) return;
+    _httpPortSlot.cancelPendingCheck();
+    _socksPortSlot.cancelPendingCheck();
+    final httpPort = ProxySettings.parseValidPort(
+      _httpPortSlot.controller.text,
+    );
+    final socksPort = ProxySettings.parseValidPort(
+      _socksPortSlot.controller.text,
+    );
+    if (httpPort == null || socksPort == null || httpPort == socksPort) return;
+    if (_httpPortSlot.inUsePort == httpPort ||
+        _socksPortSlot.inUsePort == socksPort) {
+      return;
+    }
+    final proxySettings = widget.connection.proxySettings;
+    if (httpPort != proxySettings.httpPort ||
+        socksPort != proxySettings.socksPort) {
+      widget.actions.onProxySettingsChanged(
+        proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
+      );
+    }
   }
 
   void _handlePortFieldChanged(_ProxyPortSlot changedSlot) {
