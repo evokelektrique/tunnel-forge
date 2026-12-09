@@ -164,3 +164,4 @@ $RECYCLE.BIN/
 # Version control & migration scratch
 .svn/
 migrate_working_dir/
+skills-lock.json
