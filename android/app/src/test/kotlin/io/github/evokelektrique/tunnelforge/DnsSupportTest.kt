@@ -129,22 +129,63 @@ class DnsSupportTest {
     fun acceptsIpv4AndIpv6LiteralsAcrossAllDnsProtocols() {
         val validConfigs =
             listOf(
+                DnsServerConfig("1.0.0.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("10.0.0.53", DnsProtocol.dnsOverTcp),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("[2606:4700:4700::1111]", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("fd00::53", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverTls),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverTls),
+                DnsServerConfig("dns.google", DnsProtocol.dnsOverTls),
+                DnsServerConfig("dns.xn--mgba3a4f16a", DnsProtocol.dnsOverTls),
                 DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("https://[2606:4700:4700::1111]/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://[2606:4700:4700::1111]:443/dns-query", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("https://1.1.1.1/dns-query", DnsProtocol.dnsOverHttps),
             )
         for (config in validConfigs) {
             assertTrue("Expected valid: $config", DnsConfigSupport.isValid(config))
         }
-        assertFalse(
-            DnsConfigSupport.isValid(
+
+        val invalidConfigs =
+            listOf(
+                DnsServerConfig("dns.google", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("abc", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("1.2.3", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("1.2.3.4.5", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("256.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("01.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("0.0.0.0", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("127.0.0.1", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("169.254.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("224.0.0.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("255.255.255.255", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::1", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("fe80::1", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("fe80::1%wlan0", DnsProtocol.dnsOverUdp),
-            ),
+                DnsServerConfig("ff02::1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::ffff:1.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("dns", DnsProtocol.dnsOverTls),
+                DnsServerConfig("localhost", DnsProtocol.dnsOverTls),
+                DnsServerConfig("foo.123", DnsProtocol.dnsOverTls),
+                DnsServerConfig("127.0.0.1", DnsProtocol.dnsOverTls),
+                DnsServerConfig("https://dns/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://foo.123/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:0/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:70000/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://127.0.0.1/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://[::1]/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google/dns query", DnsProtocol.dnsOverHttps),
+            )
+        for (config in invalidConfigs) {
+            assertFalse("Expected invalid: $config", DnsConfigSupport.isValid(config))
+        }
+        assertEquals(
+            "DNS 1 must be an IPv4 or IPv6 address for DNS-over-UDP",
+            DnsConfigSupport.validationMessage("DNS 1", DnsServerConfig("dns.google", DnsProtocol.dnsOverUdp)),
         )
     }
 

@@ -19,9 +19,11 @@ import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
 import 'package:tunnel_forge/features/app_update/presentation/bloc/app_update_bloc.dart';
 import 'package:tunnel_forge/features/app_update/presentation/widgets/app_update_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/connection_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/logs_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/tunnel_error_dialog.dart';
 import 'package:tunnel_forge/features/onboarding/presentation/bloc/onboarding_bloc.dart';
 import 'package:tunnel_forge/features/onboarding/presentation/pages/onboarding_page.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
@@ -31,6 +33,7 @@ import 'package:tunnel_forge/features/profiles/presentation/profile_editor_sheet
 import 'package:tunnel_forge/features/profiles/presentation/profile_picker_sheet.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/features/subscriptions/presentation/subscription_editor_view.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
 
@@ -406,6 +409,111 @@ void main() {
         await _expectGuidelines(tester);
       });
     });
+
+    testWidgets(
+      'ConnectionPanel waitingForNetwork shows dots and meets guidelines',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final theme in [
+            appTheme(Brightness.light),
+            appTheme(Brightness.dark),
+            appTheme(Brightness.light, highContrast: true),
+            appTheme(Brightness.dark, highContrast: true),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                theme: theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: Scaffold(
+                  body: Builder(
+                    builder: (context) {
+                      final t = Theme.of(context);
+                      return ConnectionPanel(
+                        profile: const ConnectionProfileView(
+                          loading: false,
+                          summaryTitle: 'Office VPN',
+                          summarySubtitle: 'vpn.example.com',
+                          protocol: TunnelProtocol.l2tp,
+                          canStartConnection: true,
+                        ),
+                        tunnel: const ConnectionTunnelView(
+                          busy: false,
+                          tunnelUp: false,
+                          awaitingTunnel: true,
+                          stopRequested: false,
+                          recoveryPhase: TunnelRecoveryPhase.waitingForNetwork,
+                          statusLabel: 'Waiting for network',
+                        ),
+                        actions: ConnectionPanelActions(
+                          onOpenProfilePicker: () {},
+                          onPrimary: () {},
+                          onUnavailablePrimaryTap: () {},
+                          onConnectivityTap: () {},
+                        ),
+                        colorScheme: t.colorScheme,
+                        textTheme: t.textTheme,
+                      );
+                    },
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            expect(
+              find.byKey(const ValueKey('vpn_waiting_dots')),
+              findsOneWidget,
+            );
+            expect(find.byKey(const ValueKey('vpn_progress')), findsNothing);
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
+    testWidgets(
+      'TunnelErrorDialog pill Close button meets guidelines across themes and 2.0x scale',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final theme in [
+            appTheme(Brightness.light),
+            appTheme(Brightness.dark),
+            appTheme(Brightness.light, highContrast: true),
+            appTheme(Brightness.dark, highContrast: true),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                theme: theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: const Scaffold(
+                  body: TunnelErrorDialog(
+                    failure: TunnelFailure(
+                      namespace: 'engine',
+                      code: '1',
+                      detail: 'Negotiation timed out',
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            expect(find.byIcon(Icons.ios_share_rounded), findsNothing);
+            final closeButton = find.byKey(
+              const Key('tunnel_error_close_button'),
+            );
+            expect(closeButton, findsOneWidget);
+            expect(
+              tester.getSize(closeButton).height,
+              greaterThanOrEqualTo(50),
+            );
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
 
     testWidgets('OnboardingPage meets guidelines across steps and 2.0x scale', (
       tester,

@@ -358,14 +358,16 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         controller: controller,
         focusNode: focusNode,
         enabled: !dnsAutomatic,
-        keyboardType: TextInputType.text,
+        keyboardType: TextInputType.url,
+        autocorrect: false,
+        enableSuggestions: false,
         onChanged: onChanged,
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
           floatingLabelBehavior: FloatingLabelBehavior.always,
-          errorText: errorText,
-          errorMaxLines: 2,
+          contentPadding: const EdgeInsets.fromLTRB(12, 16, 12, 12),
+          error: errorText != null ? const SizedBox.shrink() : null,
         ),
       ),
     );
@@ -374,21 +376,33 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
       child: InputDecorator(
         key: ValueKey('dns_protocol_$label'),
         isEmpty: false,
+        expands: !stackVertically,
         decoration: InputDecoration(
           enabled: !dnsAutomatic,
           labelText: stackVertically ? t.dnsProtocolLabel(label) : null,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 2,
-          ),
+          contentPadding: stackVertically
+              ? const EdgeInsets.fromLTRB(12, 16, 12, 12)
+              : const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
         ),
         child: DropdownButtonHideUnderline(
           child: DropdownButton<DnsProtocol>(
             value: protocol,
             isExpanded: true,
+            itemHeight: null,
             alignment: AlignmentDirectional.centerStart,
             borderRadius: BorderRadius.circular(12),
             onChanged: dnsAutomatic ? null : onProtocolChanged,
+            selectedItemBuilder: (context) => DnsProtocol.orderedValues
+                .map(
+                  (value) => Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: Text(
+                      value.shortLabel,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                )
+                .toList(growable: false),
             items: DnsProtocol.orderedValues
                 .map(
                   (value) => DropdownMenuItem<DnsProtocol>(
@@ -408,24 +422,61 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
       ),
     );
 
-    if (stackVertically) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [hostField, const SizedBox(height: 10), protocolDropdown],
-      );
-    }
+    final Widget controls = stackVertically
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [hostField, const SizedBox(height: 10), protocolDropdown],
+          )
+        : IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: Center(child: hostField)),
+                const SizedBox(width: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: 118,
+                    maxWidth: 148,
+                  ),
+                  child: IntrinsicWidth(child: protocolDropdown),
+                ),
+              ],
+            ),
+          );
 
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    // Keep tree depth constant when errorText toggles so TextField never loses focus.
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(child: hostField),
-        const SizedBox(width: 12),
-        ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 118, maxWidth: 148),
-          child: IntrinsicWidth(child: protocolDropdown),
-        ),
+        controls,
+        if (errorText != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 12, 0),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                errorText,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
+              ),
+            ),
+          ),
       ],
     );
+  }
+
+  String _dnsHint(DnsProtocol protocol, {required bool isPrimary}) {
+    return switch (protocol) {
+      DnsProtocol.dnsOverUdp ||
+      DnsProtocol.dnsOverTcp => isPrimary ? '1.1.1.1' : '8.8.8.8',
+      DnsProtocol.dnsOverTls => isPrimary ? 'dns.google' : 'one.one.one.one',
+      DnsProtocol.dnsOverHttps =>
+        isPrimary
+            ? 'https://dns.google/dns-query'
+            : 'https://cloudflare-dns.com/dns-query',
+    };
   }
 
   Widget _dnsSection(
@@ -434,18 +485,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     ThemeData theme,
     TextTheme tt,
   ) {
-    final t = AppL10n.of(context);
     return Column(
       key: const Key('dns_servers_section'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          t.dnsHelp,
-          style: tt.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 12),
         _dnsRow(
           context: context,
           controller: _dns1Controller,
@@ -453,7 +496,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           protocol: state.dns1Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 1',
-          hint: t.dns1Hint,
+          hint: _dnsHint(state.dns1Protocol, isPrimary: true),
           errorText: state.dns1ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
             ProfileFormDraftUpdated(dns1: value),
@@ -472,7 +515,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           protocol: state.dns2Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 2',
-          hint: t.dns2Hint,
+          hint: _dnsHint(state.dns2Protocol, isPrimary: false),
           errorText: state.dns2ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
             ProfileFormDraftUpdated(dns2: value),

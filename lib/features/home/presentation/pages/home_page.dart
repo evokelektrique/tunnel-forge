@@ -234,10 +234,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
         showDialog<void>(
           context: context,
           barrierDismissible: true,
-          builder: (_) => TunnelErrorDialog(
-            failure: failure,
-            onExportLogs: () => _shareDebugLogs(context.read<LogsBloc>().state),
-          ),
+          builder: (_) => TunnelErrorDialog(failure: failure),
         ),
       );
     } else {
@@ -477,12 +474,10 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     if (tunnelState.stopRequested) return t.canceling;
     if (tunnelState.busy && tunnelState.tunnelUp) return t.disconnecting;
     if (tunnelState.recoveryPhase == TunnelRecoveryPhase.waitingForNetwork) {
-      return connectionMode == ConnectionMode.vpnTunnel
-          ? t.waitingForNetworkBlocking
-          : t.waitingForNetwork;
+      return t.waitingForNetwork;
     }
     if (tunnelState.recoveryPhase == TunnelRecoveryPhase.reconnecting) {
-      return t.reconnectingTapCancel;
+      return t.reconnecting;
     }
     if (tunnelState.awaitingTunnel && !tunnelState.tunnelUp) {
       return t.connecting;
@@ -844,6 +839,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                             tunnelUp: tunnelState.tunnelUp,
                             awaitingTunnel: tunnelState.awaitingTunnel,
                             stopRequested: tunnelState.stopRequested,
+                            recoveryPhase: tunnelState.recoveryPhase,
                             statusLabel: _connectButtonLabel(
                               t,
                               tunnelState,

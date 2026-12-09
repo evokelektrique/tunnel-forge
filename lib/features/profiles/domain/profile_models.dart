@@ -669,18 +669,14 @@ class Profile {
   }
 
   static bool isValidIpv4DnsServer(String value) {
-    final parts = value.trim().split('.');
-    if (parts.length != 4) return false;
-    for (final part in parts) {
-      if (part.isEmpty || !RegExp(r'^\d+$').hasMatch(part)) return false;
-      final octet = int.tryParse(part);
-      if (octet == null || octet < 0 || octet > 255) return false;
-    }
-    return true;
+    final addr = parseIpv4Literal(value);
+    return addr != null && isUsableDnsIpAddress(addr);
   }
 
-  static bool isValidIpv6DnsServer(String value) =>
-      normalizeIpv6Literal(value) != null;
+  static bool isValidIpv6DnsServer(String value) {
+    final addr = parseIpv6Literal(value);
+    return addr != null && isUsableDnsIpAddress(addr);
+  }
 
   static bool isValidIpDnsServer(String value) =>
       isValidIpv4DnsServer(value) || isValidIpv6DnsServer(value);
@@ -689,9 +685,26 @@ class Profile {
 
   static const String _dohPath = '/dns-query';
 
+  static final RegExp _controlOrWhitespacePattern = RegExp(
+    r'[\x00-\x1f\x7f\s]',
+  );
+  static final RegExp _dnsLabelPattern = RegExp(
+    r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
+  );
+  static final RegExp _alphaTldPattern = RegExp(r'^[A-Za-z]{2,63}$');
+  static final RegExp _punycodeTldPattern = RegExp(
+    r'^xn--[A-Za-z0-9](?:[A-Za-z0-9-]{0,57}[A-Za-z0-9])?$',
+    caseSensitive: false,
+  );
+  static final RegExp _digitsOnlyPattern = RegExp(r'^[0-9]+$');
+
   static bool isValidDnsHostname(String value) {
     final token = value.trim();
-    if (token.isEmpty || token.length > 253) return false;
+    if (token.isEmpty ||
+        token.length > 253 ||
+        _controlOrWhitespacePattern.hasMatch(token)) {
+      return false;
+    }
     if (token.contains('://') ||
         token.contains('/') ||
         token.contains('?') ||
@@ -702,104 +715,135 @@ class Profile {
       return false;
     }
     final labels = token.split('.');
+    if (labels.length < 2) return false;
     if (labels.any((label) => label.isEmpty || label.length > 63)) {
       return false;
     }
-    final labelPattern = RegExp(
-      r'^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$',
-    );
-    return labels.every(labelPattern.hasMatch);
+    if (!labels.every(_dnsLabelPattern.hasMatch)) return false;
+    final tld = labels.last;
+    return _alphaTldPattern.hasMatch(tld) || _punycodeTldPattern.hasMatch(tld);
   }
 
-  static String? _parseDoHEndpointHost(String token) {
-    final hasScheme = token.contains('://');
-    final bareIpv6 =
-        !hasScheme &&
-            !token.startsWith('[') &&
-            !token.contains('/') &&
-            !token.contains('?')
-        ? normalizeIpv6Literal(token)
-        : null;
-    final parseTarget = hasScheme
-        ? token
-        : (bareIpv6 != null ? 'https://[$bareIpv6]' : 'https://$token');
-    final uri = Uri.tryParse(parseTarget);
-    if (uri == null ||
-        uri.host.isEmpty ||
-        uri.fragment.isNotEmpty ||
-        uri.userInfo.isNotEmpty) {
-      return null;
-    }
-    if (uri.scheme.toLowerCase() != 'https') return null;
-    final rawHost = uri.host;
-    final unwrappedHost =
-        rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2
-        ? rawHost.substring(1, rawHost.length - 1)
-        : rawHost;
-    final canonicalV6 = normalizeIpv6Literal(unwrappedHost);
-    if (canonicalV6 != null) return canonicalV6;
-    final canonicalV4 = parseIpv4Literal(unwrappedHost)?.address;
-    if (canonicalV4 != null) return canonicalV4;
-    return isValidDnsHostname(unwrappedHost) ? unwrappedHost : null;
-  }
-
-  static String? _normalizedDoHEndpoint(String text) {
+  static ({String normalized, String host})? _parseDoHEndpoint(String text) {
     final token = normalizeDnsServer(text);
-    if (token.isEmpty) return null;
-    final hasScheme = token.contains('://');
-    final bareIpv6 =
-        !hasScheme &&
-            !token.startsWith('[') &&
-            !token.contains('/') &&
-            !token.contains('?')
-        ? normalizeIpv6Literal(token)
-        : null;
-    final parseTarget = hasScheme
-        ? token
-        : (bareIpv6 != null ? 'https://[$bareIpv6]' : 'https://$token');
-    final uri = Uri.tryParse(parseTarget);
-    if (uri == null ||
-        uri.host.isEmpty ||
-        uri.fragment.isNotEmpty ||
-        uri.userInfo.isNotEmpty) {
+    if (token.isEmpty || _controlOrWhitespacePattern.hasMatch(token)) {
       return null;
     }
-    if (uri.scheme.toLowerCase() != 'https') return null;
-    final rawHost = uri.host;
-    final unwrappedHost =
-        rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2
-        ? rawHost.substring(1, rawHost.length - 1)
-        : rawHost;
-    final canonicalV6 = normalizeIpv6Literal(unwrappedHost);
-    final canonicalV4 = canonicalV6 == null
-        ? parseIpv4Literal(unwrappedHost)?.address
-        : null;
+    if (token.contains('#')) return null;
+    final hasScheme = token.contains('://');
+    if (hasScheme && !token.toLowerCase().startsWith('https://')) {
+      return null;
+    }
+    if (!hasScheme &&
+        !token.startsWith('[') &&
+        !token.contains('/') &&
+        !token.contains('?')) {
+      final bareIpv6 = normalizeIpv6Literal(token);
+      if (bareIpv6 != null) {
+        return isValidIpv6DnsServer(bareIpv6)
+            ? (normalized: bareIpv6, host: bareIpv6)
+            : null;
+      }
+    }
+
+    final afterScheme = hasScheme ? token.substring('https://'.length) : token;
+    final pathSep = afterScheme.indexOf('/');
+    final querySep = afterScheme.indexOf('?');
+    var authorityEnd = afterScheme.length;
+    if (pathSep >= 0 && pathSep < authorityEnd) authorityEnd = pathSep;
+    if (querySep >= 0 && querySep < authorityEnd) authorityEnd = querySep;
+    final rawAuthority = afterScheme.substring(0, authorityEnd);
+    if (rawAuthority.isEmpty || rawAuthority.contains('@')) return null;
+
+    final String rawHost;
+    final bool isBracketed;
+    int? explicitPort;
+    if (rawAuthority.startsWith('[')) {
+      final closeIdx = rawAuthority.indexOf(']');
+      if (closeIdx < 0) return null;
+      rawHost = rawAuthority.substring(1, closeIdx);
+      isBracketed = true;
+      final rest = rawAuthority.substring(closeIdx + 1);
+      if (rest.isNotEmpty) {
+        if (!rest.startsWith(':')) return null;
+        final portStr = rest.substring(1);
+        if (!_digitsOnlyPattern.hasMatch(portStr)) return null;
+        final parsedPort = int.tryParse(portStr);
+        if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
+          return null;
+        }
+        explicitPort = parsedPort;
+      }
+    } else {
+      isBracketed = false;
+      final colonIdx = rawAuthority.indexOf(':');
+      if (colonIdx >= 0) {
+        if (rawAuthority.indexOf(':', colonIdx + 1) >= 0) return null;
+        rawHost = rawAuthority.substring(0, colonIdx);
+        final portStr = rawAuthority.substring(colonIdx + 1);
+        if (rawHost.isEmpty || !_digitsOnlyPattern.hasMatch(portStr)) {
+          return null;
+        }
+        final parsedPort = int.tryParse(portStr);
+        if (parsedPort == null || parsedPort < 1 || parsedPort > 65535) {
+          return null;
+        }
+        explicitPort = parsedPort;
+      } else {
+        rawHost = rawAuthority;
+      }
+    }
+
     final String normalizedHost;
-    if (canonicalV6 != null) {
-      normalizedHost = canonicalV6;
-    } else if (canonicalV4 != null) {
-      normalizedHost = canonicalV4;
-    } else if (isValidDnsHostname(unwrappedHost)) {
-      normalizedHost = unwrappedHost;
+    final bool hostIsIpv6;
+    if (isBracketed) {
+      if (!isValidIpv6DnsServer(rawHost)) return null;
+      normalizedHost = normalizeIpv6Literal(rawHost)!;
+      hostIsIpv6 = true;
+    } else if (isValidIpv4DnsServer(rawHost)) {
+      normalizedHost = parseIpv4Literal(rawHost)!.address;
+      hostIsIpv6 = false;
+    } else if (isValidDnsHostname(rawHost)) {
+      normalizedHost = rawHost;
+      hostIsIpv6 = false;
     } else {
       return null;
     }
-    final authorityHost = canonicalV6 != null
-        ? '[$normalizedHost]'
-        : normalizedHost;
+
+    final parseTarget = hasScheme ? token : 'https://$token';
+    final uri = Uri.tryParse(parseTarget);
+    if (uri == null ||
+        uri.host.isEmpty ||
+        uri.hasFragment ||
+        uri.userInfo.isNotEmpty ||
+        uri.scheme.toLowerCase() != 'https') {
+      return null;
+    }
+
+    final authorityHost = hostIsIpv6 ? '[$normalizedHost]' : normalizedHost;
     final hasExplicitTarget =
-        hasScheme || token.contains('/') || token.contains('?') || uri.hasPort;
-    final authority = uri.hasPort
-        ? '$authorityHost:${uri.port}'
+        hasScheme ||
+        token.contains('/') ||
+        token.contains('?') ||
+        explicitPort != null;
+    final authority = explicitPort != null
+        ? '$authorityHost:$explicitPort'
         : authorityHost;
     final path = uri.path.isEmpty
         ? (hasExplicitTarget ? '/' : _dohPath)
         : uri.path;
     final query = uri.hasQuery ? '?${uri.query}' : '';
-    if (hasScheme) return 'https://$authority$path$query';
-    if (hasExplicitTarget) return '$authority$path$query';
-    return normalizedHost;
+    final normalized = hasScheme
+        ? 'https://$authority$path$query'
+        : (hasExplicitTarget ? '$authority$path$query' : normalizedHost);
+    return (normalized: normalized, host: normalizedHost);
   }
+
+  static String? _parseDoHEndpointHost(String token) =>
+      _parseDoHEndpoint(token)?.host;
+
+  static String? _normalizedDoHEndpoint(String text) =>
+      _parseDoHEndpoint(text)?.normalized;
 
   static String normalizeDnsServerForProtocol(
     String text,
@@ -816,12 +860,14 @@ class Profile {
   static String? invalidDnsServer(String text, DnsProtocol protocol) {
     final token = normalizeDnsServer(text);
     if (token.isEmpty) return null;
-    if (protocol == DnsProtocol.dnsOverHttps) {
-      return _normalizedDoHEndpoint(token) == null ? token : null;
-    }
-    return isValidIpDnsServer(token) || isValidDnsHostname(token)
-        ? null
-        : token;
+    return switch (protocol) {
+      DnsProtocol.dnsOverUdp ||
+      DnsProtocol.dnsOverTcp => isValidIpDnsServer(token) ? null : token,
+      DnsProtocol.dnsOverTls =>
+        (isValidIpDnsServer(token) || isValidDnsHostname(token)) ? null : token,
+      DnsProtocol.dnsOverHttps =>
+        _parseDoHEndpoint(token) == null ? token : null,
+    };
   }
 
   static String validationMessageForDnsServer(
@@ -833,8 +879,7 @@ class Profile {
     if (invalidDnsServer(text, protocol) == null) return '';
     final t = l10n ?? AppL10n.current;
     final requirement = switch (protocol) {
-      DnsProtocol.dnsOverTcp ||
-      DnsProtocol.dnsOverUdp ||
+      DnsProtocol.dnsOverTcp || DnsProtocol.dnsOverUdp => t.dnsRequirementIp,
       DnsProtocol.dnsOverTls => t.dnsRequirementHostnameOrIp,
       DnsProtocol.dnsOverHttps => t.dnsRequirementHostnameOrHttpsUrl,
     };

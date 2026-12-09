@@ -197,6 +197,112 @@ void main() {
       );
       expect(
         Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverUdp),
+        'example.com',
+      );
+      expect(
+        Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverTcp),
+        'example.com',
+      );
+      expect(
+        Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('1.0.0.1', DnsProtocol.dnsOverUdp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('10.0.0.53', DnsProtocol.dnsOverTcp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('fd00::53', DnsProtocol.dnsOverUdp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer(
+          '[2606:4700:4700::1111]',
+          DnsProtocol.dnsOverTcp,
+        ),
+        isNull,
+      );
+      for (final badUdpOrTcp in [
+        'abc',
+        'dns.google',
+        '1.2.3',
+        '1.2.3.4.5',
+        '256.1.1.1',
+        '999.999.999.999',
+        '01.1.1.1',
+        '0.0.0.0',
+        '127.0.0.1',
+        '169.254.1.1',
+        '224.0.0.1',
+        '255.255.255.255',
+        '::',
+        '::1',
+        'fe80::1',
+        'ff02::1',
+        '::ffff:1.1.1.1',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badUdpOrTcp, DnsProtocol.dnsOverUdp),
+          badUdpOrTcp,
+          reason: 'Expected UDP rejection for $badUdpOrTcp',
+        );
+        expect(
+          Profile.invalidDnsServer(badUdpOrTcp, DnsProtocol.dnsOverTcp),
+          badUdpOrTcp,
+          reason: 'Expected TCP rejection for $badUdpOrTcp',
+        );
+      }
+      expect(
+        Profile.invalidDnsServer('one.one.one.one', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('dns.xn--mgba3a4f16a', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      for (final badTls in [
+        'dns',
+        'localhost',
+        'foo.123',
+        '1.2.3',
+        '999.999.999.999',
+        '127.0.0.1',
+        'https://dns.google',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badTls, DnsProtocol.dnsOverTls),
+          badTls,
+          reason: 'Expected TLS rejection for $badTls',
+        );
+      }
+      for (final badDoh in [
+        'https://dns/dns-query',
+        'https://foo.123/dns-query',
+        'https://dns.google:0/dns-query',
+        'https://dns.google:70000/dns-query',
+        'https://dns.google:/dns-query',
+        'https://127.0.0.1/dns-query',
+        'https://[::1]/dns-query',
+        'http://dns.google/dns-query',
+        'https://dns.google/dns query',
+        'dns.google/dns\nquery',
+        'dns.google/dns\x00query',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badDoh, DnsProtocol.dnsOverHttps),
+          badDoh.trim(),
+          reason: 'Expected DoH rejection for $badDoh',
+        );
+      }
+      expect(
+        Profile.invalidDnsServer(
+          'https://[2606:4700:4700::1111]:443/dns-query',
+          DnsProtocol.dnsOverHttps,
+        ),
         isNull,
       );
       expect(
@@ -264,6 +370,14 @@ void main() {
           DnsProtocol.dnsOverHttps,
         ),
         'https://[2606:4700:4700::1111]/dns-query',
+      );
+      expect(
+        Profile.validationMessageForDnsServer(
+          'DNS 1',
+          'dns.google',
+          DnsProtocol.dnsOverUdp,
+        ),
+        'DNS 1: use IPv4 or IPv6 address',
       );
       expect(
         Profile.validationMessageForDnsServer(

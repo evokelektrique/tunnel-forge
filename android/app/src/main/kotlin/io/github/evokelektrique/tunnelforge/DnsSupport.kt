@@ -198,16 +198,19 @@ internal object DnsConfigSupport {
     fun isValid(server: DnsServerConfig): Boolean {
         val host = normalizeHost(server)
         if (host.isEmpty()) return false
-        if (server.protocol == DnsProtocol.dnsOverHttps) {
-            return parseDoHEndpoint(host) != null
+        return when (server.protocol) {
+            DnsProtocol.dnsOverUdp, DnsProtocol.dnsOverTcp -> host.isUsableDnsIpLiteral()
+            DnsProtocol.dnsOverTls -> host.isUsableDnsIpLiteral() || isValidHostname(host)
+            DnsProtocol.dnsOverHttps -> parseDoHEndpoint(host) != null
         }
-        return host.toIpLiteralOrNull() != null || isValidHostname(host)
     }
 
     fun validationMessage(label: String, server: DnsServerConfig): String {
         val requirement =
             when (server.protocol) {
-                DnsProtocol.dnsOverTcp, DnsProtocol.dnsOverUdp, DnsProtocol.dnsOverTls ->
+                DnsProtocol.dnsOverTcp, DnsProtocol.dnsOverUdp ->
+                    "an IPv4 or IPv6 address"
+                DnsProtocol.dnsOverTls ->
                     "a hostname or IPv4/IPv6 address"
                 DnsProtocol.dnsOverHttps -> "a hostname, IPv4/IPv6 address, or HTTPS URL"
             }
@@ -224,21 +227,87 @@ internal object DnsConfigSupport {
         }
     }
 
+    private fun hasControlOrWhitespace(value: String): Boolean =
+        value.any { it.isWhitespace() || it.code < 0x20 || it.code == 0x7f }
+
     private fun parseDoHEndpoint(value: String): ParsedDoHEndpoint? {
         val token = value.trim()
-        if (token.isEmpty()) return null
+        if (token.isEmpty() || hasControlOrWhitespace(token) || token.contains('#')) return null
         val hasScheme = token.contains("://")
-        val bareIpv6 = if (!hasScheme && !token.startsWith('[') && !token.contains('/') && !token.contains('?')) {
-            token.toIpv6LiteralOrNull()
-        } else {
-            null
-        }
-        val parseTarget =
-            when {
-                hasScheme -> token
-                bareIpv6 != null -> "https://[$bareIpv6]"
-                else -> "https://$token"
+        if (hasScheme && !token.startsWith("https://", ignoreCase = true)) return null
+        if (!hasScheme && !token.startsWith('[') && !token.contains('/') && !token.contains('?')) {
+            val bareIpv6 = token.toIpv6LiteralOrNull()
+            if (bareIpv6 != null) {
+                if (!isUsableDnsIpv6(bareIpv6)) return null
+                return ParsedDoHEndpoint(
+                    normalized = bareIpv6,
+                    hostname = bareIpv6,
+                    authority = "[$bareIpv6]",
+                    requestTarget = DOH_PATH,
+                    port = DnsProtocol.dnsOverHttps.defaultPort,
+                )
             }
+        }
+
+        val afterScheme = if (hasScheme) token.substring("https://".length) else token
+        var authorityEnd = afterScheme.length
+        val pathSep = afterScheme.indexOf('/')
+        val querySep = afterScheme.indexOf('?')
+        if (pathSep in 0 until authorityEnd) authorityEnd = pathSep
+        if (querySep in 0 until authorityEnd) authorityEnd = querySep
+        val rawAuthority = afterScheme.substring(0, authorityEnd)
+        if (rawAuthority.isEmpty() || rawAuthority.contains('@')) return null
+
+        val rawHost: String
+        val isBracketed: Boolean
+        var explicitPort: Int? = null
+        if (rawAuthority.startsWith('[')) {
+            val closeIdx = rawAuthority.indexOf(']')
+            if (closeIdx < 0) return null
+            rawHost = rawAuthority.substring(1, closeIdx)
+            isBracketed = true
+            val rest = rawAuthority.substring(closeIdx + 1)
+            if (rest.isNotEmpty()) {
+                if (!rest.startsWith(':')) return null
+                val portStr = rest.substring(1)
+                if (portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
+                val parsedPort = portStr.toIntOrNull() ?: return null
+                if (parsedPort !in 1..65535) return null
+                explicitPort = parsedPort
+            }
+        } else {
+            isBracketed = false
+            val colonIdx = rawAuthority.indexOf(':')
+            if (colonIdx >= 0) {
+                if (rawAuthority.indexOf(':', colonIdx + 1) >= 0) return null
+                rawHost = rawAuthority.substring(0, colonIdx)
+                val portStr = rawAuthority.substring(colonIdx + 1)
+                if (rawHost.isEmpty() || portStr.isEmpty() || !portStr.all { it in '0'..'9' }) return null
+                val parsedPort = portStr.toIntOrNull() ?: return null
+                if (parsedPort !in 1..65535) return null
+                explicitPort = parsedPort
+            } else {
+                rawHost = rawAuthority
+            }
+        }
+
+        val normalizedHost: String
+        val hostIsIpv6: Boolean
+        if (isBracketed) {
+            if (!isUsableDnsIpv6(rawHost)) return null
+            normalizedHost = rawHost.toIpv6LiteralOrNull() ?: return null
+            hostIsIpv6 = true
+        } else if (isUsableDnsIpv4(rawHost)) {
+            normalizedHost = rawHost.toIpv4LiteralOrNull() ?: return null
+            hostIsIpv6 = false
+        } else if (isValidHostname(rawHost)) {
+            normalizedHost = rawHost
+            hostIsIpv6 = false
+        } else {
+            return null
+        }
+
+        val parseTarget = if (hasScheme) token else "https://$token"
         val uri =
             try {
                 URI(parseTarget)
@@ -248,33 +317,19 @@ internal object DnsConfigSupport {
         if (uri.scheme?.lowercase() != "https" || !uri.userInfo.isNullOrEmpty() || !uri.fragment.isNullOrEmpty()) {
             return null
         }
-        val rawUriHost = uri.host ?: return null
-        val unwrappedHost =
-            if (rawUriHost.startsWith('[') && rawUriHost.endsWith(']') && rawUriHost.length > 2) {
-                rawUriHost.substring(1, rawUriHost.length - 1)
-            } else {
-                rawUriHost
-            }
-        val canonicalIpv6 = unwrappedHost.toIpv6LiteralOrNull()
-        val canonicalIpv4 = if (canonicalIpv6 == null) unwrappedHost.toIpv4LiteralOrNull() else null
-        val normalizedHost =
-            when {
-                canonicalIpv6 != null -> canonicalIpv6
-                canonicalIpv4 != null -> canonicalIpv4
-                unwrappedHost.isNotEmpty() && isValidHostname(unwrappedHost) -> unwrappedHost
-                else -> return null
-            }
+        if (uri.host.isNullOrEmpty()) return null
+
         val explicitTarget =
             hasScheme ||
                 token.contains('/') ||
                 token.contains('?') ||
-                uri.port >= 0
-        val authorityHost = if (canonicalIpv6 != null) "[$normalizedHost]" else normalizedHost
+                explicitPort != null
+        val authorityHost = if (hostIsIpv6) "[$normalizedHost]" else normalizedHost
         val authority = buildString {
             append(authorityHost)
-            if (uri.port >= 0) {
+            if (explicitPort != null) {
                 append(':')
-                append(uri.port)
+                append(explicitPort)
             }
         }
         val path =
@@ -297,7 +352,7 @@ internal object DnsConfigSupport {
             hostname = normalizedHost,
             authority = authority,
             requestTarget = path + query,
-            port = if (uri.port >= 0) uri.port else DnsProtocol.dnsOverHttps.defaultPort,
+            port = explicitPort ?: DnsProtocol.dnsOverHttps.defaultPort,
         )
     }
 
@@ -337,7 +392,9 @@ internal object DnsConfigSupport {
     }
 
     private fun isValidHostname(host: String): Boolean {
-        if (host.length > 253 ||
+        if (host.isEmpty() ||
+            host.length > 253 ||
+            hasControlOrWhitespace(host) ||
             host.startsWith('.') ||
             host.endsWith('.') ||
             host.contains("://") ||
@@ -349,10 +406,19 @@ internal object DnsConfigSupport {
             return false
         }
         val labels = host.split('.')
+        if (labels.size < 2) return false
         if (labels.any { it.isEmpty() || it.length > 63 }) return false
-        val labelPattern = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
-        return labels.all { labelPattern.matches(it) }
+        if (!labels.all { LABEL_PATTERN.matches(it) }) return false
+        val tld = labels.last()
+        return ALPHA_TLD_PATTERN.matches(tld) || PUNYCODE_TLD_PATTERN.matches(tld)
     }
+
+    private val LABEL_PATTERN = Regex("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+    private val ALPHA_TLD_PATTERN = Regex("^[A-Za-z]{2,63}$")
+    private val PUNYCODE_TLD_PATTERN = Regex(
+        "^xn--[A-Za-z0-9](?:[A-Za-z0-9-]{0,57}[A-Za-z0-9])?$",
+        RegexOption.IGNORE_CASE,
+    )
 }
 
 internal interface DnsExchangeClient {

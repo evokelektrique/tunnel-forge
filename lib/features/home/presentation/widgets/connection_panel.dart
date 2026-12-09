@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
@@ -40,6 +41,7 @@ class ConnectionTunnelView {
     required this.tunnelUp,
     required this.awaitingTunnel,
     required this.stopRequested,
+    this.recoveryPhase = TunnelRecoveryPhase.none,
     required this.statusLabel,
   });
 
@@ -48,6 +50,7 @@ class ConnectionTunnelView {
   final bool tunnelUp;
   final bool awaitingTunnel;
   final bool stopRequested;
+  final TunnelRecoveryPhase recoveryPhase;
   final String statusLabel;
 }
 
@@ -413,6 +416,11 @@ class _ConnectionPanelState extends State<ConnectionPanel>
         !tunnel.tunnelUp &&
         !tunnel.awaitingTunnel;
     final waitingToConnect = tunnel.awaitingTunnel && !tunnel.tunnelUp;
+    final waitingForNetwork =
+        waitingToConnect &&
+        !tunnel.stopRequested &&
+        !tunnel.busy &&
+        tunnel.recoveryPhase == TunnelRecoveryPhase.waitingForNetwork;
     final locked = tunnel.busy || tunnel.stopRequested;
     final showProgress =
         tunnel.busy || waitingToConnect || tunnel.stopRequested;
@@ -663,7 +671,15 @@ class _ConnectionPanelState extends State<ConnectionPanel>
                                       ),
                                     );
                                   },
-                                  child: showProgress
+                                  child: waitingForNetwork
+                                      ? _WaitingDotsIndicator(
+                                          key: const ValueKey(
+                                            'vpn_waiting_dots',
+                                          ),
+                                          color: spinnerColor,
+                                          animate: !disableAnimations,
+                                        )
+                                      : showProgress
                                       ? SizedBox(
                                           key: const ValueKey('vpn_progress'),
                                           width: 32,
@@ -1396,6 +1412,126 @@ class _IpFamilyRow extends StatelessWidget {
                   ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _WaitingDotsIndicator extends StatefulWidget {
+  const _WaitingDotsIndicator({
+    super.key,
+    required this.color,
+    required this.animate,
+  });
+
+  final Color color;
+  final bool animate;
+
+  @override
+  State<_WaitingDotsIndicator> createState() => _WaitingDotsIndicatorState();
+}
+
+class _WaitingDotsIndicatorState extends State<_WaitingDotsIndicator>
+    with SingleTickerProviderStateMixin {
+  static const _cycleDuration = Duration(milliseconds: 1380);
+  static const _dotCount = 3;
+  static const _dotSize = 10.0;
+  static const _dotGap = 8.0;
+  static const _stagger = 0.14;
+  static const _activeWindow = 0.66;
+  static const _peakPhase = 0.28;
+
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: _cycleDuration);
+    if (widget.animate) {
+      unawaited(_controller.repeat());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _WaitingDotsIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.animate == oldWidget.animate) return;
+    if (widget.animate) {
+      unawaited(_controller.repeat());
+    } else {
+      _controller
+        ..stop()
+        ..value = 0.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Widget _buildDot({required double scale, required double opacity}) {
+    return Transform.scale(
+      scale: scale,
+      child: Container(
+        width: _dotSize,
+        height: _dotSize,
+        decoration: BoxDecoration(
+          color: widget.color.withValues(alpha: opacity),
+          shape: BoxShape.circle,
+        ),
+      ),
+    );
+  }
+
+  double _pulseAmount(int index) {
+    final phase = (_controller.value - index * _stagger + 1.0) % 1.0;
+    if (phase >= _activeWindow) return 0.0;
+    final raw = phase < _peakPhase
+        ? Curves.easeInOutCubicEmphasized.transform(phase / _peakPhase)
+        : 1.0 -
+              Curves.easeInOutCubicEmphasized.transform(
+                (phase - _peakPhase) / (_activeWindow - _peakPhase),
+              );
+    return raw.clamp(0.0, 1.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.animate) {
+      return ExcludeSemantics(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < _dotCount; i++) ...[
+              if (i > 0) const SizedBox(width: _dotGap),
+              _buildDot(scale: 1.0, opacity: 0.9),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return ExcludeSemantics(
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < _dotCount; i++) ...[
+                if (i > 0) const SizedBox(width: _dotGap),
+                () {
+                  final pulse = _pulseAmount(i);
+                  final scale = 0.72 + (1.14 - 0.72) * pulse;
+                  final opacity = 0.36 + (1.0 - 0.36) * pulse;
+                  return _buildDot(scale: scale, opacity: opacity);
+                }(),
+              ],
+            ],
+          );
+        },
       ),
     );
   }

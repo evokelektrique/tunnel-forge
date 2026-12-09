@@ -388,4 +388,40 @@ void main() {
       expect(savedRow.profile.multilink, PppSettingMode.off);
     },
   );
+
+  testWidgets('DNS 1 keeps focus when error toggles on and off while typing', (
+    tester,
+  ) async {
+    final store = await buildStore();
+    const profile = Profile(
+      id: 'profile-dns-focus',
+      displayName: 'DNS Focus',
+      server: 'vpn.example.com',
+      user: 'alice',
+      dnsAutomatic: false,
+      dns1Host: '',
+      dns1Protocol: DnsProtocol.dnsOverUdp,
+    );
+    await store.upsertProfile(profile, password: 'pw', psk: 'psk');
+
+    await pumpHost(tester, store: store, profileId: profile.id);
+    await openTab(tester, const Key('profile_editor_tab_network'));
+
+    final dns1Finder = find.byKey(const ValueKey('dns_input_DNS 1'));
+    await tester.tap(dns1Finder);
+    await tester.pump();
+    expect(tester.widget<TextField>(dns1Finder).focusNode?.hasFocus, isTrue);
+
+    // Invalid partial input shows an error without dropping focus.
+    tester.testTextInput.enterText('1.');
+    await tester.pump();
+    expect(find.text('DNS 1: use IPv4 or IPv6 address'), findsOneWidget);
+    expect(tester.widget<TextField>(dns1Finder).focusNode?.hasFocus, isTrue);
+
+    // Completing a valid IP clears the error and still retains focus.
+    tester.testTextInput.enterText('1.1.1.1');
+    await tester.pump();
+    expect(find.text('DNS 1: use IPv4 or IPv6 address'), findsNothing);
+    expect(tester.widget<TextField>(dns1Finder).focusNode?.hasFocus, isTrue);
+  });
 }
