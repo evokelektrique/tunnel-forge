@@ -347,7 +347,7 @@ class TunneledDnsResolverTest {
             allowIpv4 = true,
             allowIpv6 = false,
         ).use { plain ->
-            runCatching { openTlsSocket(plain, dotServer).close() }
+            runCatching { withTlsStreams(plain, dotServer) { _, _ -> } }
         }
         assertTrue(tlsWritten.isNotEmpty())
         assertEquals(0x16, tlsWritten.first()[0].toInt() and 0xff)

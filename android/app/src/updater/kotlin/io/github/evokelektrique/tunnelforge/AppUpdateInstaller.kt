@@ -336,11 +336,16 @@ internal object AppUpdateInstaller {
         context: Context,
         confirmIntent: Intent,
     ) {
+        val targetComponent = confirmIntent.component ?: return
+        val explicitConfirmIntent =
+            Intent(confirmIntent)
+                .setComponent(targetComponent)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         val pendingIntent =
             PendingIntent.getActivity(
                 context,
                 UPDATE_CONFIRM_NOTIFICATION_ID,
-                Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                explicitConfirmIntent,
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
             )
         val resContext = AppLocaleSupport.localizedContext(context)

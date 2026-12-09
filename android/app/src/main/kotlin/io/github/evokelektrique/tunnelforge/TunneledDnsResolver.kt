@@ -311,16 +311,16 @@ internal class TunneledDnsResolver(
     @Throws(IOException::class)
     private fun exchangeTls(payload: ByteArray, dnsServer: ResolvedDnsServerConfig): ByteArray =
         openTunneledSocket(dnsServer).use { plainSocket ->
-            openTlsSocket(plainSocket, dnsServer).use { sslSocket ->
-                exchangeDnsOverStream(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload)
+            withTlsStreams(plainSocket, dnsServer) { input, output ->
+                exchangeDnsOverStream(input, output, payload)
             }
         }
 
     @Throws(IOException::class)
     private fun exchangeHttps(payload: ByteArray, dnsServer: ResolvedDnsServerConfig): ByteArray =
         openTunneledSocket(dnsServer).use { plainSocket ->
-            openTlsSocket(plainSocket, dnsServer).use { sslSocket ->
-                exchangeDnsOverHttps(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload, dnsServer)
+            withTlsStreams(plainSocket, dnsServer) { input, output ->
+                exchangeDnsOverHttps(input, output, payload, dnsServer)
             }
         }
 

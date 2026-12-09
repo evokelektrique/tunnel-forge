@@ -208,19 +208,17 @@ class LanProxyAddressResolver(
                 connectivity.getLinkProperties(network)?.interfaceName
             }
         val metadataByInterface = linkedMapOf<String, ProxyInterfaceMetadata>()
-        if (connectivity != null) {
-            @Suppress("DEPRECATION")
-            val candidateNetworks = connectivity.allNetworks.toList()
-            for (network in candidateNetworks) {
-                val capabilities = connectivity.getNetworkCapabilities(network) ?: continue
-                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
-                val linkProperties = connectivity.getLinkProperties(network) ?: continue
-                recordNetworkLinkMetadata(
-                    linkProperties = linkProperties,
-                    capabilities = capabilities,
-                    activeInterface = activeInterface,
-                    metadataByInterface = metadataByInterface,
-                )
+        if (connectivity != null && activeNetwork != null) {
+            val capabilities = connectivity.getNetworkCapabilities(activeNetwork)
+            if (capabilities != null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                connectivity.getLinkProperties(activeNetwork)?.let { linkProperties ->
+                    recordNetworkLinkMetadata(
+                        linkProperties = linkProperties,
+                        capabilities = capabilities,
+                        activeInterface = activeInterface,
+                        metadataByInterface = metadataByInterface,
+                    )
+                }
             }
         }
         return collectInterfaceCandidates(activeInterface, metadataByInterface)

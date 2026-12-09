@@ -508,9 +508,13 @@ internal class DirectDnsExchangeClient(
         route: DnsUpstreamRoute,
     ): ByteArray =
         openPlainSocket(server, candidateIp, route).use { plainSocket ->
-            openTlsSocketForExchange(plainSocket, server).use { socket ->
+            withTlsStreams(
+                socket = plainSocket,
+                server = server,
+                onTlsFailure = { e -> throw DnsUpstreamIOException(DnsFailurePhase.Tls, "TLS failed: ${e.message}", e) },
+            ) { input, output ->
                 try {
-                    exchangeDnsOverStream(socket.getInputStream(), socket.getOutputStream(), query)
+                    exchangeDnsOverStream(input, output, query)
                 } catch (e: IOException) {
                     throw DnsUpstreamIOException(DnsFailurePhase.Exchange, "DNS-over-TLS exchange failed: ${e.message}", e)
                 }
@@ -525,9 +529,13 @@ internal class DirectDnsExchangeClient(
         route: DnsUpstreamRoute,
     ): ByteArray =
         openPlainSocket(server, candidateIp, route).use { plainSocket ->
-            openTlsSocketForExchange(plainSocket, server).use { socket ->
+            withTlsStreams(
+                socket = plainSocket,
+                server = server,
+                onTlsFailure = { e -> throw DnsUpstreamIOException(DnsFailurePhase.Tls, "TLS failed: ${e.message}", e) },
+            ) { input, output ->
                 try {
-                    exchangeDnsOverHttps(socket.getInputStream(), socket.getOutputStream(), query, server)
+                    exchangeDnsOverHttps(input, output, query, server)
                 } catch (e: IOException) {
                     throw DnsUpstreamIOException(DnsFailurePhase.Exchange, "DNS-over-HTTPS exchange failed: ${e.message}", e)
                 }
@@ -588,15 +596,6 @@ internal class DirectDnsExchangeClient(
                 Log.WARN,
                 "dns upstream protect failed protocol=${server.protocol.wireValue} host=${server.host} ip=$candidateIp route=protected phase=protect; routing upstream through VPN fallback",
             )
-        }
-    }
-
-    @Throws(IOException::class)
-    private fun openTlsSocketForExchange(socket: Socket, server: ResolvedDnsServerConfig): SSLSocket {
-        return try {
-            openTlsSocket(socket, server)
-        } catch (e: IOException) {
-            throw DnsUpstreamIOException(DnsFailurePhase.Tls, "TLS failed: ${e.message}", e)
         }
     }
 
@@ -837,29 +836,42 @@ internal fun exchangeDnsOverHttps(
     return readBoundedBytes(buffered, MAX_DNS_PACKET_LEN)
 }
 
-internal fun openTlsSocket(socket: Socket, server: ResolvedDnsServerConfig): SSLSocket {
-    val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
-    val rawHost = server.tlsHostname.trim()
-    val peerHost =
-        if (rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2) {
-            rawHost.substring(1, rawHost.length - 1)
-        } else {
-            rawHost
-        }
-    val sslSocket = factory.createSocket(socket, peerHost, server.port, true) as SSLSocket
-    val parameters = sslSocket.sslParameters
-    parameters.endpointIdentificationAlgorithm = "HTTPS"
-    // RFC 6066 section 3: omit SNI for IPv4/IPv6 literals while keeping strict HTTPS IP-SAN verification.
-    if (peerHost.toIpLiteralOrNull() == null) {
+internal fun <T> withTlsStreams(
+    socket: Socket,
+    server: ResolvedDnsServerConfig,
+    onTlsFailure: ((IOException) -> Nothing)? = null,
+    block: (InputStream, OutputStream) -> T,
+): T {
+    val sslSocket =
         try {
-            parameters.serverNames = listOf(SNIHostName(peerHost))
-        } catch (_: IllegalArgumentException) {
+            val factory = SSLSocketFactory.getDefault() as SSLSocketFactory
+            val rawHost = server.tlsHostname.trim()
+            val peerHost =
+                if (rawHost.startsWith('[') && rawHost.endsWith(']') && rawHost.length > 2) {
+                    rawHost.substring(1, rawHost.length - 1)
+                } else {
+                    rawHost
+                }
+            val tls = factory.createSocket(socket, peerHost, server.port, true) as SSLSocket
+            val parameters = tls.sslParameters
+            parameters.endpointIdentificationAlgorithm = "HTTPS"
+            // RFC 6066 section 3: omit SNI for IPv4/IPv6 literals while keeping strict HTTPS IP-SAN verification.
+            if (peerHost.toIpLiteralOrNull() == null) {
+                try {
+                    parameters.serverNames = listOf(SNIHostName(peerHost))
+                } catch (_: IllegalArgumentException) {
+                }
+            }
+            tls.sslParameters = parameters
+            tls.soTimeout = DNS_READ_TIMEOUT_MS
+            tls.startHandshake()
+            tls
+        } catch (e: IOException) {
+            if (onTlsFailure != null) onTlsFailure(e) else throw e
         }
+    return sslSocket.use { tls ->
+        block(tls.getInputStream(), tls.getOutputStream())
     }
-    sslSocket.sslParameters = parameters
-    sslSocket.soTimeout = DNS_READ_TIMEOUT_MS
-    sslSocket.startHandshake()
-    return sslSocket
 }
 
 internal fun readHttpLine(input: InputStream): String {
