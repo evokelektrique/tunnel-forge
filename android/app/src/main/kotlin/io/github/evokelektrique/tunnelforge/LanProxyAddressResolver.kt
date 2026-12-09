@@ -3,11 +3,17 @@ package io.github.evokelektrique.tunnelforge
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.LinkProperties
+import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.os.Looper
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.NetworkInterface
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 data class ProxyExposureInfo(
     val active: Boolean,
@@ -203,25 +209,76 @@ class LanProxyAddressResolver(
     internal fun collectCandidates(): List<ProxyInterfaceCandidate> {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val activeNetwork = connectivity?.activeNetwork
+        val activeCaps = activeNetwork?.let { connectivity.getNetworkCapabilities(it) }
+        val activeIsVpn = activeCaps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
+        val activePhysicalNetwork =
+            if (activeNetwork != null && !activeIsVpn) {
+                activeNetwork
+            } else {
+                ActiveNetworkMonitor.activePhysicalNetworkOrNull()
+            }
         val activeInterface =
-            activeNetwork?.let { network ->
-                connectivity.getLinkProperties(network)?.interfaceName
+            activePhysicalNetwork?.let { network ->
+                connectivity?.getLinkProperties(network)?.interfaceName
             }
         val metadataByInterface = linkedMapOf<String, ProxyInterfaceMetadata>()
-        if (connectivity != null && activeNetwork != null) {
-            val capabilities = connectivity.getNetworkCapabilities(activeNetwork)
-            if (capabilities != null && !capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                connectivity.getLinkProperties(activeNetwork)?.let { linkProperties ->
-                    recordNetworkLinkMetadata(
-                        linkProperties = linkProperties,
-                        capabilities = capabilities,
-                        activeInterface = activeInterface,
-                        metadataByInterface = metadataByInterface,
-                    )
+        if (connectivity != null) {
+            val candidateNetworks = LinkedHashMap<Long, Network>()
+            for (network in ActiveNetworkMonitor.snapshotTrackedPhysicalNetworks()) {
+                candidateNetworks.putIfAbsent(network.networkHandle, network)
+            }
+            if (activeNetwork != null && !activeIsVpn) {
+                candidateNetworks.putIfAbsent(activeNetwork.networkHandle, activeNetwork)
+            }
+            if (candidateNetworks.isEmpty() && activeIsVpn) {
+                for (network in probeNonVpnNetworks(connectivity)) {
+                    candidateNetworks.putIfAbsent(network.networkHandle, network)
                 }
+            }
+            for (network in candidateNetworks.values) {
+                val capabilities = connectivity.getNetworkCapabilities(network) ?: continue
+                if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                val linkProperties = connectivity.getLinkProperties(network) ?: continue
+                recordNetworkLinkMetadata(
+                    linkProperties = linkProperties,
+                    capabilities = capabilities,
+                    activeInterface = activeInterface,
+                    metadataByInterface = metadataByInterface,
+                )
             }
         }
         return collectInterfaceCandidates(activeInterface, metadataByInterface)
+    }
+
+    private fun probeNonVpnNetworks(connectivity: ConnectivityManager): List<Network> {
+        // Avoid blocking the UI thread if called synchronously from main looper.
+        if (Looper.myLooper() == Looper.getMainLooper()) return emptyList()
+        val found = ConcurrentHashMap<Long, Network>()
+        val firstSeen = CountDownLatch(1)
+        val callback =
+            object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    found[network.networkHandle] = network
+                    firstSeen.countDown()
+                }
+            }
+        val request =
+            NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                .build()
+        return try {
+            connectivity.registerNetworkCallback(request, callback)
+            try {
+                firstSeen.await(100, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+            found.values.toList()
+        } catch (_: Exception) {
+            emptyList()
+        } finally {
+            runCatching { connectivity.unregisterNetworkCallback(callback) }
+        }
     }
 
     private fun recordNetworkLinkMetadata(
@@ -375,7 +432,7 @@ private data class ProxyInterfaceMetadata(
     val addresses: MutableSet<String> = linkedSetOf(),
 )
 
-private fun resolveTransport(
+internal fun resolveTransport(
     interfaceName: String,
     capabilities: NetworkCapabilities?,
 ): ProxyInterfaceTransport {
@@ -466,9 +523,12 @@ private fun String.isEthernetProxyLanInterface(): Boolean {
 }
 
 private fun String.isCellularProxyLanInterface(): Boolean {
-    val normalized = lowercase()
+    val normalized = lowercase().removePrefix("v4-")
     return normalized.startsWith("rmnet") ||
         normalized.startsWith("ccmni") ||
         normalized.startsWith("pdp") ||
-        normalized.startsWith("v4-rmnet")
+        normalized.startsWith("seth_lte") ||
+        normalized.startsWith("wwan") ||
+        normalized.startsWith("epdg") ||
+        normalized.startsWith("radio")
 }

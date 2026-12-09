@@ -283,6 +283,7 @@ internal class ActiveNetworkMonitor(
                     .build()
             connectivityManager.registerNetworkCallback(request, callback)
             registered = true
+            activeMonitors.add(this)
             // Wait briefly for initial callback when activeNetwork is still a tearing-down VPN or null.
             if (!tracker.hasUsableNetwork()) {
                 try {
@@ -457,6 +458,7 @@ internal class ActiveNetworkMonitor(
     fun stop() {
         if (!registered) return
         registered = false
+        activeMonitors.remove(this)
         knownNetworks.clear()
         linkSnapshots.clear()
         try {
@@ -479,4 +481,25 @@ internal class ActiveNetworkMonitor(
             capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> TransportTier.CELLULAR
             else -> TransportTier.OTHER
         }
+
+    companion object {
+        private val activeMonitors = ConcurrentHashMap.newKeySet<ActiveNetworkMonitor>()
+
+        internal fun snapshotTrackedPhysicalNetworks(): List<Network> {
+            val out = LinkedHashMap<Long, Network>()
+            for (monitor in activeMonitors) {
+                for ((handle, net) in monitor.knownNetworks) {
+                    out.putIfAbsent(handle, net)
+                }
+            }
+            return out.values.toList()
+        }
+
+        internal fun activePhysicalNetworkOrNull(): Network? {
+            for (monitor in activeMonitors) {
+                monitor.activePhysicalNetwork()?.let { return it }
+            }
+            return null
+        }
+    }
 }
