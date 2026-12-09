@@ -17,10 +17,15 @@
 #include <poll.h>
 #include <stdio.h>
 #include <string.h>
-#include <sys/time.h>
 #include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
+
+static long long l2tp_now_ms(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ((long long)ts.tv_sec * 1000ll) + ((long long)ts.tv_nsec / 1000000ll);
+}
 
 #define LOG_TAG "tunnel_engine"
 
@@ -101,11 +106,10 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
                       int timeout_ms) {
   if (esp == NULL)
     return -1;
-  struct timeval start;
+  const long long start_ms = l2tp_now_ms();
   recv_plain_stats_t stats = {0};
   if (used_alt != NULL)
     *used_alt = 0;
-  gettimeofday(&start, NULL);
 
   /* Bounded retry loop to prevent endless keepalive/noise processing. */
   for (int iter = 0; iter < 256; iter++) {
@@ -113,9 +117,7 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "l2tp recv_plain: canceled before poll");
       return -1;
     }
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+    int elapsed_ms = (int)(l2tp_now_ms() - start_ms);
     if (elapsed_ms >= timeout_ms) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                         "l2tp recv_plain: deadline elapsed=%d timeout_ms=%d (no valid ESP payload)", elapsed_ms,
@@ -136,8 +138,7 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
           tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "l2tp recv_plain: canceled while waiting for control packet");
           return -1;
         }
-        gettimeofday(&now, NULL);
-        int elapsed_after = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+        int elapsed_after = (int)(l2tp_now_ms() - start_ms);
         tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                           "l2tp recv_plain: poll timeout (elapsed_after=%d ms last_slice=%d ms budget=%d ms)",
                           elapsed_after, remaining_ms, timeout_ms);
@@ -179,8 +180,7 @@ static int recv_plain(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt, int *use
         return -1;
       }
       if (pr == 0) {
-        gettimeofday(&now, NULL);
-        int elapsed_after = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+        int elapsed_after = (int)(l2tp_now_ms() - start_ms);
         tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
                           "l2tp recv_plain: poll timeout (elapsed_after=%d ms last_slice=%d ms budget=%d ms)",
                           elapsed_after, remaining_ms, timeout_ms);
@@ -567,13 +567,10 @@ static int recv_ctrl_update_nr(int esp_fd, esp_keys_t *esp, esp_keys_t *esp_alt,
                                int *out_result_err, int *used_alt) {
   if (out_result_err != NULL)
     *out_result_err = 0;
-  struct timeval start;
-  gettimeofday(&start, NULL);
+  const long long start_ms = l2tp_now_ms();
   for (;;) {
     /* Recompute remaining deadline each pass so stray datagrams cannot stretch total timeout. */
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+    int elapsed_ms = (int)(l2tp_now_ms() - start_ms);
     int rem_ms = timeout_ms - elapsed_ms;
     if (rem_ms <= 0) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp recv_ctrl: timeout waiting for matching control packet");
@@ -767,12 +764,55 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
  *
  * @return 0 when ICCN is sent and session is ready; -1 on timeout, parse, or send failure.
  */
+static int send_icrq_and_recv_icrp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
+                                   uint8_t *in, size_t cap, l2tp_session_t *s, const uint8_t *avps, size_t ao) {
+  const uint16_t icrq_ns = s->send_ns;
+  for (int attempt = 0; attempt < 2; attempt++) {
+    s->send_ns = icrq_ns;
+    if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+      return -1;
+    int result_err = 0;
+    for (int i = 0; i < 12; i++) {
+      uint16_t mt = 0;
+      int ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, cap, 4000, s, &mt, NULL, &result_err, NULL);
+      if (ilen < 0)
+        break;
+      if (mt == L2TP_MSG_ICRP)
+        return ilen;
+      if (mt == 0 || mt == L2TP_MSG_ACK)
+        continue;
+      if (mt == L2TP_MSG_HELLO) {
+        if (send_zlb(esp_fd, esp, peer, peer_len, s) != 0)
+          return -1;
+        continue;
+      }
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "l2tp ctrl unexpected mt=%u want=%u iter=%d send_ns=%u recv_nr=%u",
+                        (unsigned)mt, (unsigned)L2TP_MSG_ICRP, i, (unsigned)s->send_ns, (unsigned)s->recv_nr_expected);
+    }
+    if (result_err || tunnel_should_stop())
+      return -1;
+  }
+  return -1;
+}
+
 static int recv_sccrp_with_esp_fallback(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len,
                                         l2tp_session_t *s, const uint8_t *avps, size_t ao, uint8_t *in, size_t in_cap,
                                         uint16_t *out_mt) {
   uint16_t mt = 0;
-  /* First SCCRP can be slow on loaded xl2tpd / lossy Wi-Fi; runtime saw rx=0 @ 8s with no decrypt attempts. */
-  int ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, in_cap, 15000, s, &mt, NULL, NULL, NULL);
+  /* First SCCRP can be slow on loaded xl2tpd / lossy Wi-Fi; retry primary SCCRQ (Ns=0) across 15s budget. */
+  int ilen = -1;
+  int result_err = 0;
+  for (int attempt = 0; attempt < 3 && ilen < 0 && !tunnel_should_stop(); attempt++) {
+    if (attempt > 0) {
+      s->send_ns = 0u;
+      if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
+        break;
+    }
+    result_err = 0;
+    ilen = recv_ctrl_update_nr(esp_fd, esp, NULL, in, in_cap, 5000, s, &mt, NULL, &result_err, NULL);
+    if (result_err)
+      return -1;
+  }
   if (ilen < 0) {
     struct profile_try {
       int swap_direction;
@@ -791,30 +831,36 @@ static int recv_sccrp_with_esp_fallback(int esp_fd, esp_keys_t *esp, const struc
         tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: fallback profile unavailable (%s)", tries[ti].name);
         continue;
       }
-      if (send_ctrl(esp_fd, &esp_alt, peer, peer_len, s, avps, ao) != 0) {
-        esp_keys_cleanup(&esp_alt);
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
-        continue;
-      }
-      int used_alt = 0;
-      ilen = recv_ctrl_update_nr(esp_fd, esp, &esp_alt, in, in_cap, 15000, s, &mt, NULL, NULL, &used_alt);
-      if (ilen >= 0) {
-        if (used_alt) {
-          esp_keys_cleanup(esp);
-          *esp = esp_alt;
-          esp_keys_reset_cache(&esp_alt);
-          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
-                            "l2tp: SCCRP received with fallback profile=%s spi_out=%08x spi_in=%08x", tries[ti].name,
-                            (unsigned)esp->spi_i, (unsigned)esp->spi_r);
-        } else {
-          tunnel_engine_log(
-              ANDROID_LOG_DEBUG, LOG_TAG,
-              "l2tp: SCCRP received while fallback active, using primary profile spi_out=%08x spi_in=%08x",
-              (unsigned)esp->spi_i, (unsigned)esp->spi_r);
+      for (int attempt = 0; attempt < 2 && ilen < 0 && !tunnel_should_stop(); attempt++) {
+        /* RFC 2661 / RFC 3931: SCCRQ always carries Ns=0 (even after primary attempts bumped send_ns). */
+        s->send_ns = 0u;
+        if (send_ctrl(esp_fd, &esp_alt, peer, peer_len, s, avps, ao) != 0) {
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: alternate SCCRQ send failed (%s)", tries[ti].name);
+          break;
         }
-      } else {
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
-                          tries[ti].name);
+        int used_alt = 0;
+        result_err = 0;
+        ilen = recv_ctrl_update_nr(esp_fd, esp, &esp_alt, in, in_cap, 7500, s, &mt, NULL, &result_err, &used_alt);
+        if (ilen >= 0) {
+          if (used_alt) {
+            esp_keys_cleanup(esp);
+            *esp = esp_alt;
+            esp_keys_reset_cache(&esp_alt);
+            tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                              "l2tp: SCCRP received with fallback profile=%s spi_out=%08x spi_in=%08x", tries[ti].name,
+                              (unsigned)esp->spi_i, (unsigned)esp->spi_r);
+          } else {
+            tunnel_engine_log(
+                ANDROID_LOG_DEBUG, LOG_TAG,
+                "l2tp: SCCRP received while fallback active, using primary profile spi_out=%08x spi_in=%08x",
+                (unsigned)esp->spi_i, (unsigned)esp->spi_r);
+          }
+        } else {
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp: SCCRP not received with fallback profile=%s",
+                            tries[ti].name);
+          if (result_err)
+            break;
+        }
       }
       esp_keys_cleanup(&esp_alt);
     }
@@ -906,10 +952,7 @@ static int l2tp_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sockad
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                     "l2tp icrq avps: msg_type=%u assigned_session=%u call_serial=%u call_serial_width=%u",
                     (unsigned)L2TP_MSG_ICRQ, (unsigned)local_sid, 1u, 32u);
-  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
-    return -1;
-
-  ilen = recv_until_mt(esp_fd, esp, peer, peer_len, in, sizeof(in), s, L2TP_MSG_ICRP);
+  ilen = send_icrq_and_recv_icrp(esp_fd, esp, peer, peer_len, in, sizeof(in), s, avps, ao);
   if (ilen < 0)
     return -1;
   uint16_t remote_sid = 0;
@@ -1039,10 +1082,7 @@ static int l2tpv3_handshake_inner(int esp_fd, esp_keys_t *esp, const struct sock
   tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tpv3 icrq: local_sid=%u pw=0x%04x rx_l2ss=%u rx_cookie_len=%u",
                     (unsigned)local_sid, (unsigned)L2TP_PW_TYPE_PPP, (unsigned)s->v3_rx_l2ss,
                     (unsigned)s->v3_rx_cookie_len);
-  if (send_ctrl(esp_fd, esp, peer, peer_len, s, avps, ao) != 0)
-    return -1;
-
-  ilen = recv_until_mt(esp_fd, esp, peer, peer_len, in, sizeof(in), s, L2TP_MSG_ICRP);
+  ilen = send_icrq_and_recv_icrp(esp_fd, esp, peer, peer_len, in, sizeof(in), s, avps, ao);
   if (ilen < 0)
     return -1;
 
@@ -1223,12 +1263,15 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
 
   /* Data message: optional L (length), required tunnel/session, optional S (Ns/Nr), optional O (offset). */
   size_t off = 2u;
-  if ((flags & L2TP_DATA_FLAG_L) != 0u) {
+  int has_len = ((flags & L2TP_DATA_FLAG_L) != 0u);
+  uint16_t declared_len = 0u;
+  if (has_len) {
     if (plain_len < off + 2u) {
       if (diag)
         l2tp_warn_data_extract("trunc_after_L", flags, plain_len, s, 0, 0, 0);
       return -1;
     }
+    declared_len = util_read_be16(plain + off);
     off += 2u;
   }
   if (plain_len < off + 4u) {
@@ -1268,20 +1311,31 @@ int l2tp_data_extract_ppp(const uint8_t *plain, size_t plain_len, const l2tp_ses
       l2tp_warn_data_extract("tid_sid_mismatch", flags, plain_len, s, tid, sid, 1);
     return -1;
   }
-  if (plain_len < off) {
+  size_t effective_len = plain_len;
+  if (has_len) {
+    if ((size_t)declared_len < off || (size_t)declared_len > plain_len) {
+      if (diag)
+        l2tp_warn_data_extract("bad_l2tp_len", flags, plain_len, s, tid, sid, 1);
+      return -1;
+    }
+    effective_len = (size_t)declared_len;
+  }
+  if (effective_len < off) {
     if (diag)
       l2tp_warn_data_extract("len_before_payload", flags, plain_len, s, tid, sid, 1);
     return -1;
   }
   *ppp_out = plain + off;
-  *ppp_len_out = plain_len - off;
+  *ppp_len_out = effective_len - off;
   return 0;
 }
 
 int l2tp_send_ppp(int esp_fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t peer_len, l2tp_session_t *s,
                   const uint8_t *ppp, size_t ppp_len) {
+  if (s == NULL || esp == NULL || ppp == NULL)
+    return -1;
   uint8_t pkt[4096];
-  if (s != NULL && s->version == 3) {
+  if (s->version == 3) {
     if (s->v3_tx_cookie_len > sizeof(s->v3_tx_cookie))
       return -1;
     size_t l2ss_len = (s->v3_tx_l2ss == L2TP_L2SS_DEFAULT) ? 4u : 0u;
@@ -1370,7 +1424,12 @@ static int l2tp_dispatch_control(int esp_fd, esp_keys_t *esp, const struct socka
   uint16_t peer_ns = 0;
   uint16_t peer_nr = 0;
   if (l2tp_ctrl_get_ns_nr(data, len, &peer_ns, &peer_nr) == 0 && s != NULL) {
-    ingest_peer_ns(s, peer_ns);
+    if (peer_ns == s->recv_nr_expected) {
+      ingest_peer_ns(s, peer_ns);
+    } else {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "l2tp ctrl dataplane: duplicate/ooo mt=%u peer_ns=%u expected=%u",
+                        (unsigned)mt, (unsigned)peer_ns, (unsigned)s->recv_nr_expected);
+    }
   }
 
   if (esp != NULL && peer != NULL && s != NULL) {
@@ -1454,17 +1513,14 @@ static int l2tp_recv_ppp(l2tp_session_t *l2tp, uint8_t *out, size_t cap, int ms)
     return -1;
   esp_keys_t *esp = l2tp->esp;
   const int esp_fd = l2tp->esp_fd;
-  struct timeval start;
-  gettimeofday(&start, NULL);
+  const long long start_ms = l2tp_now_ms();
   for (;;) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp recv canceled before poll");
       return -1;
     }
     /* Clamp each recv slice to the caller's deadline across spurious/control frames. */
-    struct timeval now;
-    gettimeofday(&now, NULL);
-    int elapsed_ms = (int)((now.tv_sec - start.tv_sec) * 1000 + (now.tv_usec - start.tv_usec) / 1000);
+    int elapsed_ms = (int)(l2tp_now_ms() - start_ms);
     if (elapsed_ms >= ms) {
       tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp recv deadline elapsed=%d budget_ms=%d", elapsed_ms, ms);
       return -1;

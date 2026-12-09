@@ -230,12 +230,52 @@ static void test_stateless_packet0_rekey(void) {
   ppp_mppe_zero(&server);
 }
 
+static void test_stateless_half_window_catchup_and_null_user(void) {
+  uint8_t hh[16], nt_resp[24], auth_chal[16] = {1}, peer_chal[16] = {2}, val[49];
+  assert(ppp_mschapv2_response_value(NULL, "secret", auth_chal, peer_chal, val) == 0);
+  assert(ppp_mschapv2_nt_password_hash_hash("catchupPass", hh) == 0);
+  memset(nt_resp, 0x33u, sizeof(nt_resp));
+
+  ppp_mppe_state_t client, server;
+  assert(ppp_mppe_init_client(&client, hh, nt_resp, 0) == 0);
+  init_server_peer_state(&server, hh, nt_resp, 0);
+
+  uint8_t enc_late[32];
+  size_t enc_late_len = 0u;
+  for (int i = 0; i < 305; i++) {
+    uint8_t plain[8] = {0x00u, 0x21u, 0x11u, 0x22u, 0x33u, 0x44u, (uint8_t)i, 0x55u};
+    uint8_t enc[32];
+    int elen = ppp_mppe_encrypt(&client, plain, sizeof(plain), enc, sizeof(enc));
+    assert(elen == 10);
+    if (i == 200) {
+      memcpy(enc_late, enc, (size_t)elen);
+      enc_late_len = (size_t)elen;
+    }
+    /* Skip 300 packets (> 256 old MAX_SKIP) and verify packet 301 catches up. */
+    if (i >= 1 && i <= 300)
+      continue;
+    uint8_t dec[32];
+    size_t dlen = 0u;
+    assert(ppp_mppe_decrypt(&server, enc, (size_t)elen, dec, sizeof(dec), &dlen) == PPP_MPPE_DECRYPT_OK);
+    assert(dlen == sizeof(plain) && memcmp(dec, plain, sizeof(plain)) == 0);
+  }
+  /* Behind packet (delta >= 3840) must still be rejected cleanly. */
+  uint8_t dec_stale[32];
+  size_t stale_len = 0u;
+  assert(ppp_mppe_decrypt(&server, enc_late, enc_late_len, dec_stale, sizeof(dec_stale), &stale_len) ==
+         PPP_MPPE_DECRYPT_ERR);
+
+  ppp_mppe_zero(&client);
+  ppp_mppe_zero(&server);
+}
+
 int main(void) {
   test_mschapv2_parse_failure();
   test_key_derivation_and_symmetry();
   test_stateless_roundtrip_and_drop_recovery();
   test_stateful_rekey_and_reset_recovery();
   test_stateless_packet0_rekey();
+  test_stateless_half_window_catchup_and_null_user();
   puts("test_ppp_mppe: ok");
   return 0;
 }

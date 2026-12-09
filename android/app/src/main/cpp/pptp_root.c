@@ -29,7 +29,7 @@
 #define HELPER_MAGIC_3 '1'
 #define HELPER_INIT_LEN 40u
 #define HELPER_REPLY_LEN 12u
-#define HELPER_MAX_FRAME 4096u
+#define HELPER_MAX_FRAME 4094u
 #define HELPER_FLAG_PROTECT_VPN 1u
 #define ANDROID_FWMARK_PROTECT_FROM_VPN 0x00020000u
 
@@ -433,19 +433,24 @@ int pptp_root_send_gre(pptp_root_t *r, const uint8_t *gre, size_t gre_len) {
   memcpy(frame + 2u, gre, gre_len);
   const size_t total = 2u + gre_len;
   size_t off = 0u;
-  const int64_t deadline = monotonic_ms() + 50LL;
+  const int64_t initial_deadline = monotonic_ms() + 50LL;
+  int64_t partial_deadline = 0LL;
   while (off < total) {
     ssize_t n = write(r->to_helper_fd, frame + off, total - off);
     if (n > 0) {
       off += (size_t)n;
+      if (off < total && partial_deadline == 0LL)
+        partial_deadline = monotonic_ms() + 1000LL;
       continue;
     }
     if (n < 0 && errno == EINTR)
       continue;
     if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-      int64_t rem = (off == 0u) ? (deadline - monotonic_ms()) : 1000LL;
+      int64_t active_deadline = (off == 0u) ? initial_deadline : partial_deadline;
+      int64_t rem = active_deadline - monotonic_ms();
       if (rem <= 0) {
-        errno = ENOBUFS;
+        /* An interrupted mid-frame pipe write leaves the helper out of sync; fail closed with EPIPE. */
+        errno = (off == 0u) ? ENOBUFS : EPIPE;
         return -1;
       }
       struct pollfd fds[2];
@@ -461,12 +466,16 @@ int pptp_root_send_gre(pptp_root_t *r, const uint8_t *gre, size_t gre_len) {
       if (nfds == 2u && (fds[1].revents & POLLIN) != 0)
         drain_helper_rx_nonblock(r);
       if (pr <= 0) {
-        if (pr == 0)
-          errno = (off == 0u) ? ENOBUFS : ETIMEDOUT;
+        if (off > 0u)
+          errno = EPIPE;
+        else if (pr == 0)
+          errno = ENOBUFS;
         return -1;
       }
       continue;
     }
+    if (off > 0u)
+      errno = EPIPE;
     return -1;
   }
   return 0;

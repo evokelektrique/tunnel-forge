@@ -106,6 +106,8 @@ vpn_dns_packet_kind_t vpn_dns_classify_packet(const vpn_dns_config_t *cfg, const
     const uint16_t total_len = read_be16_u8(packet + 2);
     if (total_len < ihl + 8u || total_len > len)
       return VPN_DNS_PACKET_NONE;
+    if ((read_be16_u8(packet + 6) & 0x3fffu) != 0u)
+      return VPN_DNS_PACKET_NONE;
     if (memcmp(packet + 16, cfg->intercept_ipv4, 4u) != 0)
       return VPN_DNS_PACKET_NONE;
     if (packet[9] == VPN_DNS_IPPROTO_UDP) {
@@ -160,6 +162,8 @@ int vpn_dns_build_tcp_rst(const vpn_dns_config_t *cfg, const uint8_t *packet, si
   const size_t ihl = (size_t)(packet[0] & 0x0fu) * 4u;
   const uint16_t total_len = read_be16_u8(packet + 2);
   if ((packet[0] >> 4) != 4u || ihl < 20u || total_len < ihl + 20u || total_len > len)
+    return -1;
+  if ((read_be16_u8(packet + 6) & 0x3fffu) != 0u)
     return -1;
   if (packet[9] != VPN_DNS_IPPROTO_TCP || memcmp(packet + 16, cfg->intercept_ipv4, 4u) != 0)
     return -1;

@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -52,8 +53,7 @@ static proxy_packet_queue_ctx_t g_vpn_dns_queue;
 static atomic_int g_vpn_dns_bridge_active;
 static atomic_int g_vpn_dns_users;
 static vpn_dns_config_t g_vpn_dns_cfg;
-static atomic_int g_vpn_dns_v4_enabled;
-static atomic_int g_vpn_dns_v6_enabled;
+static pthread_mutex_t g_vpn_dns_cfg_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static void tunnel_teardown_proxy_queue(atomic_int *active_flag, atomic_int *users_count,
                                         proxy_packet_queue_ctx_t *ctx) {
@@ -295,6 +295,12 @@ static void tunnel_close_session(tunnel_session_t *s, const char *reason, int se
   s->ready = 0;
 }
 
+void tunnel_close_pending_session(void) {
+  if (g_session.ready) {
+    tunnel_close_session(&g_session, "aborted before loop", 1);
+  }
+}
+
 static void tunnel_fill_negotiated(const tunnel_session_t *s, int exit_code, tunnel_negotiated_t *out) {
   if (out == NULL)
     return;
@@ -374,6 +380,7 @@ static int tunnel_negotiate_pptp(tunnel_session_t *s, const tunnel_config_t *cfg
   s->ppp_transport.sw_compression_mode = cfg->sw_compression_mode;
   s->ppp_transport.multilink_mode = cfg->multilink_mode;
   s->ppp_transport.disable_ipv6 = cfg->disable_ipv6 ? 1 : 0;
+  s->ppp_transport.manual_mtu = (tun_mtu > 0) ? 1 : 0;
 
   memset(&s->ppp, 0, sizeof(s->ppp));
   int ppp_rc = ppp_negotiate_over_transport(&s->ppp_transport, cfg->user, cfg->password, tun_mtu, &s->ppp);
@@ -562,6 +569,7 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
 
   l2tp_init_ppp_transport(&g_session.l2tp, &g_session.ppp_transport, ppp_auth, lcp_extensions_mode, sw_compression_mode,
                           multilink_mode, disable_ipv6);
+  g_session.ppp_transport.manual_mtu = (tun_mtu > 0) ? 1 : 0;
   int ppp_rc = ppp_negotiate_over_transport(&g_session.ppp_transport, cfg->user, cfg->password, effective_tun_mtu,
                                             &g_session.ppp);
   if (ppp_rc != 0) {
@@ -729,8 +737,9 @@ static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
                                                &s->l2tp, plain, plain_len, endpoint, &s->ppp_transport, &s->ppp);
       if (tunnel_should_stop())
         return TUNNEL_CARRIER_STOP_LOOP;
-      if (dispatch_rc == L2TP_DISPATCH_REMOTE_CLOSED) {
-        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "peer requested L2TP tunnel teardown");
+      if (dispatch_rc == L2TP_DISPATCH_REMOTE_CLOSED || dispatch_rc == PPP_DISPATCH_PEER_CLOSED) {
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "peer requested %s tunnel teardown",
+                          dispatch_rc == PPP_DISPATCH_PEER_CLOSED ? "PPP LCP" : "L2TP");
         *exit_code_out = TUNNEL_EXIT_PEER_CLOSED;
         *close_reason_out = "peer teardown";
         *send_teardown_out = 1;
@@ -923,6 +932,13 @@ static int pptp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
       int drc = ppp_dispatch_ppp_frame_over_transport(&s->ppp_transport, &s->ppp, ppp_ptr, ppp_len, endpoint);
       if (tunnel_should_stop())
         return TUNNEL_CARRIER_STOP_LOOP;
+      if (drc == PPP_DISPATCH_PEER_CLOSED) {
+        tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "peer requested PPP LCP teardown");
+        *exit_code_out = TUNNEL_EXIT_PEER_CLOSED;
+        *close_reason_out = "peer teardown";
+        *send_teardown_out = 0;
+        return TUNNEL_CARRIER_STOP_LOOP;
+      }
       if (drc < 0 && errno != EBADF && tunnel_is_fatal_pptp_errno(errno)) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "pptp ppp reply send failed errno=%d", errno);
         *exit_code_out = TUNNEL_EXIT_NETWORK_LOST;
@@ -1002,11 +1018,15 @@ static void tunnel_init_carrier_for_session(tunnel_session_t *s, tunnel_carrier_
 
 /* Carrier-agnostic dataplane poll loop shared by L2TP, PPTP, TUN, proxy-queue, and host C tests. */
 static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, packet_endpoint_t *endpoint) {
-  atomic_store(&g_stop, 0);
+  if (atomic_load(&g_stop)) {
+    if (carrier != NULL && carrier->close != NULL)
+      carrier->close(carrier->ctx, "stopped before loop", 1);
+    return TUNNEL_EXIT_OK;
+  }
 
+  pthread_mutex_lock(&g_vpn_dns_cfg_mu);
   vpn_dns_config_t loop_dns_cfg = g_vpn_dns_cfg;
-  loop_dns_cfg.intercept_v4_enabled = atomic_load(&g_vpn_dns_v4_enabled) ? 1 : 0;
-  loop_dns_cfg.intercept_v6_enabled = atomic_load(&g_vpn_dns_v6_enabled) ? 1 : 0;
+  pthread_mutex_unlock(&g_vpn_dns_cfg_mu);
 
   /* Snapshot DNS intercept flags per loop run so mid-session setting edits cannot race. */
   int vpn_dns_enabled_for_loop = 0;
@@ -1107,6 +1127,22 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
 
     if (pr > 0 && vpn_dns_enabled_for_loop && (fds[0].revents & POLLOUT) && vpn_dns_pending_response_len > 0u) {
       vpn_dns_try_write_pending_response(endpoint, vpn_dns_pending_response, &vpn_dns_pending_response_len);
+    }
+
+    if (pr > 0 && (fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "endpoint poll closed revents=0x%x, stopping loop",
+                        (unsigned)fds[0].revents);
+      close_reason = "endpoint closed";
+      send_teardown = 1;
+      break;
+    }
+
+    if (pr > 0 && vpn_dns_enabled_for_loop && dns_idx >= 0 &&
+        (fds[dns_idx].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "vpn dns queue closed revents=0x%x, disabling dns intercept",
+                        (unsigned)fds[dns_idx].revents);
+      vpn_dns_enabled_for_loop = 0;
+      tunnel_teardown_proxy_queue(&g_vpn_dns_bridge_active, &g_vpn_dns_users, &g_vpn_dns_queue);
     }
 
     if (pr > 0 && (fds[0].revents & POLLIN)) {
@@ -1271,27 +1307,27 @@ ssize_t tunnel_proxy_dequeue_inbound_packet_wait(uint8_t *packet, size_t len, in
 }
 
 int tunnel_vpn_dns_set_intercept_ipv4(const char *ipv4) {
+  pthread_mutex_lock(&g_vpn_dns_cfg_mu);
+  int rc = 0;
   if (ipv4 == NULL || ipv4[0] == '\0') {
-    atomic_store(&g_vpn_dns_v4_enabled, 0);
     g_vpn_dns_cfg.intercept_v4_enabled = 0;
-    return 0;
+  } else if (vpn_dns_config_set_ipv4(&g_vpn_dns_cfg, ipv4) != 0) {
+    rc = -1;
   }
-  if (vpn_dns_config_set_ipv4(&g_vpn_dns_cfg, ipv4) != 0)
-    return -1;
-  atomic_store(&g_vpn_dns_v4_enabled, 1);
-  return 0;
+  pthread_mutex_unlock(&g_vpn_dns_cfg_mu);
+  return rc;
 }
 
 int tunnel_vpn_dns_set_intercept_ipv6(const char *ipv6) {
+  pthread_mutex_lock(&g_vpn_dns_cfg_mu);
+  int rc = 0;
   if (ipv6 == NULL || ipv6[0] == '\0') {
-    atomic_store(&g_vpn_dns_v6_enabled, 0);
     g_vpn_dns_cfg.intercept_v6_enabled = 0;
-    return 0;
+  } else if (vpn_dns_config_set_ipv6(&g_vpn_dns_cfg, ipv6) != 0) {
+    rc = -1;
   }
-  if (vpn_dns_config_set_ipv6(&g_vpn_dns_cfg, ipv6) != 0)
-    return -1;
-  atomic_store(&g_vpn_dns_v6_enabled, 1);
-  return 0;
+  pthread_mutex_unlock(&g_vpn_dns_cfg_mu);
+  return rc;
 }
 
 ssize_t tunnel_vpn_dns_dequeue_query_wait(uint8_t *packet, size_t len, int timeout_ms) {

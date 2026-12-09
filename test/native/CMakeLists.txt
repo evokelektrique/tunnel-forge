@@ -157,6 +157,22 @@ if(TUNNEL_FORGE_NATIVE_PROTOCOL_TESTS OR TUNNEL_FORGE_MBEDTLS_INCLUDE_DIR)
     target_link_libraries(test_vpn_dns_intercept PRIVATE tf_win32_compat)
   endif()
   add_test(NAME vpn_dns_intercept COMMAND test_vpn_dns_intercept)
+
+  add_executable(
+    test_tunnel_loop
+    test_tunnel_loop.c
+    ../../android/app/src/main/cpp/vpn_dns_intercept.c
+    ../../android/app/src/main/cpp/packet_endpoint.c
+    ../../android/app/src/main/cpp/tunnel_liveness.c
+    ../../android/app/src/main/cpp/nat_t_keepalive.c
+  )
+  target_include_directories(test_tunnel_loop PRIVATE stubs ../../android/app/src/main/cpp ${mbedtls_SOURCE_DIR}/include)
+  target_compile_definitions(test_tunnel_loop PRIVATE _DEFAULT_SOURCE)
+  target_link_libraries(test_tunnel_loop PRIVATE tf_native_common mbedcrypto Threads::Threads)
+  if(WIN32)
+    target_link_libraries(test_tunnel_loop PRIVATE tf_win32_compat)
+  endif()
+  add_test(NAME tunnel_loop COMMAND test_tunnel_loop)
 endif()
 
 add_executable(test_ppp_vj test_ppp_vj.c)

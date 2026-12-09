@@ -29,24 +29,36 @@ static void throw_io_exception(JNIEnv *env, const char *message) {
 }
 
 static jstring get_string_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return NULL;
   jfieldID fid = (*env)->GetFieldID(env, cls, name, "Ljava/lang/String;");
-  if (fid == NULL)
+  if (fid == NULL || (*env)->ExceptionCheck(env))
     return NULL;
   return (jstring)(*env)->GetObjectField(env, obj, fid);
 }
 
 static jint get_int_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return 0;
   jfieldID fid = (*env)->GetFieldID(env, cls, name, "I");
-  if (fid == NULL)
+  if (fid == NULL || (*env)->ExceptionCheck(env))
     return 0;
   return (*env)->GetIntField(env, obj, fid);
 }
 
 static jboolean get_bool_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return JNI_FALSE;
   jfieldID fid = (*env)->GetFieldID(env, cls, name, "Z");
-  if (fid == NULL)
+  if (fid == NULL || (*env)->ExceptionCheck(env))
     return JNI_FALSE;
   return (*env)->GetBooleanField(env, obj, fid);
+}
+
+static const char *get_utf_chars_safe(JNIEnv *env, jstring jstr) {
+  if (jstr == NULL || (*env)->ExceptionCheck(env))
+    return NULL;
+  return (*env)->GetStringUTFChars(env, jstr, NULL);
 }
 
 static jintArray new_ipv4_int_array(JNIEnv *env, const uint8_t bytes[4]) {
@@ -121,8 +133,12 @@ static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
   }
 
   jclass cfg_cls = (*env)->FindClass(env, NATIVE_TUNNEL_CONFIG_CLASS);
-  if (cfg_cls == NULL) {
-    return build_negotiated_result(env, &neg);
+  if (cfg_cls == NULL || (*env)->ExceptionCheck(env)) {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: FindClass failed for %s",
+                        NATIVE_TUNNEL_CONFIG_CLASS);
+    if (cfg_cls != NULL)
+      (*env)->DeleteLocalRef(env, cfg_cls);
+    return NULL;
   }
 
   /* Pin all JNI string buffers upfront so cleanup releases every non-null pointer uniformly. */
@@ -138,20 +154,24 @@ static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
   jstring jclient_key = get_string_field(env, cfg_cls, jcfg, "clientKeyPem");
   jstring jca_cert = get_string_field(env, cfg_cls, jcfg, "caCertPem");
 
-  const char *server = jserver != NULL ? (*env)->GetStringUTFChars(env, jserver, NULL) : NULL;
-  const char *user = juser != NULL ? (*env)->GetStringUTFChars(env, juser, NULL) : NULL;
-  const char *password = jpassword != NULL ? (*env)->GetStringUTFChars(env, jpassword, NULL) : NULL;
-  const char *psk = jpsk != NULL ? (*env)->GetStringUTFChars(env, jpsk, NULL) : NULL;
-  const char *pptp_helper = jpptp_helper != NULL ? (*env)->GetStringUTFChars(env, jpptp_helper, NULL) : NULL;
-  const char *l2tp_helper = jl2tp_helper != NULL ? (*env)->GetStringUTFChars(env, jl2tp_helper, NULL) : NULL;
-  const char *bind_iface = jbind_iface != NULL ? (*env)->GetStringUTFChars(env, jbind_iface, NULL) : NULL;
-  const char *bind_iface_v6 = jbind_iface_v6 != NULL ? (*env)->GetStringUTFChars(env, jbind_iface_v6, NULL) : NULL;
-  const char *client_cert = jclient_cert != NULL ? (*env)->GetStringUTFChars(env, jclient_cert, NULL) : NULL;
-  const char *client_key = jclient_key != NULL ? (*env)->GetStringUTFChars(env, jclient_key, NULL) : NULL;
-  const char *ca_cert = jca_cert != NULL ? (*env)->GetStringUTFChars(env, jca_cert, NULL) : NULL;
+  const char *server = get_utf_chars_safe(env, jserver);
+  const char *user = get_utf_chars_safe(env, juser);
+  const char *password = get_utf_chars_safe(env, jpassword);
+  const char *psk = get_utf_chars_safe(env, jpsk);
+  const char *pptp_helper = get_utf_chars_safe(env, jpptp_helper);
+  const char *l2tp_helper = get_utf_chars_safe(env, jl2tp_helper);
+  const char *bind_iface = get_utf_chars_safe(env, jbind_iface);
+  const char *bind_iface_v6 = get_utf_chars_safe(env, jbind_iface_v6);
+  const char *client_cert = get_utf_chars_safe(env, jclient_cert);
+  const char *client_key = get_utf_chars_safe(env, jclient_key);
+  const char *ca_cert = get_utf_chars_safe(env, jca_cert);
 
   /* Bail before touching tunnel_negotiate if required strings failed or JNI threw. */
-  if (server == NULL || user == NULL || password == NULL || psk == NULL || (*env)->ExceptionCheck(env)) {
+  if ((*env)->ExceptionCheck(env)) {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: JNI exception reading config fields");
+    goto cleanup;
+  }
+  if (server == NULL || user == NULL || password == NULL || psk == NULL) {
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: invalid config fields");
     goto cleanup;
   }
@@ -263,22 +283,37 @@ static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyte
   if (jraw_bytes == NULL)
     goto finish;
   jsize raw_len = (*env)->GetArrayLength(env, jraw_bytes);
-  if (raw_len <= 0 || raw_len > 65536)
+  if ((*env)->ExceptionCheck(env) || raw_len <= 0 || raw_len > 65536)
     goto finish;
 
   jbyte *raw = (*env)->GetByteArrayElements(env, jraw_bytes, NULL);
-  if (raw == NULL)
+  if (raw == NULL || (*env)->ExceptionCheck(env)) {
+    if (raw != NULL)
+      (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
     goto finish;
-  const char *passphrase = jpassphrase != NULL ? (*env)->GetStringUTFChars(env, jpassphrase, NULL) : NULL;
+  }
+  const char *passphrase = get_utf_chars_safe(env, jpassphrase);
+  if (jpassphrase != NULL && (passphrase == NULL || (*env)->ExceptionCheck(env))) {
+    if (passphrase != NULL)
+      (*env)->ReleaseStringUTFChars(env, jpassphrase, passphrase);
+    (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
+    goto finish;
+  }
 
   char *pem_out = (char *)malloc(16384u);
   if (pem_out != NULL) {
     status = ike_cert_normalize_private_key_pem((const uint8_t *)raw, (size_t)raw_len, passphrase, pem_out, 16384u);
     if (status == IKE_CERT_OK) {
       result = (*env)->NewStringUTF(env, pem_out);
+      if (result == NULL || (*env)->ExceptionCheck(env)) {
+        status = IKE_CERT_ERR_INVALID;
+        result = NULL;
+      }
     }
     mbedtls_platform_zeroize(pem_out, 16384u);
     free(pem_out);
+  } else {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNormalizePrivateKeyPem: OOM allocating output buffer");
   }
 
   if (passphrase != NULL)
@@ -286,10 +321,12 @@ static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyte
   (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
 
 finish:
-  if (jout_status != NULL && (*env)->GetArrayLength(env, jout_status) >= 1) {
+  if (!(*env)->ExceptionCheck(env) && jout_status != NULL && (*env)->GetArrayLength(env, jout_status) >= 1) {
     jint s = (jint)status;
     (*env)->SetIntArrayRegion(env, jout_status, 0, 1, &s);
   }
+  if ((*env)->ExceptionCheck(env))
+    return NULL;
   return result;
 }
 
@@ -572,6 +609,12 @@ static void native_stop_tunnel(JNIEnv *env, jclass clazz) {
   tunnel_loop_stop();
 }
 
+static void native_close_negotiated_session(JNIEnv *env, jclass clazz) {
+  (void)env;
+  (void)clazz;
+  tunnel_close_pending_session();
+}
+
 static jboolean native_probe_root_access(JNIEnv *env, jclass clazz, jint timeout_ms) {
   (void)env;
   (void)clazz;
@@ -606,6 +649,7 @@ static int register_vpn_bridge(JNIEnv *env) {
       {"nativeReadVpnDnsQuery", "(I)[B", (void *)native_read_vpn_dns_query},
       {"nativeQueueVpnDnsResponse", "([B)I", (void *)native_queue_vpn_dns_response},
       {"nativeStopTunnel", "()V", (void *)native_stop_tunnel},
+      {"nativeCloseNegotiatedSession", "()V", (void *)native_close_negotiated_session},
       {"nativeProbeRootAccess", "(I)Z", (void *)native_probe_root_access},
   };
   jclass bridge_class = (*env)->FindClass(env, VPN_BRIDGE_CLASS);

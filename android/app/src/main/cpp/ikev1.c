@@ -29,7 +29,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
-#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #define LOG_TAG "tunnel_engine"
@@ -900,9 +900,9 @@ static int ike_recv_only(int fd, l2tp_root_t *root, uint8_t *in, size_t in_cap, 
 }
 
 static long long ike_now_ms(void) {
-  struct timeval now;
-  gettimeofday(&now, NULL);
-  return ((long long)now.tv_sec * 1000ll) + ((long long)now.tv_usec / 1000ll);
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ((long long)ts.tv_sec * 1000ll) + ((long long)ts.tv_nsec / 1000000ll);
 }
 
 /**
@@ -1065,8 +1065,12 @@ static int ike_send_recv_frag_ex(int fd, l2tp_root_t *root, const struct sockadd
       tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
                         "ike_send_recv: got UDP reply %zd bytes nat_t=%d (attempt %d, elapsed~%d ms)", n, prefix4500,
                         attempt + 1, elapsed_total);
-      /* RFC 3948: NAT-T IKE packets carry a 4-byte zero non-ESP marker before the ISAKMP header. */
-      if (prefix4500 && n >= 4 && util_read_be32(in) == 0u) {
+      /* RFC 3948: NAT-T IKE carries a 4-byte zero non-ESP marker; skip 0xFF keepalives and ESP packets. */
+      if (prefix4500) {
+        if ((n == 1 && in[0] == 0xffu) || n < 4 || util_read_be32(in) != 0u) {
+          tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ike_send_recv: skipping NAT-T keepalive or ESP len=%zd", n);
+          continue;
+        }
         memmove(in, in + 4, (size_t)n - 4);
         n -= 4;
       }
@@ -1349,7 +1353,7 @@ static void natd_hash_ip_alg(int use_sha256, const uint8_t cky_i[8], const uint8
   off += 8u;
   memcpy(in + off, ip, ip_len);
   off += ip_len;
-  util_write_be16(in + off, port_be);
+  memcpy(in + off, &port_be, 2u);
   off += 2u;
   ike_digest(use_sha256, in, off, out);
   if (out_len != NULL)
@@ -3511,7 +3515,13 @@ static int ike_neg_send_mm5(ike_neg_state_t *s) {
                                       mm5_len, s->in, IKE_MAX_MSG_BYTES, 8000, s->p1_prefix, s->peer_supports_frag,
                                       (uint16_t)(1u + mm5_try), NULL);
     free(mm5_pkt);
-    if (inlen >= 28 && s->in[18] == IKE_EXCH_MAIN) {
+    /* Ignore delayed cleartext Main Mode retransmits (e.g. MM4) while expecting encrypted MM6. */
+    for (int stale_mm = 0;
+         stale_mm < 4 && inlen >= 28 && s->in[18] == IKE_EXCH_MAIN && (s->in[19] & IKE_FLAG_ENC) == 0; stale_mm++) {
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "IKE MM msg5: skipping stale cleartext Main Mode reply");
+      inlen = ike_recv_only(s->fd, s->root, s->in, IKE_MAX_MSG_BYTES, 2500, s->prefix);
+    }
+    if (inlen >= 28 && s->in[18] == IKE_EXCH_MAIN && (s->in[19] & IKE_FLAG_ENC) != 0) {
       s->sa_hash_used = sa_hash;
       s->sa_hash_used_len = sa_hash_len;
       s->sa_hash_used_tag = sa_hash_tag;
@@ -3803,6 +3813,13 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
       return -1;
     }
     ike_log_isakmp_summary("Quick Mode reply (msg2)", s->in, inlen);
+    if (s->in[18] == IKE_EXCH_MAIN && qm_info_skips < 4) {
+      qm_info_skips++;
+      tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                        "Quick Mode: skipping stale Main Mode message while waiting for QM2 (skip %d)", qm_info_skips);
+      inlen = ike_recv_only(s->fd, s->root, s->in, IKE_MAX_MSG_BYTES, 2500, s->prefix);
+      continue;
+    }
     if (s->in[18] != IKE_EXCH_INFO || (s->in[19] & IKE_FLAG_ENC) == 0)
       return inlen;
 

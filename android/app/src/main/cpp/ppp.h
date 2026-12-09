@@ -18,6 +18,8 @@
 #define PPP_NEGOTIATE_COMPRESSION_FAILED (-5)
 #define PPP_NEGOTIATE_MULTILINK_FAILED (-6)
 #define PPP_NEGOTIATE_IPV6_MTU_TOO_SMALL (-7)
+/** Return value from ppp_dispatch_ppp_frame_over_transport() when peer sends LCP Terminate-Request. */
+#define PPP_DISPATCH_PEER_CLOSED (-2)
 
 typedef struct {
   /** Set to 1 when per-profile Disable IPv6 is enabled. */
@@ -78,7 +80,8 @@ typedef struct {
   /** CCP software compression state (`ppp_comp_algo_t`), standalone or paired with MPPE (MPPC). */
   int ccp_algo;
   int ccp_rx_algo;
-  int mppe_with_mppc;
+  int mppe_tx_mppc;
+  int mppe_rx_mppc;
   int comp_rx_separate;
   ppp_comp_state_t comp;
   ppp_comp_state_t comp_rx;
@@ -105,6 +108,7 @@ typedef struct {
   int sw_compression_mode; /**< TUNNEL_PPP_POLICY_* (0 = AUTO, 1 = ON, 2 = OFF) */
   int multilink_mode;      /**< TUNNEL_PPP_POLICY_* (0 = AUTO, 1 = ON, 2 = OFF) */
   int disable_ipv6;        /**< Non-zero skips IPV6CP negotiation */
+  int manual_mtu;          /**< Non-zero when the caller explicitly configured a manual TUN MTU */
   /** Internal binding to active session state (managed exclusively by ppp.c). */
   ppp_session_t *session;
 } ppp_transport_t;

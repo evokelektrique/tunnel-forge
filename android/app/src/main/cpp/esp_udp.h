@@ -8,6 +8,8 @@
  */
 
 #include <mbedtls/cipher.h>
+#include <mbedtls/ctr_drbg.h>
+#include <mbedtls/entropy.h>
 #include <mbedtls/md.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -23,6 +25,7 @@ typedef struct {
   int rx_cipher_ready;
   int tx_cipher_ready;
   int tx_md_ready;
+  int drbg_ready;
   uint8_t rx_cipher_id;
   size_t rx_enc_len;
   uint8_t rx_enc_key[32];
@@ -37,6 +40,8 @@ typedef struct {
   mbedtls_cipher_context_t rx_cipher;
   mbedtls_cipher_context_t tx_cipher;
   mbedtls_md_context_t tx_md;
+  mbedtls_entropy_context entropy;
+  mbedtls_ctr_drbg_context drbg;
 } esp_crypto_cache_t;
 
 typedef struct {

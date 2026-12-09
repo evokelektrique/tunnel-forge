@@ -9,7 +9,7 @@
 #include <windows.h>
 #else
 #include <fcntl.h>
-#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -35,9 +35,9 @@ static long long autoconfig_now_ms(void) {
 #ifdef _WIN32
   return (long long)GetTickCount64();
 #else
-  struct timeval now;
-  gettimeofday(&now, NULL);
-  return ((long long)now.tv_sec * 1000ll) + ((long long)now.tv_usec / 1000ll);
+  struct timespec ts;
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  return ((long long)ts.tv_sec * 1000ll) + ((long long)ts.tv_nsec / 1000000ll);
 #endif
 }
 

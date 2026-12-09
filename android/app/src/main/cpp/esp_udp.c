@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <mbedtls/cipher.h>
+#include <mbedtls/constant_time.h>
 #include <mbedtls/ctr_drbg.h>
 #include <mbedtls/entropy.h>
 #include <mbedtls/md.h>
@@ -172,9 +173,6 @@ void esp_decrypt_last_fail_snprint(char *buf, size_t buflen) {
   }
 }
 
-static mbedtls_entropy_context s_esp_entropy;
-static mbedtls_ctr_drbg_context s_esp_drbg;
-static int s_esp_drbg_inited;
 static int s_esp_logged_inner_ports;
 static unsigned s_esp_send_profile_logs;
 
@@ -213,18 +211,19 @@ void esp_log_drop_counters(const char *ctx, int reset_after_log) {
     esp_reset_drop_counters();
 }
 
-static void esp_ensure_drbg(void) {
-  if (s_esp_drbg_inited)
-    return;
-  mbedtls_entropy_init(&s_esp_entropy);
-  mbedtls_ctr_drbg_init(&s_esp_drbg);
+static int esp_ensure_cache_drbg(esp_crypto_cache_t *c) {
+  if (c->drbg_ready)
+    return 0;
+  mbedtls_entropy_init(&c->entropy);
+  mbedtls_ctr_drbg_init(&c->drbg);
   const char *p = "tunnel_forge_esp";
-  if (mbedtls_ctr_drbg_seed(&s_esp_drbg, mbedtls_entropy_func, &s_esp_entropy, (const uint8_t *)p, strlen(p)) != 0) {
-    mbedtls_ctr_drbg_free(&s_esp_drbg);
-    mbedtls_entropy_free(&s_esp_entropy);
-    return;
+  if (mbedtls_ctr_drbg_seed(&c->drbg, mbedtls_entropy_func, &c->entropy, (const uint8_t *)p, strlen(p)) != 0) {
+    mbedtls_ctr_drbg_free(&c->drbg);
+    mbedtls_entropy_free(&c->entropy);
+    return -1;
   }
-  s_esp_drbg_inited = 1;
+  c->drbg_ready = 1;
+  return 0;
 }
 
 static const mbedtls_cipher_info_t *esp_cipher_info(const esp_keys_t *k, size_t *block_size) {
@@ -263,6 +262,10 @@ void esp_keys_cleanup(esp_keys_t *k) {
     mbedtls_cipher_free(&k->cache.tx_cipher);
   if (k->cache.tx_md_ready)
     mbedtls_md_free(&k->cache.tx_md);
+  if (k->cache.drbg_ready) {
+    mbedtls_ctr_drbg_free(&k->cache.drbg);
+    mbedtls_entropy_free(&k->cache.entropy);
+  }
   mbedtls_platform_zeroize(k, sizeof(*k));
 }
 
@@ -487,7 +490,7 @@ int esp_try_decrypt(esp_keys_t *k, const uint8_t *in, size_t in_len, uint8_t *ou
     esp_fail_capture(ESP_FAIL_MD_SETUP, in_len, esp_head, 8, 0, 0, 0, 0, 0);
     return -1;
   }
-  if (memcmp(mac_calc, icv, icv_len) != 0) {
+  if (mbedtls_ct_memcmp(mac_calc, icv, icv_len) != 0) {
     s_esp_drop_stats.hmac_mismatch++;
     esp_fail_capture(ESP_FAIL_HMAC, in_len, esp_head, 8, 0, 0, 0, 0, 0);
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "esp decrypt drop: hmac mismatch (wrong key or corrupt packet)");
@@ -704,22 +707,18 @@ int esp_encrypt_send(int fd, esp_keys_t *k, const struct sockaddr *peer, socklen
   size_t esp_start = 0;
   util_write_be32(buf + off, k->spi_i);
   off += 4;
-  uint32_t seq_i = k->seq_i++;
-  util_write_be32(buf + off, seq_i);
-  off += 4;
   size_t block_size = 0;
   const mbedtls_cipher_info_t *info = esp_cipher_info(k, &block_size);
   if (info == NULL)
     return -1;
   uint8_t iv[16];
-  esp_ensure_drbg();
-  if (s_esp_drbg_inited) {
-    if (mbedtls_ctr_drbg_random(&s_esp_drbg, iv, sizeof(iv)) != 0)
-      return -1;
-  } else {
-    for (size_t i = 0; i < block_size; i++)
-      iv[i] = (uint8_t)(k->seq_i + (uint32_t)i + esp_plain[0]);
+  if (esp_ensure_cache_drbg(&k->cache) != 0 || mbedtls_ctr_drbg_random(&k->cache.drbg, iv, sizeof(iv)) != 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "esp_encrypt_send: IV CSPRNG failed");
+    return -1;
   }
+  uint32_t seq_i = k->seq_i++;
+  util_write_be32(buf + off, seq_i);
+  off += 4;
   memcpy(buf + off, iv, block_size);
   off += block_size;
   /* ESP trailer: PKCS#7-style incremental pad bytes + pad length + next header(UDP). */

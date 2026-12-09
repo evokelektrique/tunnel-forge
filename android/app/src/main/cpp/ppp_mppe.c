@@ -10,7 +10,7 @@
 #include <string.h>
 
 #define MPPE_CCOUNT_MASK 0x0fffu
-#define MPPE_STATELESS_MAX_SKIP 256u
+#define MPPE_REORDER_BEHIND_FLOOR 3840u
 
 static const char k_mppe_magic1[] = "This is the MPPE Master Key";
 static const char k_mppe_magic2[] =
@@ -220,7 +220,7 @@ int ppp_mppe_decrypt_with_flags(ppp_mppe_state_t *s, const uint8_t *in, size_t i
     if (!flushed)
       return PPP_MPPE_DECRYPT_ERR;
     uint16_t delta = (uint16_t)((pkt_ccount - s->rx_ccount) & MPPE_CCOUNT_MASK);
-    if (delta > MPPE_STATELESS_MAX_SKIP)
+    if (delta >= MPPE_REORDER_BEHIND_FLOOR)
       return PPP_MPPE_DECRYPT_ERR;
     for (uint16_t k = 0u; k <= delta; k++) {
       if (mppe_rekey_dir(s->rx_start_key, s->rx_session_key, &s->rx_rc4, 0) != 0)
@@ -243,7 +243,7 @@ int ppp_mppe_decrypt_with_flags(ppp_mppe_state_t *s, const uint8_t *in, size_t i
     if (!flushed)
       return PPP_MPPE_DECRYPT_NEED_RESET;
     uint16_t delta = (uint16_t)((pkt_ccount - s->rx_ccount) & MPPE_CCOUNT_MASK);
-    if (delta > MPPE_STATELESS_MAX_SKIP)
+    if (delta >= MPPE_REORDER_BEHIND_FLOOR)
       return PPP_MPPE_DECRYPT_NEED_RESET;
     /* Advance across any 0xFF boundaries skipped during loss. */
     while (s->rx_ccount != pkt_ccount) {

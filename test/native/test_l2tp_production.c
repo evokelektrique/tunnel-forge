@@ -414,6 +414,46 @@ int main(void) {
     close(hs_socks[1]);
   }
 
+  /* Phase 3 regressions: L=1 payload trim, duplicate Hello preserves recv_nr_expected, null l2tp_send_ppp. */
+  {
+    l2tp_session_t s_trim;
+    memset(&s_trim, 0, sizeof(s_trim));
+    s_trim.version = 2;
+    s_trim.peer_tunnel_id = 0x1111u;
+    s_trim.peer_session_id = 0x2222u;
+    const uint8_t l1_padded[] = {
+        0x40u, 0x02u, 0x00u, 0x0cu, /* flags L=1, declared len = 12 (8 hdr + 4 PPP) */
+        0x11u, 0x11u, 0x22u, 0x22u, 0xffu, 0x03u, 0xc0u, 0x21u, 0xaau, 0xbbu, 0xccu, 0xddu, /* 4B trailing padding */
+    };
+    const uint8_t *ppp_out = NULL;
+    size_t ppp_len = 0u;
+    assert(l2tp_data_extract_ppp(l1_padded, sizeof(l1_padded), &s_trim, &ppp_out, &ppp_len, 0) == 0);
+    assert(ppp_len == 4u && ppp_out == l1_padded + 8u);
+
+    esp_keys_t dummy_esp = {0};
+    struct sockaddr_storage dpeer;
+    memset(&dpeer, 0, sizeof(dpeer));
+    assert(l2tp_send_ppp(-1, &dummy_esp, (const struct sockaddr *)&dpeer, sizeof(dpeer), NULL, l1_padded, 4u) == -1);
+
+    /* Duplicate HELLO (Ns != recv_nr_expected) must send ZLB ACK without rewinding recv_nr_expected. */
+    l2tp_session_t s_dup = {0};
+    s_dup.version = 2;
+    s_dup.tunnel_id = 10u;
+    s_dup.session_id = 0u;
+    s_dup.peer_tunnel_id = 20u;
+    s_dup.recv_nr_expected = 5u;
+    uint8_t dup_hello[32];
+    size_t dh_len = 0u;
+    uint8_t havps[16];
+    size_t hao = 0u;
+    assert(l2tp_avp_append_u16(havps, sizeof(havps), &hao, L2TP_AVP_MSG_TYPE, L2TP_MSG_HELLO) == 0);
+    assert(l2tp_ctrl_build(dup_hello, sizeof(dup_hello), 20u, 0u, 2u, 1u, havps, hao, &dh_len) == 0);
+    unsigned zlb_before = esp_tx_count;
+    assert(l2tp_dispatch_incoming(sockets[1], &dummy_esp, (const struct sockaddr *)&dpeer, sizeof(dpeer), &s_dup,
+                                  dup_hello, dh_len, NULL, NULL, NULL) == L2TP_DISPATCH_OK);
+    assert(s_dup.recv_nr_expected == 5u && esp_tx_count == zlb_before + 1u);
+  }
+
   close(sockets[0]);
   close(sockets[1]);
   return 0;

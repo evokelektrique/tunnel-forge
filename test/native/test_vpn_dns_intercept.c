@@ -5,6 +5,7 @@
 #include "util_endian.h"
 
 #include <assert.h>
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <string.h>
@@ -69,6 +70,23 @@ static size_t build_ipv6_udp_packet(uint8_t *out, const uint8_t src[16], const u
   return total;
 }
 
+typedef struct {
+  int fail_eagain;
+  size_t writes;
+} eagain_ep_ctx_t;
+
+static int eagain_write_cb(void *ctx, const uint8_t *buf, size_t wlen) {
+  (void)buf;
+  (void)wlen;
+  eagain_ep_ctx_t *ec = (eagain_ep_ctx_t *)ctx;
+  ec->writes++;
+  if (ec->fail_eagain) {
+    errno = EAGAIN;
+    return -1;
+  }
+  return 0;
+}
+
 int main(void) {
   vpn_dns_config_t cfg;
   memset(&cfg, 0, sizeof(cfg));
@@ -114,12 +132,42 @@ int main(void) {
   assert(util_read_be32(rst + 28) == 0x10203041u);
   assert(rst[33] == 0x14u); /* RST | ACK */
 
+  /* IPv4 fragments (MF bit or non-zero offset) must not classify or synthesize TCP RST. */
+  uint8_t frag_mf[64];
+  memcpy(frag_mf, pkt, len);
+  util_write_be16(frag_mf + 6, 0x2000u);
+  assert(vpn_dns_classify_packet(&cfg, frag_mf, len) == VPN_DNS_PACKET_NONE);
+
+  uint8_t frag_off[64];
+  memcpy(frag_off, syn, syn_len);
+  util_write_be16(frag_off + 6, 0x0001u);
+  assert(vpn_dns_classify_packet(&cfg, frag_off, syn_len) == VPN_DNS_PACKET_NONE);
+  assert(vpn_dns_build_tcp_rst(&cfg, frag_off, syn_len, rst) == -1);
+  util_write_be16(frag_off + 6, 0x2000u);
+  assert(vpn_dns_build_tcp_rst(&cfg, frag_off, syn_len, rst) == -1);
+
   /* IPv6 UDP port-53 query matches configured intercept IPv6. */
   const uint8_t src6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2};
   const uint8_t dns6[16] = {0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x53};
   uint8_t pkt6[128];
   size_t len6 = build_ipv6_udp_packet(pkt6, src6, dns6, 51515u, 53u, query, sizeof(query));
   assert(vpn_dns_classify_packet(&cfg, pkt6, len6) == VPN_DNS_PACKET_UDP);
+
+  /* IPv6 TCP SYN to intercept IPv6:53 queues an IPv6 TCP RST+ACK outbound. */
+  uint8_t syn6[60];
+  memset(syn6, 0, sizeof(syn6));
+  syn6[0] = 0x60u;
+  util_write_be16(syn6 + 4, 20u);
+  syn6[6] = 6u;
+  syn6[7] = 64u;
+  memcpy(syn6 + 8, src6, 16u);
+  memcpy(syn6 + 24, dns6, 16u);
+  util_write_be16(syn6 + 40, 42424u);
+  util_write_be16(syn6 + 42, 53u);
+  util_write_be32(syn6 + 44, 0x01020304u);
+  syn6[52] = 0x50u;
+  syn6[53] = 0x02u;
+  assert(vpn_dns_classify_packet(&cfg, syn6, sizeof(syn6)) == VPN_DNS_PACKET_TCP);
 
   /* Queue integration: UDP query goes inbound to Kotlin; TCP SYN queues RST outbound toward TUN. */
   proxy_packet_queue_ctx_t queue;
@@ -137,6 +185,27 @@ int main(void) {
   ssize_t got_rst = packet_endpoint_read(&ep, out_buf, sizeof(out_buf));
   assert(got_rst == (ssize_t)VPN_DNS_TCP_RST_LEN);
   assert(out_buf[33] == 0x14u);
+
+  assert(vpn_dns_intercept_packet(&cfg, 1, &queue, syn6, sizeof(syn6)) == 1);
+  ssize_t got_rst6 = packet_endpoint_read(&ep, out_buf, sizeof(out_buf));
+  assert(got_rst6 == 60);
+  assert((out_buf[0] >> 4) == 6u && out_buf[6] == 6u && out_buf[53] == 0x14u);
+  assert(memcmp(out_buf + 8, dns6, 16u) == 0);
+  assert(memcmp(out_buf + 24, src6, 16u) == 0);
+
+  /* EAGAIN backpressure keeps pending DNS response intact until the next write succeeds. */
+  {
+    eagain_ep_ctx_t ec = {.fail_eagain = 1, .writes = 0u};
+    packet_endpoint_t backpressure_ep = {.ctx = &ec, .write_packet = eagain_write_cb, .name = "bp"};
+    uint8_t pending_resp[64];
+    memcpy(pending_resp, pkt, len);
+    size_t pending_len = len;
+    vpn_dns_try_write_pending_response(&backpressure_ep, pending_resp, &pending_len);
+    assert(pending_len == len && ec.writes == 1u);
+    ec.fail_eagain = 0;
+    vpn_dns_try_write_pending_response(&backpressure_ep, pending_resp, &pending_len);
+    assert(pending_len == 0u && ec.writes == 2u);
+  }
 
   packet_endpoint_close_proxy_queue(&queue);
   packet_endpoint_destroy_proxy_queue(&queue);

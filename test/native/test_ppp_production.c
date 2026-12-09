@@ -547,7 +547,8 @@ static void test_ppp_policies_and_dataplane(void) {
     memset(sess.mschapv2_hash_hash, 0x11, 16);
     memset(sess.mschapv2_nt_response, 0x22, 24);
     assert(ppp_ipcp_negotiate_transport(&t, &sess) == 0);
-    assert(sess.mppe.enabled == 1 && sess.mppe_with_mppc == 1 && sess.ccp_algo == PPP_COMP_ALGO_MPPC);
+    assert(sess.mppe.enabled == 1 && sess.mppe_tx_mppc == 1 && sess.mppe_rx_mppc == 1 &&
+           sess.ccp_algo == PPP_COMP_ALGO_MPPC);
     ppp_session_clear_secrets(&sess);
 
     /* sw_compression_mode == OFF rejects peer IPCP VJ Option 2 and Deflate CCP CR. */
@@ -941,15 +942,16 @@ int main(void) {
   /* Late LCP Configure-Reject during auth recovers cleanly by sending a fresh Configure-Request id=3. */
   {
     static const uint8_t peer_restart_cr[] = {0xff, 0x03, 0xc0, 0x21, 1, 2, 0, 8, 3, 4, 0xc0, 0x23};
-    static const uint8_t late_rej_accm[] = {0xff, 0x03, 0xc0, 0x21, 4, 1, 0, 10, 2, 6, 0, 0, 0, 0};
+    static const uint8_t stale_rej_id1[] = {0xff, 0x03, 0xc0, 0x21, 4, 1, 0, 10, 2, 6, 0, 0, 0, 0};
+    static const uint8_t late_rej_accm[] = {0xff, 0x03, 0xc0, 0x21, 4, 2, 0, 10, 2, 6, 0, 0, 0, 0};
     static const uint8_t late_ack_id3[] = {0xff, 0x03, 0xc0, 0x21, 2, 3, 0, 4};
     static const uint8_t chap_chal[] = {0xff, 0x03, 0xc2, 0x23, 1, 7,  0,  21, 16, 1,  2,  3, 4,
                                         5,    6,    7,    8,    9, 10, 11, 12, 13, 14, 15, 16};
     static const uint8_t chap_ok[] = {0xff, 0x03, 0xc2, 0x23, 3, 7, 0, 4};
-    mru_mock_t mock = {.frames = {peer_restart_cr, late_rej_accm, late_ack_id3, chap_chal, chap_ok},
-                       .lens = {sizeof(peer_restart_cr), sizeof(late_rej_accm), sizeof(late_ack_id3), sizeof(chap_chal),
-                                sizeof(chap_ok)},
-                       .count = 5};
+    mru_mock_t mock = {.frames = {peer_restart_cr, stale_rej_id1, late_rej_accm, late_ack_id3, chap_chal, chap_ok},
+                       .lens = {sizeof(peer_restart_cr), sizeof(stale_rej_id1), sizeof(late_rej_accm),
+                                sizeof(late_ack_id3), sizeof(chap_chal), sizeof(chap_ok)},
+                       .count = 6};
     ppp_session_t sess;
     memset(&sess, 0, sizeof(sess));
     sess.lcp_opened = 1;
@@ -1506,6 +1508,230 @@ int main(void) {
 
     ppp_comp_free(&peer_tx);
     ppp_session_clear_secrets(&rx_sess);
+  }
+
+  /* Regression (#1): ppp_now_ms uses CLOCK_MONOTONIC, OOO expires via flush, and CCP ResetReq keeps same ID on retry. */
+  {
+    ppp_comp_state_t peer_tx;
+    memset(&peer_tx, 0, sizeof(peer_tx));
+    assert(ppp_comp_init(&peer_tx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+
+    ppp_session_t rx_sess;
+    memset(&rx_sess, 0, sizeof(rx_sess));
+    assert(ppp_comp_init(&rx_sess.comp, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    rx_sess.ccp_algo = PPP_COMP_ALGO_DEFLATE;
+    rx_sess.ccp_rx_algo = PPP_COMP_ALGO_DEFLATE;
+    rx_sess.ccp_rx_reset_id = 1u;
+    rx_sess.have_ipv4 = 1;
+    rx_sess.link_mtu = 1360u;
+
+    dp_mock_t tx_out = {0};
+    ppp_transport_t t_out = {.ctx = &tx_out, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    audit_ep_ctx_t ep_ctx = {0};
+    packet_endpoint_t ep = {.ctx = &ep_ctx, .write_packet = audit_ep_write, .name = "mono_ooo"};
+
+    uint8_t ip0[160], ip1[160], in0[162], in1[162], f0[260], f1[260];
+    size_t l0 = make_test_tcp_ipv4(ip0, 7000u, 443u, 80u);
+    size_t l1 = make_test_tcp_ipv4(ip1, 7001u, 443u, 80u);
+    util_write_be16(in0, PROTO_IP);
+    memcpy(in0 + 2u, ip0, l0);
+    util_write_be16(in1, PROTO_IP);
+    memcpy(in1 + 2u, ip1, l1);
+    int sc0 = 0, sc1 = 0;
+    int c0 = ppp_comp_compress(&peer_tx, in0, 2u + l0, f0 + 4u, 250u, &sc0);
+    int c1 = ppp_comp_compress(&peer_tx, in1, 2u + l1, f1 + 4u, 250u, &sc1);
+    assert(c0 > 0 && sc0 == 1 && c1 > 0 && sc1 == 1);
+    f1[0] = 0xffu;
+    f1[1] = 0x03u;
+    util_write_be16(f1 + 2u, PROTO_MPPE_DATA);
+
+    /* Deliver seq=1 while expecting seq=0 -> queued at CLOCK_MONOTONIC timestamp. */
+    assert(ppp_dispatch_ppp_frame_over_transport(&t_out, &rx_sess, f1, 4u + (size_t)c1, &ep) == 0);
+    assert(ppp_has_pending_comp_rx(&rx_sess) == 1);
+    int64_t now_mono = (int64_t)ppp_now_ms();
+    assert(ppp_flush_pending_mp_over_transport(&t_out, &rx_sess, now_mono + 5ll, &ep) == 0);
+    assert(tx_out.tx_count == 0u && rx_sess.ccp_rx_reset_pending == 0);
+
+    /* Flush past 40ms triggers Reset-Request id=2; flushing >=1000ms later retries with SAME id=2. */
+    assert(ppp_flush_pending_mp_over_transport(&t_out, &rx_sess, now_mono + 100ll, &ep) >= 0);
+    assert(rx_sess.ccp_rx_reset_pending == 1 && tx_out.tx_count == 1u);
+    assert(tx_out.tx[0][4] == CCP_CODE_RESET_REQUEST && tx_out.tx[0][5] == 2u);
+    assert(ppp_flush_pending_mp_over_transport(&t_out, &rx_sess, now_mono + 1150ll, &ep) >= 0);
+    assert(tx_out.tx_count == 2u && tx_out.tx[1][4] == CCP_CODE_RESET_REQUEST && tx_out.tx[1][5] == 2u);
+
+    ppp_comp_free(&peer_tx);
+    ppp_session_clear_secrets(&rx_sess);
+  }
+
+  /* Regression (#1, #2): Pure MPPE retries CCP ResetReq and standalone MPPC clears reset_pending on FLUSHED packet. */
+  {
+    ppp_session_t mppe_sess;
+    memset(&mppe_sess, 0, sizeof(mppe_sess));
+    uint8_t hh[16] = {1}, nt[24] = {2};
+    assert(ppp_mppe_init_client(&mppe_sess.mppe, hh, nt, 1) == 0);
+    mppe_sess.ccp_rx_reset_pending = 1;
+    mppe_sess.ccp_rx_reset_id = 5u;
+    mppe_sess.ccp_rx_reset_sent_ms = 1000ll;
+    dp_mock_t tx_mppe = {0};
+    ppp_transport_t t_mppe = {.ctx = &tx_mppe, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    audit_ep_ctx_t ep_ctx = {0};
+    packet_endpoint_t ep = {.ctx = &ep_ctx, .write_packet = audit_ep_write, .name = "mppe_retry"};
+    assert(ppp_flush_pending_mp_over_transport(&t_mppe, &mppe_sess, 2500ll, &ep) == 0);
+    assert(tx_mppe.tx_count == 1u && tx_mppe.tx[0][4] == CCP_CODE_RESET_REQUEST && tx_mppe.tx[0][5] == 5u);
+    ppp_session_clear_secrets(&mppe_sess);
+
+    /* Standalone MPPC: while ccp_rx_reset_pending == 1, a flushed MPPC packet still enters and clears the flag. */
+    ppp_comp_state_t peer_mppc;
+    memset(&peer_mppc, 0, sizeof(peer_mppc));
+    assert(ppp_comp_init(&peer_mppc, PPP_COMP_ALGO_MPPC, 1, 0u) == 0);
+    ppp_comp_note_tx_reset(&peer_mppc);
+    ppp_session_t rx_mppc;
+    memset(&rx_mppc, 0, sizeof(rx_mppc));
+    assert(ppp_comp_init(&rx_mppc.comp, PPP_COMP_ALGO_MPPC, 1, 0u) == 0);
+    rx_mppc.ccp_algo = PPP_COMP_ALGO_MPPC;
+    rx_mppc.ccp_rx_algo = PPP_COMP_ALGO_MPPC;
+    rx_mppc.ccp_rx_reset_pending = 1;
+    rx_mppc.ccp_rx_reset_id = 3u;
+    rx_mppc.have_ipv4 = 1;
+    rx_mppc.link_mtu = 1360u;
+
+    uint8_t ip[160], inner[162], mppc_frame[260];
+    size_t ilen = make_test_tcp_ipv4(ip, 7100u, 443u, 80u);
+    util_write_be16(inner, PROTO_IP);
+    memcpy(inner + 2u, ip, ilen);
+    int sc = 0;
+    int clen = ppp_comp_compress(&peer_mppc, inner, 2u + ilen, mppc_frame + 4u, 250u, &sc);
+    assert(clen > 0 && sc == 1);
+    mppc_frame[0] = 0xffu;
+    mppc_frame[1] = 0x03u;
+    util_write_be16(mppc_frame + 2u, PROTO_MPPE_DATA);
+    dp_mock_t tx_mppc = {0};
+    ppp_transport_t t_mppc = {.ctx = &tx_mppc, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    memset(&ep_ctx, 0, sizeof(ep_ctx));
+    assert(ppp_dispatch_ppp_frame_over_transport(&t_mppc, &rx_mppc, mppc_frame, 4u + (size_t)clen, &ep) == 0);
+    assert(rx_mppc.ccp_rx_reset_pending == 0 && ep_ctx.write_count == 1u);
+    ppp_comp_free(&peer_mppc);
+    ppp_session_clear_secrets(&rx_mppc);
+  }
+
+  /* Regression (#3, #37): Multilink + MPPE/MPPC shrinks link_mtu by 4B and pre-checks TX MPPC before tx_seq bump. */
+  {
+    ppp_session_t ml_sess;
+    memset(&ml_sess, 0, sizeof(ml_sess));
+    ml_sess.have_ipv4 = 1;
+    ml_sess.link_mtu = 1380u;
+    ml_sess.peer_mru = 1500u;
+    assert(ppp_mp_init(&ml_sess.mp, 1, 1, 1, 1, 1380u, 1380u) == 0);
+    ppp_ccp_neg_t cneg;
+    memset(&cneg, 0, sizeof(cneg));
+    cneg.enabled = 1;
+    cneg.peer_acked = 1;
+    cneg.we_acked_peer = 1;
+    cneg.tx_algo = PPP_COMP_ALGO_MPPC;
+    cneg.rx_algo = PPP_COMP_ALGO_MPPC;
+    cneg.tx_stateful = 1;
+    cneg.rx_stateful = 1;
+    assert(ccp_try_activate(&cneg, &ml_sess) == 0);
+    assert(ml_sess.link_mtu == 1376u);
+    assert(ml_sess.tcp_mss == ppp_tcp_mss_for_link_mtu(1376u));
+
+    dp_mock_t tx_ml = {0};
+    ppp_transport_t t_ml = {.ctx = &tx_ml, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    uint8_t oversized[1377];
+    memset(oversized, 0x45, sizeof(oversized));
+    oversized[0] = 0x45u;
+    util_write_be16(oversized + 2u, 1377u);
+    oversized[9] = 17u;
+    errno = 0;
+    assert(ppp_encapsulate_and_send_over_transport(&t_ml, &ml_sess, oversized, sizeof(oversized)) == -1);
+    assert(errno == EMSGSIZE && ml_sess.comp.tx_seq == 0u);
+
+    uint8_t exact[1376];
+    memset(exact, 0x45, sizeof(exact));
+    exact[0] = 0x45u;
+    util_write_be16(exact + 2u, 1376u);
+    exact[9] = 17u;
+    assert(ppp_encapsulate_and_send_over_transport(&t_ml, &ml_sess, exact, sizeof(exact)) == 0);
+    assert(tx_ml.tx_count > 0u);
+    ppp_session_clear_secrets(&ml_sess);
+
+    /* manual_mtu == 0 keeps Auto-MTU mode even when outer cap tun_mtu=1380 is passed. */
+    static const uint8_t lcp_req[] = {0xc0, 0x21, 1, 1, 0, 8, 3, 4, 0xc0, 0x23};
+    static const uint8_t lcp_ack[] = {0xc0, 0x21, 2, 1, 0, 4};
+    static const uint8_t pap_ack[] = {0xc0, 0x23, 2, 1, 0, 5, 0};
+    static const uint8_t ipcp_req[] = {0x80, 0x21, 1, 1, 0, 10, 3, 6, 10, 0, 0, 1};
+    static const uint8_t ipcp_nak[] = {0x80, 0x21, 3, 1, 0, 10, 3, 6, 10, 0, 0, 2};
+    static const uint8_t ipcp_ack[] = {0x80, 0x21, 2, 2, 0, 10, 3, 6, 10, 0, 0, 2};
+    dp_mock_t auto_mock = {.frames = {lcp_req, lcp_ack, pap_ack, ipcp_req, ipcp_nak, ipcp_ack},
+                           .lens = {sizeof(lcp_req), sizeof(lcp_ack), sizeof(pap_ack), sizeof(ipcp_req),
+                                    sizeof(ipcp_nak), sizeof(ipcp_ack)},
+                           .count = 6};
+    ppp_transport_t auto_t = {.ctx = &auto_mock,
+                              .send_frame = dp_mock_send,
+                              .recv_frame = dp_mock_recv,
+                              .sw_compression_mode = TUNNEL_PPP_POLICY_OFF,
+                              .multilink_mode = TUNNEL_PPP_POLICY_OFF,
+                              .disable_ipv6 = 1,
+                              .manual_mtu = 0};
+    ppp_session_t auto_sess;
+    assert(ppp_negotiate_over_transport(&auto_t, "test", "test", 1380, &auto_sess) == 0);
+    assert(auto_sess.link_mtu_manual == 0);
+    ppp_session_clear_secrets(&auto_sess);
+  }
+
+  /* Phase 3 regressions: CCP empty CR / Nak narrowing / Term-Req, dataplane LCP Term-Req, asymmetric MPPE+MPPC RX. */
+  {
+    dp_mock_t mock = {0};
+    ppp_transport_t t = {.ctx = &mock, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+    ppp_ccp_neg_t ccp;
+    memset(&ccp, 0, sizeof(ccp));
+    ccp.enabled = 1;
+    ccp.sw_allowed = 1;
+    ccp.in_cr_deflate = 1;
+    ccp.in_cr_bsd = 1;
+    ccp.in_cr_mppc = 1;
+    ccp.our_deflate_wbits = 15u;
+    ccp.our_bsd_bits = 12u;
+    ccp.our_mppc_bits = MPPE_BIT_STATELESS | MPPE_BIT_MPPC;
+    ccp.cr_id = 1u;
+    /* Empty peer CR ACK must set we_acked_peer = 1. */
+    static const uint8_t empty_cr[] = {0xff, 0x03, 0x80, 0xfd, 1, 9, 0, 4};
+    assert(ccp_handle_peer_cr(&t, &ccp, empty_cr, sizeof(empty_cr), 2u, empty_cr + 4u, 4u) == 0);
+    assert(ccp.we_acked_peer == 1);
+    /* Configure-Nak picking Deflate(12) must narrow in_cr_* to Deflate only. */
+    static const uint8_t nak_deflate[] = {3, 1, 0, 8, 26, 4, 0x48, 0};
+    assert(ccp_handle_peer_nak_or_reject(&t, &ccp, 3u, nak_deflate, sizeof(nak_deflate), 1) == 0);
+    assert(ccp.in_cr_deflate == 1 && ccp.in_cr_bsd == 0 && ccp.in_cr_mppc == 0 && ccp.our_deflate_wbits == 12u);
+
+    /* Dataplane LCP Terminate-Request ACKs with Terminate-Ack and returns PPP_DISPATCH_PEER_CLOSED. */
+    mock.tx_count = 0u;
+    ppp_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    static const uint8_t lcp_term[] = {0xff, 0x03, 0xc0, 0x21, 5, 42, 0, 4};
+    assert(ppp_dispatch_ppp_frame_over_transport(&t, &sess, lcp_term, sizeof(lcp_term), NULL) ==
+           PPP_DISPATCH_PEER_CLOSED);
+    assert(mock.tx_count == 1u && mock.tx[0][4] == 6u && mock.tx[0][5] == 42u);
+
+    /* Asymmetric MPPE+MPPC (RX MPPC only) activates mppe_rx_mppc with comp_rx_separate. */
+    ppp_session_t asym;
+    memset(&asym, 0, sizeof(asym));
+    assert(ppp_mschapv2_nt_password_hash_hash("asymPass", asym.mschapv2_hash_hash) == 0);
+    memset(asym.mschapv2_nt_response, 0x2au, sizeof(asym.mschapv2_nt_response));
+    asym.link_mtu = 1400u;
+    ppp_ccp_neg_t ac;
+    memset(&ac, 0, sizeof(ac));
+    ac.enabled = 1;
+    ac.allow_mppe = 1;
+    ac.peer_acked = 1;
+    ac.we_acked_peer = 1;
+    ac.tx_mppe = 1;
+    ac.rx_mppe = 1;
+    ac.tx_algo = PPP_COMP_ALGO_NONE;
+    ac.rx_algo = PPP_COMP_ALGO_MPPC;
+    assert(ccp_try_activate(&ac, &asym) == 0);
+    assert(asym.mppe.enabled == 1 && asym.mppe_tx_mppc == 0 && asym.mppe_rx_mppc == 1 &&
+           asym.comp_rx_separate == 1 && asym.comp_rx.enabled == 1);
+    ppp_session_clear_secrets(&asym);
   }
   return 0;
 }

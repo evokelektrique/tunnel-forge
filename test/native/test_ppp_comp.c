@@ -240,7 +240,7 @@ int main(void) {
       size_t out_len = 0u;
       if (send_comp) {
         assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
-        assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
+        assert(out_len == sizeof(plain) - 1u && memcmp(out, plain + 1u, out_len) == 0);
       } else {
         assert(ppp_comp_note_rx_uncompressed(&rx, plain, sizeof(plain)) == 0);
       }
@@ -313,6 +313,81 @@ int main(void) {
     assert(ppp_comp_check_ooo_expired(&rx, 240LL, PPP_COMP_OOO_TIMEOUT_MS) == 1);
     assert(ppp_comp_has_pending_ooo(&rx) == 0);
 
+    ppp_comp_free(&tx);
+    ppp_comp_free(&rx);
+  }
+
+  /* 7. MPPC >256 skip catch-up, BSD uncompressed seq/hash sync, and Deflate failed decode rx_hist isolation. */
+  {
+    ppp_comp_state_t tx, rx;
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    assert(ppp_comp_init(&tx, PPP_COMP_ALGO_MPPC, 0, 0u) == 0);
+    assert(ppp_comp_init(&rx, PPP_COMP_ALGO_MPPC, 0, 0u) == 0);
+    uint8_t plain[40], wire[80], out[80];
+    for (int i = 0; i < 305; i++) {
+      memset(plain, 0x41, sizeof(plain));
+      plain[0] = 0x00u;
+      plain[1] = 0x21u;
+      plain[39] = (uint8_t)i;
+      int send_comp = 0;
+      int clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
+      assert(clen > 2 && send_comp == 1);
+      if (i >= 1 && i <= 300)
+        continue;
+      size_t out_len = 0u;
+      assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
+      assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
+    }
+    ppp_comp_free(&tx);
+    ppp_comp_free(&rx);
+  }
+  {
+    ppp_comp_state_t tx, rx;
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    assert(ppp_comp_init(&tx, PPP_COMP_ALGO_BSD, 1, 9u) == 0);
+    assert(ppp_comp_init(&rx, PPP_COMP_ALGO_BSD, 1, 9u) == 0);
+    uint8_t rand_pkt[300], plain[380], wire[800], out[800];
+    fill_incompressible_ip(rand_pkt, sizeof(rand_pkt), 0x11223344u);
+    int send_comp = 0;
+    /* Feed incompressible packets past 9-bit maxmaxcode (512) to verify uncompressed seq increment & no desync. */
+    for (int r = 0; r < 3; r++) {
+      fill_incompressible_ip(rand_pkt, sizeof(rand_pkt), 0x11223344u + (uint32_t)r * 977u);
+      int clen = ppp_comp_compress(&tx, rand_pkt, sizeof(rand_pkt), wire, sizeof(wire), &send_comp);
+      assert(clen == 0 && send_comp == 0);
+      assert(ppp_comp_note_rx_uncompressed(&rx, rand_pkt, sizeof(rand_pkt)) == 0);
+    }
+    assert(tx.tx_seq == 3u && rx.rx_seq == 3u);
+    fill_compressible_ip(plain, sizeof(plain), 0x42u);
+    int clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
+    assert(clen > 2 && send_comp == 1 && util_read_be16(wire) == 3u);
+    size_t out_len = 0u;
+    assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
+    assert(out_len == sizeof(plain) - 1u && memcmp(out, plain + 1u, out_len) == 0);
+    ppp_comp_free(&tx);
+    ppp_comp_free(&rx);
+  }
+  {
+    ppp_comp_state_t tx, rx;
+    memset(&tx, 0, sizeof(tx));
+    memset(&rx, 0, sizeof(rx));
+    assert(ppp_comp_init(&tx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    assert(ppp_comp_init(&rx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+    uint8_t plain[400], wire[800], out[800];
+    fill_compressible_ip(plain, sizeof(plain), 0x01u);
+    int send_comp = 0;
+    int clen0 = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
+    assert(clen0 > 2 && send_comp == 1);
+    size_t out_len = 0u;
+    assert(ppp_comp_decompress(&rx, wire, (size_t)clen0, out, sizeof(out), &out_len) == PPP_COMP_OK);
+    int clen1 = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
+    assert(clen1 > 2 && send_comp == 1);
+    /* Oversized decode (tiny cap) returns PPP_COMP_NEED_RESET without mutating rx_hist or rx_seq. */
+    assert(ppp_comp_decompress(&rx, wire, (size_t)clen1, out, 16u, &out_len) == PPP_COMP_NEED_RESET);
+    assert(rx.rx_seq == 1u);
+    assert(ppp_comp_decompress(&rx, wire, (size_t)clen1, out, sizeof(out), &out_len) == PPP_COMP_OK);
+    assert(out_len == sizeof(plain) - 1u && memcmp(out, plain + 1u, out_len) == 0);
     ppp_comp_free(&tx);
     ppp_comp_free(&rx);
   }

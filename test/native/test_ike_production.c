@@ -394,6 +394,18 @@ int main(void) {
   assert(natd_v4_len == 20u && natd_v6_a_len == 20u && natd_v6_b_len == 20u);
   assert(memcmp(natd_v6_a, natd_v6_b, 20u) == 0);
   assert(memcmp(natd_v4, natd_v6_a, 20u) != 0);
+  /* Verify RFC 3947 NAT-D encodes port in network byte order (htons(500u) -> {0x01, 0xF4}). */
+  {
+    uint8_t raw_in[22];
+    memcpy(raw_in, icookie, 8u);
+    memcpy(raw_in + 8u, rcookie, 8u);
+    memcpy(raw_in + 16u, v6_addr, 4u);
+    raw_in[20] = 0x01u;
+    raw_in[21] = 0xF4u;
+    uint8_t expected[32];
+    ike_digest(0, raw_in, sizeof(raw_in), expected);
+    assert(memcmp(natd_v4, expected, 20u) == 0);
+  }
 
   int open_err = 0;
   int fd_open = ike_open_udp_socket(&resolved, resolved_len, 0u, 1, "test-loopback", &open_err);
@@ -531,6 +543,49 @@ int main(void) {
     uint8_t rx_after[64];
     ssize_t rn = recv(fd_tx, rx_after, sizeof(rx_after), MSG_DONTWAIT);
     assert(rn == (ssize_t)sizeof(fake_esp) && memcmp(rx_after, fake_esp, sizeof(fake_esp)) == 0);
+
+    /* Phase 3 regressions: ike_send_recv_frag_ex skips NAT-T keepalives and ESP, ike_neg_recv_qm2 skips stale MM. */
+    {
+      const uint8_t keepalive_pkt[1] = {0xffu};
+      const uint8_t esp_non_ike[12] = {0x12u, 0x34u, 0x56u, 0x78u, 0, 0, 0, 1, 0, 0, 0, 2};
+      uint8_t valid_natt_ike[4 + 28];
+      memset(valid_natt_ike, 0, sizeof(valid_natt_ike));
+      memcpy(valid_natt_ike + 4u, ike.icookie, 8u);
+      memcpy(valid_natt_ike + 12u, ike.rcookie, 8u);
+      valid_natt_ike[4u + 16u] = IKE_PT_HASH;
+      valid_natt_ike[4u + 17u] = 0x10u;
+      valid_natt_ike[4u + 18u] = IKE_EXCH_QUICK;
+      valid_natt_ike[4u + 19u] = IKE_FLAG_ENC;
+      util_write_be32(valid_natt_ike + 4u + 24u, 28u);
+      assert(sendto(fd_rx, keepalive_pkt, sizeof(keepalive_pkt), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+             (ssize_t)sizeof(keepalive_pkt));
+      assert(sendto(fd_rx, esp_non_ike, sizeof(esp_non_ike), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+             (ssize_t)sizeof(esp_non_ike));
+      assert(sendto(fd_rx, valid_natt_ike, sizeof(valid_natt_ike), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+             (ssize_t)sizeof(valid_natt_ike));
+      uint8_t req_dummy[28] = {0};
+      uint8_t recv_buf[256] = {0};
+      int rlen = ike_send_recv_frag_ex(fd_tx, NULL, (struct sockaddr *)&peer_addr, peer_len, req_dummy,
+                                       sizeof(req_dummy), recv_buf, sizeof(recv_buf), 2000, 1, 0, 0u, NULL);
+      assert(rlen == 28 && recv_buf[18] == IKE_EXCH_QUICK);
+
+      /* Stale IKE_EXCH_MAIN in s->in before QM2 is skipped cleanly to return valid QM2 from socket. */
+      ike_neg_state_t neg;
+      uint8_t neg_in_buf[512] = {0};
+      memset(&neg, 0, sizeof(neg));
+      neg.fd = fd_tx;
+      neg.ike = &ike;
+      neg.in = neg_in_buf;
+      neg.prefix = 1;
+      memcpy(neg.in, ike.icookie, 8u);
+      memcpy(neg.in + 8u, ike.rcookie, 8u);
+      neg.in[18] = IKE_EXCH_MAIN;
+      neg.in[19] = IKE_FLAG_ENC;
+      util_write_be32(neg.in + 24u, 28u);
+      assert(sendto(fd_rx, valid_natt_ike, sizeof(valid_natt_ike), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+             (ssize_t)sizeof(valid_natt_ike));
+      assert(ike_neg_recv_qm2(&neg, 28) == 28 && neg.in[18] == IKE_EXCH_QUICK);
+    }
 
     close(fd_tx);
     close(fd_rx);

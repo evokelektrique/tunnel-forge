@@ -98,6 +98,27 @@ int main(void) {
   assert(ppp_vj_decompress(&rx, proto, comp, comp_len, decomp, sizeof(decomp), &decomp_len) == 0);
   assert(decomp_len == p3_len && memcmp(decomp, pkt, p3_len) == 0);
 
+  /* Recover slot 1 without touching slot 0, then verify truncated VJ_COMP frame does not mutate slot 0. */
+  comp[0] = 0x60u; /* NEW_C | NEW_I */
+  comp[1] = 0u;
+  comp[2] = 0xAAu;
+  comp[3] = 0xBBu;
+  assert(ppp_vj_decompress(&rx, PPP_WIRE_PROTO_VJ_COMP, comp, 4u, decomp, sizeof(decomp), &decomp_len) != 0);
+  /* Clear toss using flow 2 on slot 1 via the same tx compressor, then verify slot 0 still decodes cleanly. */
+  uint8_t pkt2[64];
+  size_t p2_b_len = build_tcp_ipv4(pkt2, 200u, 2000u, 1u, 0x10u, 32768u, 8u);
+  pkt2[15] = 99u;
+  assert(ppp_vj_compress(&tx, pkt2, p2_b_len, comp, sizeof(comp), &proto, &comp_len) == 0);
+  assert(proto == PPP_WIRE_PROTO_VJ_UNCOMP);
+  assert(ppp_vj_decompress(&rx, proto, comp, comp_len, decomp, sizeof(decomp), &decomp_len) == 0);
+
+  uint8_t pkt_next[64];
+  size_t pnext_len = build_tcp_ipv4(pkt_next, 104u, 1063u, 5000u, 0x10u, 65000u, 12u);
+  assert(ppp_vj_compress(&tx, pkt_next, pnext_len, comp, sizeof(comp), &proto, &comp_len) == 0);
+  assert(proto == PPP_WIRE_PROTO_VJ_COMP);
+  assert(ppp_vj_decompress(&rx, proto, comp, comp_len, decomp, sizeof(decomp), &decomp_len) == 0);
+  assert(decomp_len == pnext_len && memcmp(decomp, pkt_next, pnext_len) == 0);
+
   ppp_vj_free(&tx);
   ppp_vj_free(&tx2);
   ppp_vj_free(&rx);

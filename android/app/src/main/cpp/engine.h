@@ -168,6 +168,8 @@ int tunnel_vpn_dns_write_response_packet(const uint8_t *packet, size_t len);
 /** Cooperative stop flag (set from JNI); poll in native loops. */
 void tunnel_loop_stop(void);
 int tunnel_should_stop(void);
+/** Release sockets, root helpers, XFRM state, and keys if tunnel_negotiate() succeeded but the loop never ran. */
+void tunnel_close_pending_session(void);
 
 /* Do not pass secrets as format args. */
 void tunnel_log(const char *fmt, ...);
