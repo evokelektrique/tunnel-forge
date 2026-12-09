@@ -433,6 +433,7 @@ class ProfileTransferCoordinatorTest {
         val blockingStream =
             object : InputStream() {
                 override fun read(): Int {
+                    streamOpened.countDown()
                     allowFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
                     return -1
                 }
@@ -446,10 +447,7 @@ class ProfileTransferCoordinatorTest {
         val coordinator =
             ProfileTransferCoordinator(
                 ownPackageName = ProfileTransferCoordinator.DEFAULT_OWN_PACKAGE,
-                streamPort = FakeStreamPort(streams = mapOf(candidate.uriString to {
-                    streamOpened.countDown()
-                    blockingStream
-                })),
+                streamPort = FakeStreamPort(streams = mapOf(candidate.uriString to { blockingStream })),
                 executor = worker,
                 scheduler = FakeScheduler(),
                 onDeliver = {},
