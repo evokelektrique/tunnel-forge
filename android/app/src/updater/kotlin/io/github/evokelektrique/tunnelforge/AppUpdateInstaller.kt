@@ -32,6 +32,11 @@ internal data class DebugSelfApkInfo(
     val sha256: String,
 )
 
+internal data class ConfirmIntentTarget(
+    val packageName: String,
+    val className: String?,
+)
+
 internal object AppUpdateInstaller {
     const val UPDATER_ENABLED = true
     const val ACTION_INSTALL_STATUS =
@@ -332,15 +337,48 @@ internal object AppUpdateInstaller {
         return isPendingInstallFresh(requestedAtMs, System.currentTimeMillis())
     }
 
+    internal fun resolveConfirmIntentTarget(
+        intentComponent: Pair<String, String>?,
+        resolvedComponent: Pair<String, String>?,
+        intentPackage: String?,
+    ): ConfirmIntentTarget? {
+        val component = intentComponent ?: resolvedComponent
+        if (component != null && component.first.isNotBlank() && component.second.isNotBlank()) {
+            return ConfirmIntentTarget(
+                packageName = component.first,
+                className = component.second,
+            )
+        }
+        val targetPackage = intentPackage?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        return ConfirmIntentTarget(packageName = targetPackage, className = null)
+    }
+
     internal fun postPendingInstallNotification(
         context: Context,
         confirmIntent: Intent,
     ) {
-        val targetComponent = confirmIntent.component ?: return
+        val resolved =
+            if (confirmIntent.component == null) {
+                runCatching { confirmIntent.resolveActivity(context.packageManager) }.getOrNull()
+            } else {
+                null
+            }
+        val target =
+            resolveConfirmIntentTarget(
+                intentComponent = confirmIntent.component?.let { it.packageName to it.className },
+                resolvedComponent = resolved?.let { it.packageName to it.className },
+                intentPackage = confirmIntent.`package`,
+            ) ?: return
         val explicitConfirmIntent =
-            Intent(confirmIntent)
-                .setComponent(targetComponent)
-                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            if (target.className != null) {
+                Intent(confirmIntent)
+                    .setClassName(target.packageName, target.className)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            } else {
+                Intent(confirmIntent)
+                    .setPackage(target.packageName)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         val pendingIntent =
             PendingIntent.getActivity(
                 context,
