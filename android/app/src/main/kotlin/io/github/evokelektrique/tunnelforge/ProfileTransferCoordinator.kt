@@ -100,6 +100,7 @@ internal class ProfileTransferCoordinator(
     private val maxBatchFiles: Int = MAX_BATCH_FILES,
 ) {
     private var consumerReady = false
+    private val disposed = AtomicBoolean(false)
     private val pendingTransfers = mutableListOf<Map<String, Any?>>()
     private val activeStreams = Collections.newSetFromMap(ConcurrentHashMap<InputStream, Boolean>())
 
@@ -115,6 +116,7 @@ internal class ProfileTransferCoordinator(
     }
 
     fun dispose() {
+        disposed.set(true)
         consumerReady = false
         val iterator = activeStreams.iterator()
         while (iterator.hasNext()) {
@@ -170,6 +172,7 @@ internal class ProfileTransferCoordinator(
         intentMime: String?,
         singleFileMode: Boolean,
     ): Boolean {
+        if (disposed.get()) return false
         val candidates = deduplicateAndCap(rawCandidates, maxBatchFiles)
         if (candidates.isEmpty()) return false
 
@@ -211,7 +214,7 @@ internal class ProfileTransferCoordinator(
                 workerThread.set(Thread.currentThread())
                 try {
                     for (candidate in candidates) {
-                        if (completed.get()) break
+                        if (completed.get() || disposed.get()) break
                         val item = readCandidate(candidate, intentMime, singleFileMode, activeStream, completed)
                         if (item != null) {
                             synchronized(results) { results.add(item) }
@@ -295,6 +298,10 @@ internal class ProfileTransferCoordinator(
                     ?: throw IllegalStateException("Input stream unavailable")
             activeStream.set(input)
             activeStreams.add(input)
+            if (disposed.get()) {
+                closeTrackedStream(activeStream.getAndSet(null))
+                return null
+            }
             if (completed.get()) {
                 closeTrackedStream(activeStream.getAndSet(null))
                 throw InterruptedException("Profile import timed out")
@@ -317,7 +324,7 @@ internal class ProfileTransferCoordinator(
     }
 
     private fun deliverOrQueue(transfer: Map<String, Any?>) {
-        if (!isHostAlive()) return
+        if (disposed.get() || !isHostAlive()) return
         if (!consumerReady) {
             pendingTransfers.add(transfer)
             return

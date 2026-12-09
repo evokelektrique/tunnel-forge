@@ -462,4 +462,56 @@ class ProfileTransferCoordinatorTest {
             worker.shutdownNow()
         }
     }
+
+    @Test
+    fun disposeDuringStreamOpenClosesStreamBeforeRead() {
+        val streamClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val readCalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        val streamOpening = java.util.concurrent.CountDownLatch(1)
+        val disposed = java.util.concurrent.CountDownLatch(1)
+        val closedLatch = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val blockingStream =
+            object : InputStream() {
+                override fun read(): Int {
+                    readCalled.set(true)
+                    return -1
+                }
+
+                override fun close() {
+                    streamClosed.set(true)
+                    closedLatch.countDown()
+                }
+            }
+        val candidate = safeCandidate()
+        val coordinator =
+            ProfileTransferCoordinator(
+                ownPackageName = ProfileTransferCoordinator.DEFAULT_OWN_PACKAGE,
+                streamPort =
+                    FakeStreamPort(
+                        streams =
+                            mapOf(
+                                candidate.uriString to {
+                                    streamOpening.countDown()
+                                    disposed.await(2, java.util.concurrent.TimeUnit.SECONDS)
+                                    blockingStream
+                                },
+                            ),
+                    ),
+                executor = worker,
+                scheduler = FakeScheduler(),
+                onDeliver = {},
+            )
+        try {
+            coordinator.enqueueBatch(listOf(candidate), intentMime = null, singleFileMode = true)
+            assertTrue(streamOpening.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            coordinator.dispose()
+            disposed.countDown()
+            assertTrue(closedLatch.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(streamClosed.get())
+            assertFalse(readCalled.get())
+        } finally {
+            worker.shutdownNow()
+        }
+    }
 }
