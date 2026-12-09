@@ -114,4 +114,6 @@
     <string name="app_update_notification_channel_name">App updates</string>
     <string name="app_update_notification_installed_title">TunnelForge updated</string>
     <string name="app_update_notification_installed_body">Tap to open the app.</string>
+    <string name="app_update_notification_ready_title">Update ready to install</string>
+    <string name="app_update_notification_ready_body">Tap to continue installing TunnelForge.</string>
 </resources>

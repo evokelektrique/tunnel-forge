@@ -72,6 +72,7 @@ object ExitReasonReporter {
     private const val TAG = "ExitReason"
     private const val LAST_EXIT_TS_FILE = "last_exit_ts"
     private const val MAX_ANR_TRACE_BYTES = 64 * 1024
+    private const val MAX_TOMBSTONE_BYTES = 4L * 1024L * 1024L
 
     fun report(context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
@@ -159,7 +160,7 @@ object ExitReasonReporter {
         var totalBytes = 0L
         stream.use { input ->
             FileOutputStream(tombstoneFile, false).use { out ->
-                totalBytes = input.copyTo(out)
+                totalBytes = copyCapped(input, out, MAX_TOMBSTONE_BYTES)
             }
         }
         DiagnosticLog.write(
@@ -169,6 +170,19 @@ object ExitReasonReporter {
             message = "native tombstone saved ($totalBytes bytes)",
             timestampMs = info.timestamp,
         )
+    }
+
+    private fun copyCapped(input: InputStream, out: FileOutputStream, maxBytes: Long): Long {
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (total < maxBytes) {
+            val toRead = (maxBytes - total).coerceAtMost(buffer.size.toLong()).toInt()
+            val read = input.read(buffer, 0, toRead)
+            if (read <= 0) break
+            out.write(buffer, 0, read)
+            total += read
+        }
+        return total
     }
 
     private fun readCapped(input: InputStream, maxBytes: Int): ByteArray {

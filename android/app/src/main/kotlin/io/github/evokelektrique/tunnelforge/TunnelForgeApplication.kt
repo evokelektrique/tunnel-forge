@@ -17,7 +17,7 @@ class TunnelForgeApplication : Application() {
         RootAccessDetector.startAsyncProbe()
         QuickSettingsTileController.init(this)
         installUncaughtHandler()
-        ExitReasonReporter.report(this)
+        Thread({ ExitReasonReporter.report(this) }, "tf-exit-reason").apply { isDaemon = true }.start()
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -38,6 +38,7 @@ class TunnelForgeApplication : Application() {
                     "Uncaught",
                     "thread=${thread.name}\n${throwable.stackTraceToString().trimEnd()}",
                 )
+                DiagnosticLog.flush()
             }
             previous?.uncaughtException(thread, throwable)
         }

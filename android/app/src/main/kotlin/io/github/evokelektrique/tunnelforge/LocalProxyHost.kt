@@ -40,6 +40,9 @@ internal class LocalProxyHost(
         logger = logger,
     )
 
+    private val lifecycleLock = Any()
+    private var generation = 0L
+
     @Volatile
     private var activeRuntime: LocalProxyRuntime? = null
 
@@ -55,6 +58,7 @@ internal class LocalProxyHost(
         requestedConfig: ProxyRuntimeConfig,
         runtimeFactory: (ProxyRuntimeConfig, ProxyExposureInfo) -> LocalProxyRuntime,
     ): StartedLocalProxy {
+        val startGen = synchronized(lifecycleLock) { ++generation }
         val exposure =
             exposureResolver(
                 requestedConfig.httpPort,
@@ -94,8 +98,20 @@ internal class LocalProxyHost(
         val runtime = runtimeFactory(effectiveConfig, effectiveExposure)
         try {
             runtime.start()
-            activeRuntime = runtime
-            activeConfig = effectiveConfig
+            val aborted =
+                synchronized(lifecycleLock) {
+                    if (generation != startGen) {
+                        true
+                    } else {
+                        activeRuntime = runtime
+                        activeConfig = effectiveConfig
+                        false
+                    }
+                }
+            if (aborted) {
+                runCatching { runtime.stop() }
+                throw IllegalStateException("Local proxy was stopped while starting.")
+            }
             emitExposure(effectiveExposure)
             effectiveExposure.warning?.let { warning -> logger(Log.WARN, warning) }
             logger(Log.INFO, "Local proxy ready ${runtime.endpointSummary()}")
@@ -105,6 +121,8 @@ internal class LocalProxyHost(
                 effectiveExposure = effectiveExposure,
                 portsChanged = portsChanged,
             )
+        } catch (e: IllegalStateException) {
+            throw e
         } catch (e: Exception) {
             runCatching { runtime.stop() }
             throw IllegalStateException(
@@ -115,9 +133,14 @@ internal class LocalProxyHost(
     }
 
     fun stop(fallbackConfig: ProxyRuntimeConfig? = activeConfig) {
-        val runtime = activeRuntime
-        activeRuntime = null
-        activeConfig = null
+        val runtime =
+            synchronized(lifecycleLock) {
+                generation++
+                val captured = activeRuntime
+                activeRuntime = null
+                activeConfig = null
+                captured
+            }
         if (runtime != null) {
             runCatching { runtime.stop() }
         }

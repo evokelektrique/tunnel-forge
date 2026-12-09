@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.URI
 import java.net.ServerSocket
 import java.net.Socket
@@ -198,9 +199,11 @@ class ProxyServerRuntime(
         port: Int,
         handler: (Socket) -> Unit,
     ) {
-        val socket = ServerSocket(port, LISTENER_BACKLOG, InetAddress.getByName(bindHost)).apply {
-            reuseAddress = true
-        }
+        val socket =
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
+            }
         serverSockets.add(socket)
         debug("Listening on $name://$bindHost:$port")
         val thread = Thread(
@@ -321,7 +324,7 @@ class ProxyServerRuntime(
                     upstream = it.upstream
                 }?.keepClientOpen ?: false
                 if (!keepClientOpen) return
-                client.soTimeout = 0
+                client.soTimeout = CLIENT_SO_TIMEOUT_MS
             }
         } catch (e: HttpProxyRequestException) {
             warn(
@@ -875,15 +878,22 @@ class ProxyServerRuntime(
         client: Socket,
         requestedHost: String,
         requestedPort: Int,
-    ): java.net.InetSocketAddress? {
+    ): InetSocketAddress? {
         if (requestedPort == 0) return null
-        if (requestedHost == "0.0.0.0" || requestedHost == "::" || requestedHost == "0:0:0:0:0:0:0:0") {
-            return java.net.InetSocketAddress(client.inetAddress, requestedPort)
-        }
         if (requestedHost.isMalformedIpv4LiteralCandidate()) {
             throw IOException("Invalid UDP client endpoint host: $requestedHost")
         }
-        return java.net.InetSocketAddress(InetAddress.getByName(requestedHost), requestedPort)
+        val clientAddress = client.inetAddress
+        if (requestedHost != "0.0.0.0" &&
+            requestedHost != "::" &&
+            requestedHost != "0:0:0:0:0:0:0:0"
+        ) {
+            val parsedHost = requestedHost.toIpLiteralOrNull()
+            if (parsedHost != null && parsedHost != clientAddress.hostAddress) {
+                warn("proxy udp associate endpoint mismatch requested=$requestedHost client=${clientAddress.hostAddress}")
+            }
+        }
+        return InetSocketAddress(clientAddress, requestedPort)
     }
 
     private fun debug(message: String) = log(Log.DEBUG, message)
@@ -1726,12 +1736,21 @@ class ProxyServerRuntime(
         try {
             session.awaitConnected(upstreamConnectTimeoutMs.coerceAtLeast(1L))
             val listener = ServerSocket(0, 1, InetAddress.getByName(LOOPBACK_HOST))
+            var clientSocket: Socket? = null
+            var accepted: Socket? = null
             try {
-                val clientSocket = Socket(LOOPBACK_HOST, listener.localPort)
-                val accepted = listener.accept()
-                listener.close()
+                listener.soTimeout =
+                    upstreamConnectTimeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                clientSocket = Socket(LOOPBACK_HOST, listener.localPort)
+                accepted = listener.accept()
+                if (accepted.remoteSocketAddress != clientSocket.localSocketAddress) {
+                    throw IOException("Unexpected loopback peer on internal transport bridge")
+                }
+                closeQuietly(listener)
+                val bridgeSocket = accepted
+                val externalSocket = clientSocket
                 submitClientWorker {
-                    accepted.use { socket ->
+                    bridgeSocket.use { socket ->
                         session.use {
                             it.pumpBidirectional(
                                 ProxyClientConnection(
@@ -1745,23 +1764,22 @@ class ProxyServerRuntime(
                 }
                 return ConnectedProxySocket(
                     descriptor = session.descriptor,
-                    socket = clientSocket,
+                    socket = externalSocket,
                     onClose = {
-                        closeQuietly(clientSocket)
+                        closeQuietly(externalSocket)
                         session.close()
                     },
                 )
-            } catch (e: IOException) {
-                try {
-                    listener.close()
-                } catch (_: IOException) {
-                }
-                session.close()
-                throw e
+            } catch (t: Throwable) {
+                accepted?.let(::closeQuietly)
+                clientSocket?.let(::closeQuietly)
+                closeQuietly(listener)
+                throw t
             }
-        } catch (e: IOException) {
+        } catch (t: Throwable) {
             session.close()
-            throw e
+            if (t is IOException) throw t
+            throw IOException("Failed to open internal transport bridge", t)
         }
     }
 

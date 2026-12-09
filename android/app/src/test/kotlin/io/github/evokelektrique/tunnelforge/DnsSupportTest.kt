@@ -32,9 +32,22 @@ class DnsSupportTest {
             }
             for (ip in listOf("8.8.8.8", "172.15.0.1", "172.32.0.1", "100.63.0.1", "100.128.0.1")) {
                 val server = ResolvedDnsServerConfig(host = ip, protocol = protocol, resolvedIpv4 = ip)
-                assertEquals("Protected", (routes.invoke(client, server, ip) as List<*>).first().toString())
+                val expectedFirst =
+                    if (protocol == DnsProtocol.dnsOverTls || protocol == DnsProtocol.dnsOverHttps) {
+                        "UnprotectedFallback"
+                    } else {
+                        "Protected"
+                    }
+                val result = routes.invoke(client, server, ip) as List<*>
+                assertEquals(expectedFirst, result.first().toString())
+                if (protocol == DnsProtocol.dnsOverTls || protocol == DnsProtocol.dnsOverHttps) {
+                    assertEquals(1, result.size)
+                }
             }
         }
+        val v4OnlyClient = DirectDnsExchangeClient(emptyList(), { _, _ -> }, tunnelHasIpv4 = true, tunnelHasIpv6 = false)
+        val v6Doh = ResolvedDnsServerConfig(host = "2606:4700:4700::1111", protocol = DnsProtocol.dnsOverHttps, resolvedIp = "2606:4700:4700::1111")
+        assertTrue((routes.invoke(v4OnlyClient, v6Doh, "2606:4700:4700::1111") as List<*>).isEmpty())
     }
 
 
@@ -788,6 +801,47 @@ class DnsSupportTest {
             assertEquals(1, protectCalls.get())
             assertTrue(logs.any { it.contains("phase=exchange") })
             assertFalse(logs.any { it.contains("retrying route=vpn") })
+        }
+    }
+
+    @Test
+    fun `DoT and DoH never invoke socketProtector even for public IPs`() {
+        val protectCalls = AtomicInteger(0)
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 2_000
+            val serverThread =
+                Thread {
+                    server.accept().close()
+                }.also { it.start() }
+
+            val client =
+                DirectDnsExchangeClient(
+                    servers =
+                        listOf(
+                            ResolvedDnsServerConfig(
+                                host = "1.1.1.1",
+                                protocol = DnsProtocol.dnsOverTls,
+                                resolvedIpv4 = "127.0.0.1",
+                                overridePort = server.localPort,
+                            ),
+                        ),
+                    logger = { _, _ -> },
+                    socketProtector =
+                        object : DnsSocketProtector {
+                            override fun protect(socket: Socket): Boolean {
+                                protectCalls.incrementAndGet()
+                                return true
+                            }
+
+                            override fun protect(socket: DatagramSocket): Boolean {
+                                protectCalls.incrementAndGet()
+                                return true
+                            }
+                        },
+                )
+            runCatching { client.exchange(byteArrayOf(0x01, 0x02)) }
+            serverThread.join(2_000)
+            assertEquals(0, protectCalls.get())
         }
     }
 

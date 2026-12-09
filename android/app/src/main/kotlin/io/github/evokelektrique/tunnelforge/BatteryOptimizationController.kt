@@ -94,7 +94,6 @@ internal class BatteryOptimizationController(
 
     fun onActivityResult(): Boolean {
         val pending = pendingResult ?: return false
-        pendingResult = null
         resolvePermissionResult(pending, RESULT_POLL_MAX_ATTEMPTS)
         return true
     }
@@ -128,6 +127,9 @@ internal class BatteryOptimizationController(
             awaitingReturn = false
             mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
             mainHandler.removeCallbacksAndMessages(RESULT_CALLBACK_TOKEN)
+            if (pendingResult === pending) {
+                pendingResult = null
+            }
             pending.success(outcomeResult(OUTCOME_REQUESTED))
             onStatusChanged(status())
             return
@@ -136,13 +138,21 @@ internal class BatteryOptimizationController(
             mainHandler.removeCallbacksAndMessages(RESULT_CALLBACK_TOKEN)
             mainHandler.postAtTime(
                 {
-                    if (activity.isFinishing || activity.isDestroyed) return@postAtTime
+                    if (activity.isFinishing || activity.isDestroyed) {
+                        if (pendingResult === pending) {
+                            pendingResult = null
+                        }
+                        return@postAtTime
+                    }
                     resolvePermissionResult(pending, remainingAttempts - 1)
                 },
                 RESULT_CALLBACK_TOKEN,
                 SystemClock.uptimeMillis() + RESULT_POLL_INTERVAL_MS,
             )
             return
+        }
+        if (pendingResult === pending) {
+            pendingResult = null
         }
         awaitingReturn = true
         pending.success(outcomeResult(OUTCOME_REQUESTED))
@@ -151,7 +161,10 @@ internal class BatteryOptimizationController(
 
     private fun scheduleReturnPolling(remainingAttempts: Int) {
         mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
-        if (remainingAttempts <= 0) return
+        if (remainingAttempts <= 0) {
+            awaitingReturn = false
+            return
+        }
         mainHandler.postAtTime(
             {
                 if (activity.isFinishing || activity.isDestroyed) return@postAtTime
@@ -161,6 +174,8 @@ internal class BatteryOptimizationController(
                     onStatusChanged(status())
                 } else if (awaitingReturn && remainingAttempts > 1) {
                     scheduleReturnPolling(remainingAttempts - 1)
+                } else {
+                    awaitingReturn = false
                 }
             },
             REFRESH_CALLBACK_TOKEN,

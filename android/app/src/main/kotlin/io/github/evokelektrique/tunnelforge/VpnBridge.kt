@@ -246,5 +246,8 @@ object VpnBridge {
     external fun nativeStopTunnel()
 
     @JvmStatic
+    external fun nativeCloseNegotiatedSession()
+
+    @JvmStatic
     external fun nativeProbeRootAccess(timeoutMs: Int): Boolean
 }

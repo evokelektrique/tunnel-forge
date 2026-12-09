@@ -133,6 +133,79 @@ class GvisorProxyTransportTest {
     }
 
     @Test
+    fun closeRacingWithOpenSuccessClosesReturnedNativeSessionId() {
+        val openReturnedGate = CountDownLatch(1)
+        val closedDuringRace = CountDownLatch(1)
+        lateinit var session: ProxyTransportSession
+        val backend =
+            object : FakeGvisorTcpBackend(openResult = 99) {
+                override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int {
+                    openReturnedGate.countDown()
+                    assertTrue(closedDuringRace.await(2, TimeUnit.SECONDS))
+                    return 99
+                }
+            }
+        session =
+            GvisorProxyTransport(
+                tunneledResolver = { "93.184.216.34" },
+                backend = backend,
+            ).openTcpSession(ProxyConnectRequest("example.com", 443, "http-connect"))
+
+        val t = Thread { runCatching { session.awaitConnected(2_000) } }.apply { start() }
+        assertTrue(openReturnedGate.await(2, TimeUnit.SECONDS))
+        session.close()
+        closedDuringRace.countDown()
+        t.join(2_000)
+
+        assertEquals(1, backend.closeCount.get())
+    }
+
+    @Test
+    fun localProxyHostStopRacingStartStopsNewlyStartedRuntime() {
+        val started = CountDownLatch(1)
+        val allowFinish = CountDownLatch(1)
+        val runtimeStopped = AtomicInteger(0)
+        val host =
+            LocalProxyHost(
+                exposureResolver = { h, s, lan -> ProxyExposureInfo.loopback(h, s, lan) },
+                portAllocator = { h, s, _ -> ProxyPortSelection(h, s, sequentialFallbackUsed = false, randomFallbackUsed = false) },
+                emitExposure = {},
+                logger = { _, _ -> },
+            )
+        val runtime =
+            object : LocalProxyRuntime {
+                override fun start() {
+                    started.countDown()
+                    allowFinish.await(2, TimeUnit.SECONDS)
+                }
+
+                override fun stop() {
+                    runtimeStopped.incrementAndGet()
+                }
+
+                override fun endpointSummary(): String = "127.0.0.1:10809"
+
+                override fun exposureInfo(): ProxyExposureInfo = ProxyExposureInfo.loopback(10809, 10808, false)
+            }
+        val startFailed = CountDownLatch(1)
+        val t =
+            Thread {
+                try {
+                    host.start(ProxyRuntimeConfig(httpEnabled = true, httpPort = 10809, socksEnabled = true, socksPort = 10808)) { _, _ -> runtime }
+                } catch (_: IllegalStateException) {
+                    startFailed.countDown()
+                }
+            }.apply { start() }
+        assertTrue(started.await(2, TimeUnit.SECONDS))
+        host.stop()
+        allowFinish.countDown()
+        t.join(2_000)
+        assertTrue(startFailed.await(1, TimeUnit.SECONDS))
+        assertEquals(1, runtimeStopped.get())
+        assertNull(host.activeRuntime())
+    }
+
+    @Test
     fun canceledOpenCodeMapsToClientAborted() {
         val session =
             GvisorProxyTransport(

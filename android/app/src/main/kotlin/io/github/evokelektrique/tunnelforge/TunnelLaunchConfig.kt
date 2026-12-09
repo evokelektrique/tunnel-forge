@@ -61,6 +61,13 @@ internal data class TunnelLaunchConfig(
         if (hasIncompleteProxyAuth) {
             return "Proxy authentication requires both username and password."
         }
+        if (connectionMode != VpnContract.MODE_PROXY_ONLY &&
+            splitTunnelEnabled &&
+            splitTunnelMode == VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE &&
+            inclusivePackages.none { it.isNotBlank() }
+        ) {
+            return "Select at least one app for Only selected apps split tunneling."
+        }
         return null
     }
 

@@ -7,11 +7,13 @@ import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.util.concurrent.CopyOnWriteArrayList
 
 /** Shared registry pointing to the active foreground [MainActivity] subscription channel, if any. */
 internal object SubscriptionLiveBridge {
     @Volatile
     private var liveChannel: MethodChannel? = null
+    private val detachListeners = CopyOnWriteArrayList<() -> Unit>()
 
     fun attach(channel: MethodChannel) {
         liveChannel = channel
@@ -20,10 +22,18 @@ internal object SubscriptionLiveBridge {
     fun detach(channel: MethodChannel) {
         if (liveChannel === channel) {
             liveChannel = null
+            for (listener in detachListeners) {
+                runCatching { listener() }
+            }
         }
     }
 
     fun activeChannel(): MethodChannel? = liveChannel
+
+    fun addDetachListener(listener: () -> Unit): () -> Unit {
+        detachListeners.add(listener)
+        return { detachListeners.remove(listener) }
+    }
 }
 
 /** Handles subscription platform channel calls for both live UI and headless background engines. */

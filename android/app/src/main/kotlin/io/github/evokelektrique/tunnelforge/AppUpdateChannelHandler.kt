@@ -43,6 +43,7 @@ internal class AppUpdateChannelHandler(
         val fileName = args?.get(AppUpdateContract.ARG_FILE_NAME)?.toString().orEmpty()
         val expectedSha256 = args?.get(AppUpdateContract.ARG_EXPECTED_SHA256)?.toString().orEmpty()
         val expectedSizeBytes = (args?.get(AppUpdateContract.ARG_SIZE_BYTES) as? Number)?.toLong()
+        AppUpdateInstaller.cancelDownload()
         try {
             executor.execute {
                 AppUpdateInstaller.startDownload(
@@ -98,16 +99,21 @@ internal class AppUpdateChannelHandler(
         }
         try {
             executor.execute {
-                val info = AppUpdateInstaller.getDebugSelfApkInfo(appContext)
-                val payload =
-                    info?.let {
-                        mapOf(
-                            AppUpdateContract.ARG_FILE_NAME to it.fileName,
-                            AppUpdateContract.ARG_SIZE_BYTES to it.sizeBytes,
-                            AppUpdateContract.ARG_SHA256 to it.sha256,
-                        )
-                    }
-                mainHandler.post { result.success(payload) }
+                try {
+                    val info = AppUpdateInstaller.getDebugSelfApkInfo(appContext)
+                    val payload =
+                        info?.let {
+                            mapOf(
+                                AppUpdateContract.ARG_FILE_NAME to it.fileName,
+                                AppUpdateContract.ARG_SIZE_BYTES to it.sizeBytes,
+                                AppUpdateContract.ARG_SHA256 to it.sha256,
+                            )
+                        }
+                    mainHandler.post { result.success(payload) }
+                } catch (e: Exception) {
+                    AppLog.w(TAG, "getDebugSelfApkInfo failed: ${e.message}")
+                    mainHandler.post { result.error("debug_apk_info_failed", e.message, null) }
+                }
             }
         } catch (e: RejectedExecutionException) {
             result.error("update_executor_unavailable", e.message, null)

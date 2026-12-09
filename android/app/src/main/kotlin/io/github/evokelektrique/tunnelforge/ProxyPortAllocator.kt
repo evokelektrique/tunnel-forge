@@ -2,6 +2,7 @@ package io.github.evokelektrique.tunnelforge
 
 import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.ServerSocket
 import kotlin.random.Random
 
@@ -113,9 +114,11 @@ internal object ProxyPortAllocator {
         val sockets = mutableListOf<ServerSocket>()
         return try {
             for (bindHost in bindHosts.distinct()) {
-                val socket = ServerSocket(port, LISTENER_BACKLOG, InetAddress.getByName(bindHost)).apply {
-                    reuseAddress = true
-                }
+                val socket =
+                    ServerSocket().apply {
+                        reuseAddress = true
+                        bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
+                    }
                 sockets += socket
             }
             true

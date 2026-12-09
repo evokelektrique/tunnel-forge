@@ -16,6 +16,8 @@ import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -54,6 +56,15 @@ class MainActivity : FlutterActivity() {
             TimeUnit.SECONDS,
             SynchronousQueue(),
             { runnable -> Thread(runnable, "tf-profile-import").apply { isDaemon = true } },
+        )
+    private val vpnIoExecutor =
+        ThreadPoolExecutor(
+            0,
+            2,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(64),
+            { runnable -> Thread(runnable, "tf-vpn-io").apply { isDaemon = true } },
         )
 
     private val batteryController by lazy {
@@ -213,12 +224,8 @@ class MainActivity : FlutterActivity() {
                                 result.error("app_info_failed", e.message, null)
                             }
                         }
-                        AppInfoContract.IS_ROOT_DETECTED -> {
-                            diagnosticsExecutor.execute {
-                                val detected = RootAccessDetector.isRootDetected()
-                                mainHandler.post { result.success(detected) }
-                            }
-                        }
+                        AppInfoContract.IS_ROOT_DETECTED ->
+                            runDiagnosticsTask(result) { RootAccessDetector.isRootDetected() }
                         AppInfoContract.GET_RECOMMENDED_TIMEOUT_MILLIS -> {
                             val args = call.arguments as? Map<*, *>
                             val originalMs = (args?.get(AppInfoContract.ARG_ORIGINAL_TIMEOUT_MS) as? Number)?.toInt() ?: 3000
@@ -259,35 +266,29 @@ class MainActivity : FlutterActivity() {
                 DiagnosticsContract.READ_LOG_TAIL -> {
                     val args = call.arguments as? Map<*, *>
                     val maxLines = (args?.get(DiagnosticsContract.ARG_MAX_LINES) as? Number)?.toInt() ?: 5000
-                    diagnosticsExecutor.execute {
-                        val tail = DiagnosticLog.readTail(maxLines)
-                        mainHandler.post { result.success(tail) }
-                    }
+                    runDiagnosticsTask(result) { DiagnosticLog.readTail(maxLines) }
                 }
                 DiagnosticsContract.EXPORT_LOGS -> {
                     val args = call.arguments as? Map<*, *>
                     val includeTombstone = args?.get(DiagnosticsContract.ARG_INCLUDE_TOMBSTONE) == true
                     val targetCacheDir = cacheDir
                     val appContext = applicationContext
-                    diagnosticsExecutor.execute {
+                    runDiagnosticsTask(result) {
                         val headerMessage = RuntimeEnvironmentInfo.describe(appContext, mode = "export")
-                        val paths =
-                            DiagnosticLog.exportPaths(
-                                cacheDir = targetCacheDir,
-                                includeTombstone = includeTombstone,
-                                headerTag = RuntimeEnvironmentInfo.TAG,
-                                headerMessage = headerMessage,
-                            )
-                        mainHandler.post { result.success(paths) }
+                        DiagnosticLog.exportPaths(
+                            cacheDir = targetCacheDir,
+                            includeTombstone = includeTombstone,
+                            headerTag = RuntimeEnvironmentInfo.TAG,
+                            headerMessage = headerMessage,
+                        )
                     }
                 }
                 DiagnosticsContract.HAS_TOMBSTONE -> result.success(DiagnosticLog.hasTombstone())
-                DiagnosticsContract.CLEAR_LOGS -> {
-                    diagnosticsExecutor.execute {
+                DiagnosticsContract.CLEAR_LOGS ->
+                    runDiagnosticsTask(result) {
                         DiagnosticLog.clear()
-                        mainHandler.post { result.success(null) }
+                        null
                     }
-                }
                 else -> result.notImplemented()
             }
         }
@@ -300,12 +301,21 @@ class MainActivity : FlutterActivity() {
                 activity = this,
                 mainHandler = mainHandler,
                 diagnosticsExecutor = diagnosticsExecutor,
-                ioExecutor = profileTransferExecutor,
+                ioExecutor = vpnIoExecutor,
                 batteryController = batteryController,
                 onRequestVpnPermission = { intent, result ->
-                    vpnPermissionResult = result
-                    @Suppress("DEPRECATION")
-                    startActivityForResult(intent, REQUEST_VPN_PERMISSION)
+                    if (vpnPermissionResult != null) {
+                        result.success(false)
+                    } else {
+                        vpnPermissionResult = result
+                        try {
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, REQUEST_VPN_PERMISSION)
+                        } catch (e: Exception) {
+                            vpnPermissionResult = null
+                            result.error("vpn_permission_failed", e.message, null)
+                        }
+                    }
                 },
                 onStartConnectIntent = { intent, result ->
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !hasPostNotificationsPermission()) {
@@ -323,8 +333,7 @@ class MainActivity : FlutterActivity() {
             ),
         )
 
-        profileTransferCoordinator.handleIntent(intent)
-        handleQuickSettingsConnectIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     override fun onPause() {
@@ -355,17 +364,18 @@ class MainActivity : FlutterActivity() {
         pendingConnectIntent = null
         quickSettingsConnectConsumerReady = false
         pendingQuickSettingsConnect = false
-        profileTransferCoordinator.resetConsumer()
+        profileTransferCoordinator.dispose()
         batteryController.dispose()
         profileTransferChannel = null
         quickSettingsChannel = null
         appInfoChannel = null
         appUpdateChannel = null
-        AppUpdateInstaller.cancelDownload()
+        runCatching { AppUpdateInstaller.cancelDownload() }
         subscriptionChannel?.let(SubscriptionLiveBridge::detach)
         subscriptionChannel = null
         mainHandler.removeCallbacksAndMessages(PROFILE_IMPORT_CALLBACK_TOKEN)
         profileTransferExecutor.shutdownNow()
+        vpnIoExecutor.shutdownNow()
         diagnosticsExecutor.shutdownNow()
         appUpdateExecutor.shutdownNow()
         vpnChannel?.let { VpnTunnelEvents.detach(it) }
@@ -376,8 +386,7 @@ class MainActivity : FlutterActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        profileTransferCoordinator.handleIntent(intent)
-        handleQuickSettingsConnectIntent(intent)
+        handleIncomingIntent(intent)
     }
 
     @Deprecated("Deprecated in Java")
@@ -421,6 +430,26 @@ class MainActivity : FlutterActivity() {
             return
         }
         dispatchConnectIntent(connectIntent, pending, "vpn_call connect after notification grant")
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        if ((intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return
+        handleQuickSettingsConnectIntent(intent)
+        if (profileTransferCoordinator.handleIntent(intent)) {
+            setIntent(Intent(Intent.ACTION_MAIN))
+        }
+    }
+
+    private fun runDiagnosticsTask(result: MethodChannel.Result, block: () -> Any?) {
+        try {
+            diagnosticsExecutor.execute {
+                val value = block()
+                mainHandler.post { result.success(value) }
+            }
+        } catch (_: RejectedExecutionException) {
+            result.error("executor_unavailable", "Diagnostics executor is shut down", null)
+        }
     }
 
     private fun handleQuickSettingsConnectIntent(intent: Intent?) {

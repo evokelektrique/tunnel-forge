@@ -35,7 +35,7 @@ class TunnelQuickSettingsTileService : TileService() {
             val mode = activeRuntime?.get(VpnContract.ARG_CONNECTION_MODE) as? String
             val attemptId = activeRuntime?.get(VpnContract.ARG_ATTEMPT_ID) as? String ?: ""
             AppLog.i(TAG, "qs_tile disconnect mode=${mode ?: "all"} attempt=$attemptId")
-            TunnelServiceLauncher.stop(this, mode, attemptId)
+            runCatching { TunnelServiceLauncher.stop(this, mode, attemptId) }
             refreshTile()
             return
         }

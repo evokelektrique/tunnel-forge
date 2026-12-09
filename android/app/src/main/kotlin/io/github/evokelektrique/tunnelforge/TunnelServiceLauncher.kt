@@ -82,24 +82,32 @@ internal object TunnelServiceLauncher {
     ) {
         val targets = VpnDisconnectDispatchPolicy.targetsForConnectionMode(connectionMode)
         if (targets.stopVpn) {
-            context.startService(
-                Intent(context, TunnelVpnService::class.java).apply {
-                    action = TunnelVpnService.ACTION_STOP
-                    if (attemptId.isNotEmpty()) {
-                        putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
-                    }
-                },
-            )
+            try {
+                context.startService(
+                    Intent(context, TunnelVpnService::class.java).apply {
+                        action = TunnelVpnService.ACTION_STOP
+                        if (attemptId.isNotEmpty()) {
+                            putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
+                        }
+                    },
+                )
+            } catch (e: IllegalStateException) {
+                AppLog.w("TunnelServiceLauncher", "stop vpn skipped (service not running in background): ${e.message}")
+            }
         }
         if (targets.stopProxy) {
-            context.startService(
-                Intent(context, ProxyTunnelService::class.java).apply {
-                    action = ProxyTunnelService.ACTION_STOP
-                    if (attemptId.isNotEmpty()) {
-                        putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
-                    }
-                },
-            )
+            try {
+                context.startService(
+                    Intent(context, ProxyTunnelService::class.java).apply {
+                        action = ProxyTunnelService.ACTION_STOP
+                        if (attemptId.isNotEmpty()) {
+                            putExtra(TunnelLaunchConfig.EXTRA_ATTEMPT_ID, attemptId)
+                        }
+                    },
+                )
+            } catch (e: IllegalStateException) {
+                AppLog.w("TunnelServiceLauncher", "stop proxy skipped (service not running in background): ${e.message}")
+            }
         }
     }
 }

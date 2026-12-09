@@ -9,6 +9,9 @@ import java.time.Instant
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.TimeUnit
 
 internal object DiagnosticLogFormatter {
     private val timestampFormatter: DateTimeFormatter =
@@ -61,6 +64,12 @@ internal class DiagnosticLogStore(
     private val clock: () -> Long = System::currentTimeMillis,
     private val zoneId: ZoneId = ZoneId.systemDefault(),
 ) {
+    private val ioLock = Any()
+    private val writeQueue = LinkedBlockingQueue<() -> Unit>(DEFAULT_WRITE_QUEUE_CAPACITY)
+    private val writerLock = Any()
+
+    @Volatile
+    private var writerStarted = false
     private var outputStream: FileOutputStream? = null
     private var currentSize: Long = 0L
 
@@ -70,64 +79,133 @@ internal class DiagnosticLogStore(
     private val backupFile: File
         get() = File(logsDir, BACKUP_FILE_NAME)
 
-    @Synchronized
+    private fun ensureWriterThread() {
+        if (writerStarted) return
+        synchronized(writerLock) {
+            if (writerStarted) return
+            writerStarted = true
+            Thread(
+                {
+                    while (true) {
+                        val task =
+                            try {
+                                writeQueue.take()
+                            } catch (_: InterruptedException) {
+                                break
+                            }
+                        try {
+                            task()
+                        } catch (t: Throwable) {
+                            runCatching { Log.w(TAG, "DiagnosticLog worker task failed: ${t.javaClass.simpleName}") }
+                        }
+                    }
+                },
+                "tf-diagnostic-log-writer",
+            ).apply { isDaemon = true }.start()
+        }
+    }
+
+    private fun drainWriter(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS) {
+        if (!writerStarted) return
+        val latch = CountDownLatch(1)
+        try {
+            writeQueue.put { latch.countDown() }
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
     fun write(
         priority: Int,
         source: String,
         tag: String,
         message: String,
         timestampMs: Long = clock(),
+        alreadySanitized: Boolean = false,
     ) {
-        val sanitized = sanitizeLogMessage(message)
-        val line =
-            DiagnosticLogFormatter.formatEntry(
-                priority = priority,
-                source = source,
-                tag = tag,
-                sanitizedMessage = sanitized,
-                timestampMs = timestampMs,
-                zoneId = zoneId,
-            )
-        val bytes = line.toByteArray(StandardCharsets.UTF_8)
-        try {
-            logsDir.mkdirs()
-            ensureOpen()
-            if (currentSize > 0L && currentSize + bytes.size > maxSegmentBytes) {
-                rotate()
-            }
-            outputStream?.write(bytes)
-            currentSize += bytes.size
-        } catch (e: Exception) {
-            closeStreamQuietly()
-            runCatching { Log.w(TAG, "DiagnosticLog write failed: ${e.javaClass.simpleName}") }
+        ensureWriterThread()
+        writeQueue.offer {
+            writeInternal(priority, source, tag, message, timestampMs, alreadySanitized)
         }
     }
 
-    @Synchronized
+    fun flush(timeoutMs: Long = DEFAULT_FLUSH_TIMEOUT_MS) {
+        drainWriter(timeoutMs)
+    }
+
+    private fun writeInternal(
+        priority: Int,
+        source: String,
+        tag: String,
+        message: String,
+        timestampMs: Long,
+        alreadySanitized: Boolean,
+    ) {
+        synchronized(ioLock) {
+            val sanitized = if (alreadySanitized) message else sanitizeLogMessage(message)
+            val line =
+                DiagnosticLogFormatter.formatEntry(
+                    priority = priority,
+                    source = source,
+                    tag = tag,
+                    sanitizedMessage = sanitized,
+                    timestampMs = timestampMs,
+                    zoneId = zoneId,
+                )
+            val bytes = line.toByteArray(StandardCharsets.UTF_8)
+            try {
+                logsDir.mkdirs()
+                ensureOpen()
+                if (currentSize > 0L && currentSize + bytes.size > maxSegmentBytes) {
+                    rotate()
+                }
+                outputStream?.write(bytes)
+                currentSize += bytes.size
+            } catch (e: Exception) {
+                closeStreamQuietly()
+                runCatching { Log.w(TAG, "DiagnosticLog write failed: ${e.javaClass.simpleName}") }
+            }
+        }
+    }
+
     fun readTail(maxLines: Int): String {
         if (maxLines <= 0) return ""
-        return try {
-            val ring = ArrayDeque<String>(maxLines.coerceAtMost(1024))
-            for (file in listOf(backupFile, primaryFile)) {
-                if (!file.isFile) continue
-                file.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
-                    for (line in lines) {
-                        if (ring.size == maxLines) {
-                            ring.removeFirst()
+        drainWriter()
+        return synchronized(ioLock) {
+            try {
+                val ring = ArrayDeque<String>(maxLines.coerceAtMost(1024))
+                for (file in listOf(backupFile, primaryFile)) {
+                    if (!file.isFile) continue
+                    file.bufferedReader(StandardCharsets.UTF_8).useLines { lines ->
+                        for (line in lines) {
+                            if (ring.size == maxLines) {
+                                ring.removeFirst()
+                            }
+                            ring.addLast(line)
                         }
-                        ring.addLast(line)
                     }
                 }
+                ring.joinToString("\n")
+            } catch (e: Exception) {
+                runCatching { Log.w(TAG, "DiagnosticLog readTail failed: ${e.javaClass.simpleName}") }
+                ""
             }
-            ring.joinToString("\n")
-        } catch (e: Exception) {
-            runCatching { Log.w(TAG, "DiagnosticLog readTail failed: ${e.javaClass.simpleName}") }
-            ""
         }
     }
 
-    @Synchronized
     fun exportTo(
+        cacheDir: File,
+        headerTag: String? = null,
+        headerMessage: String? = null,
+    ): File? {
+        drainWriter()
+        return synchronized(ioLock) {
+            exportToLocked(cacheDir, headerTag = headerTag, headerMessage = headerMessage)
+        }
+    }
+
+    private fun exportToLocked(
         cacheDir: File,
         headerTag: String? = null,
         headerMessage: String? = null,
@@ -136,8 +214,14 @@ internal class DiagnosticLogStore(
             val segments = listOf(backupFile, primaryFile).filter { it.isFile && it.length() > 0L }
             if (segments.isEmpty()) return null
             cacheDir.mkdirs()
+            cacheDir
+                .listFiles { file ->
+                    file.isFile &&
+                        file.name.startsWith(EXPORT_FILE_PREFIX) &&
+                        file.name.endsWith(EXPORT_FILE_SUFFIX)
+                }?.forEach { runCatching { it.delete() } }
             val now = clock()
-            val outFile = File(cacheDir, "tunnel_forge_logs_${now}.txt")
+            val outFile = File(cacheDir, "${EXPORT_FILE_PREFIX}${now}${EXPORT_FILE_SUFFIX}")
             FileOutputStream(outFile, false).use { out ->
                 val header = headerMessage?.takeIf { it.isNotBlank() }
                 if (header != null) {
@@ -163,66 +247,72 @@ internal class DiagnosticLogStore(
         }
     }
 
-    @Synchronized
-    fun latestTombstone(): File? {
-        return try {
-            logsDir
-                .listFiles { file ->
-                    file.isFile &&
-                        file.name.startsWith(TOMBSTONE_PREFIX) &&
-                        file.name.endsWith(TOMBSTONE_SUFFIX)
-                }?.maxByOrNull { it.lastModified() }
-        } catch (_: Exception) {
-            null
+    fun latestTombstone(): File? =
+        synchronized(ioLock) {
+            try {
+                logsDir
+                    .listFiles { file ->
+                        file.isFile &&
+                            file.name.startsWith(TOMBSTONE_PREFIX) &&
+                            file.name.endsWith(TOMBSTONE_SUFFIX)
+                    }?.maxByOrNull { it.lastModified() }
+            } catch (_: Exception) {
+                null
+            }
         }
-    }
 
-    @Synchronized
     fun exportPaths(
         cacheDir: File,
         includeTombstone: Boolean,
         headerTag: String? = null,
         headerMessage: String? = null,
     ): List<String> {
-        val paths = mutableListOf<String>()
-        exportTo(cacheDir, headerTag = headerTag, headerMessage = headerMessage)?.let { paths.add(it.absolutePath) }
-        if (includeTombstone) {
-            val tombstone = latestTombstone()
-            if (tombstone != null) {
-                try {
-                    cacheDir.mkdirs()
-                    val target = File(cacheDir, tombstone.name)
-                    tombstone.inputStream().use { input ->
-                        FileOutputStream(target, false).use { out -> input.copyTo(out) }
+        drainWriter()
+        return synchronized(ioLock) {
+            val paths = mutableListOf<String>()
+            exportToLocked(cacheDir, headerTag = headerTag, headerMessage = headerMessage)?.let { paths.add(it.absolutePath) }
+            if (includeTombstone) {
+                val tombstone = latestTombstone()
+                if (tombstone != null) {
+                    try {
+                        cacheDir.mkdirs()
+                        val target = File(cacheDir, tombstone.name)
+                        tombstone.inputStream().use { input ->
+                            FileOutputStream(target, false).use { out -> input.copyTo(out) }
+                        }
+                        paths.add(target.absolutePath)
+                    } catch (e: Exception) {
+                        runCatching { Log.w(TAG, "Tombstone copy failed: ${e.javaClass.simpleName}") }
                     }
-                    paths.add(target.absolutePath)
-                } catch (e: Exception) {
-                    runCatching { Log.w(TAG, "Tombstone copy failed: ${e.javaClass.simpleName}") }
                 }
             }
+            paths
         }
-        return paths
     }
 
-    @Synchronized
     fun clear() {
-        try {
-            closeStreamQuietly()
-            if (backupFile.exists()) {
-                backupFile.delete()
+        drainWriter()
+        synchronized(ioLock) {
+            try {
+                closeStreamQuietly()
+                if (backupFile.exists()) {
+                    backupFile.delete()
+                }
+                if (primaryFile.exists()) {
+                    FileOutputStream(primaryFile, false).use { }
+                }
+                currentSize = 0L
+            } catch (e: Exception) {
+                runCatching { Log.w(TAG, "DiagnosticLog clear failed: ${e.javaClass.simpleName}") }
             }
-            if (primaryFile.exists()) {
-                FileOutputStream(primaryFile, false).use { }
-            }
-            currentSize = 0L
-        } catch (e: Exception) {
-            runCatching { Log.w(TAG, "DiagnosticLog clear failed: ${e.javaClass.simpleName}") }
         }
     }
 
-    @Synchronized
     fun close() {
-        closeStreamQuietly()
+        drainWriter()
+        synchronized(ioLock) {
+            closeStreamQuietly()
+        }
     }
 
     private fun ensureOpen() {
@@ -258,8 +348,12 @@ internal class DiagnosticLogStore(
 
     companion object {
         const val DEFAULT_MAX_SEGMENT_BYTES = 1_048_576L
+        const val DEFAULT_WRITE_QUEUE_CAPACITY = 512
+        const val DEFAULT_FLUSH_TIMEOUT_MS = 2_000L
         const val PRIMARY_FILE_NAME = "tf.log"
         const val BACKUP_FILE_NAME = "tf.1.log"
+        const val EXPORT_FILE_PREFIX = "tunnel_forge_logs_"
+        const val EXPORT_FILE_SUFFIX = ".txt"
         const val TOMBSTONE_PREFIX = "tombstone_"
         const val TOMBSTONE_SUFFIX = ".pb"
         private const val TAG = "DiagnosticLog"
@@ -289,13 +383,19 @@ object DiagnosticLog {
         tag: String,
         message: String,
         timestampMs: Long = System.currentTimeMillis(),
+        alreadySanitized: Boolean = false,
     ) {
         val current = store
         if (current == null) {
-            runCatching { Log.println(priority, tag, sanitizeLogMessage(message)) }
+            val sanitized = if (alreadySanitized) message else sanitizeLogMessage(message)
+            runCatching { Log.println(priority, tag, sanitized) }
             return
         }
-        current.write(priority, source, tag, message, timestampMs)
+        current.write(priority, source, tag, message, timestampMs, alreadySanitized)
+    }
+
+    fun flush() {
+        store?.flush()
     }
 
     fun readTail(maxLines: Int): String = store?.readTail(maxLines) ?: ""

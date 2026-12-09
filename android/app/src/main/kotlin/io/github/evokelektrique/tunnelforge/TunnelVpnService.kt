@@ -48,7 +48,9 @@ class TunnelVpnService : VpnService() {
 
     private val pendingStopSelfRunnable =
         Runnable {
-            runCatching { stopSelf() }.onFailure { AppLog.e(TAG, "stopSelf after tunnel", it) }
+            if (!supervisor.hasActiveSession()) {
+                runCatching { stopSelf() }.onFailure { AppLog.e(TAG, "stopSelf after tunnel", it) }
+            }
         }
 
     private val proxyHost by lazy {
@@ -162,10 +164,12 @@ class TunnelVpnService : VpnService() {
                     }
 
                     override fun onSessionFinalized(attemptId: String, worker: Thread, shouldStopService: Boolean) {
-                        if (shouldStopService) {
+                        if (shouldStopService && !supervisor.hasActiveSession()) {
                             mainHandler.post {
-                                runCatching { stopForegroundNotification() }
-                                schedulePendingStopSelf()
+                                if (!supervisor.hasActiveSession()) {
+                                    runCatching { stopForegroundNotification() }
+                                    schedulePendingStopSelf()
+                                }
                             }
                         }
                     }
@@ -298,10 +302,15 @@ class TunnelVpnService : VpnService() {
                     stage = "vpn_start",
                 )
                 supervisor.startSession(config = config, attemptId = attemptId, threadName = "vpn-tunnel-supervisor")
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
-            else -> return START_NOT_STICKY
+            else -> {
+                if (!supervisor.hasActiveSession()) {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
         }
     }
 
@@ -321,10 +330,18 @@ class TunnelVpnService : VpnService() {
         @Volatile
         private var activeAttemptCtx: TunnelDataplaneAttemptContext? = null
 
-        override fun onBeforeAttempt(config: TunnelLaunchConfig, hasEverConnected: Boolean, attemptId: String) {
+        override fun onBeforeAttempt(config: TunnelLaunchConfig, hasEverConnected: Boolean, attemptId: String): TunnelAttemptOutcome? {
+            if (prepare(this@TunnelVpnService) != null) {
+                return TunnelAttemptOutcome(
+                    kind = TunnelAttemptOutcomeKind.FATAL_FAILURE,
+                    detail = "VPN permission was revoked.",
+                    failure = VpnAndroidFailure.map(VpnAndroidFailure.CODE_VPN_PERMISSION_REVOKED),
+                )
+            }
             if (hasEverConnected) {
                 activateBlockingTun(attemptId)
             }
+            return null
         }
 
         override fun runAttempt(ctx: TunnelDataplaneAttemptContext): TunnelAttemptOutcome {
@@ -502,19 +519,29 @@ class TunnelVpnService : VpnService() {
             if (preserveKillSwitch) {
                 activateBlockingTun(supervisor.currentAttemptId())
             }
-            closeLiveDataplane()
+            prepareShutdown("teardown attempt")
+            closeTunInterfaceOnly()
             if (!preserveKillSwitch) {
-                val oldBlocking = blockingTunInterface
-                blockingTunInterface = null
-                closePfdQuietly(oldBlocking)
+                closeBlockingTunInterfaceOnly()
             }
         }
 
+        override fun prepareShutdown(stopReason: String) {
+            runCatching { vpnDnsPacketBridge?.close() }
+            vpnDnsPacketBridge = null
+            VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
+            VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
+            proxyHost.stop(supervisor.currentConfig()?.toProxyRuntimeConfig())
+        }
+
+        override fun closeAfterWorkerExit(stopReason: String) {
+            closeTunInterfaceOnly()
+            closeBlockingTunInterfaceOnly()
+        }
+
         override fun shutdownAll(stopReason: String) {
-            closeLiveDataplane()
-            val oldBlocking = blockingTunInterface
-            blockingTunInterface = null
-            closePfdQuietly(oldBlocking)
+            prepareShutdown(stopReason)
+            closeAfterWorkerExit(stopReason)
         }
 
         override fun currentProxyExposure(config: TunnelLaunchConfig?, connected: Boolean): ProxyExposureInfo? =
@@ -557,8 +584,12 @@ class TunnelVpnService : VpnService() {
                 val failure = VpnAndroidFailure.map(VpnAndroidFailure.CODE_LOCAL_PROXY_FAILED)
                 val failDetail = e.message ?: "Local proxy startup failed"
                 supervisor.failActiveSession(ctx.attemptId, "local_proxy_startup_failed", failDetail, failure)
-                stopForegroundNotification()
-                stopSelf()
+                mainHandler.post {
+                    if (!supervisor.hasActiveSession()) {
+                        runCatching { stopForegroundNotification() }
+                        runCatching { stopSelf() }
+                    }
+                }
                 return
             }
             ctx.markConnected(detail, connectedNotificationText())
@@ -598,14 +629,20 @@ class TunnelVpnService : VpnService() {
         }
 
         private fun closeLiveDataplane() {
-            runCatching { vpnDnsPacketBridge?.close() }
-            vpnDnsPacketBridge = null
-            VpnBridge.nativeSetVpnDnsInterceptIpv4(null)
-            VpnBridge.nativeSetVpnDnsInterceptIpv6(null)
-            proxyHost.stop(supervisor.currentConfig()?.toProxyRuntimeConfig())
+            prepareShutdown("close live dataplane")
+            closeTunInterfaceOnly()
+        }
+
+        private fun closeTunInterfaceOnly() {
             val oldTun = tunInterface
             tunInterface = null
             closePfdQuietly(oldTun)
+        }
+
+        private fun closeBlockingTunInterfaceOnly() {
+            val oldBlocking = blockingTunInterface
+            blockingTunInterface = null
+            closePfdQuietly(oldBlocking)
         }
     }
 
@@ -718,10 +755,12 @@ class TunnelVpnService : VpnService() {
     private fun updateForegroundNotification(text: String) {
         synchronized(notificationLock) {
             if (!foregroundNotificationActive) return
+            val notification = buildNotification(text)
             val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
             try {
-                nm.notify(NOTIFICATION_ID, buildNotification(text))
+                nm.notify(NOTIFICATION_ID, notification)
             } catch (_: SecurityException) {
+                runCatching { startForegroundWithType(notification) }
             }
         }
     }
@@ -743,12 +782,14 @@ class TunnelVpnService : VpnService() {
         createChannelIfNeeded()
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         val pending =
-            PendingIntent.getActivity(
-                this,
-                0,
-                launchIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
+            launchIntent?.let {
+                PendingIntent.getActivity(
+                    this,
+                    0,
+                    it,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            }
         val stopIntent =
             Intent(this, TunnelVpnService::class.java).apply {
                 action = ACTION_STOP
@@ -942,14 +983,12 @@ class TunnelVpnService : VpnService() {
             val svc = instance ?: return
             val readyDetail = detail?.takeIf { it.isNotBlank() } ?: "TUN interface ready; tunnel loop active"
             val worker = Thread.currentThread()
-            if (svc.isVpnDefaultNetworkActive()) {
-                svc.mainHandler.post { svc.dataplane.handleNativeReady(readyDetail, worker) }
-                return
-            }
             Thread(
                 {
-                    svc.awaitVpnDefaultNetworkReady(worker = worker)
-                    svc.mainHandler.post { svc.dataplane.handleNativeReady(readyDetail, worker) }
+                    if (!svc.isVpnDefaultNetworkActive()) {
+                        svc.awaitVpnDefaultNetworkReady(worker = worker)
+                    }
+                    svc.dataplane.handleNativeReady(readyDetail, worker)
                 },
                 "vpn-net-ready",
             ).apply { isDaemon = true }.start()

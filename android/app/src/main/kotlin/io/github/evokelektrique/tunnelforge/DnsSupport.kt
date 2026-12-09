@@ -614,8 +614,11 @@ internal class DirectDnsExchangeClient(
         // Private IPv4 (RFC 1918 / CGNAT) and IPv6 ULA / link-local resolvers are tunnel-internal: route via TUN.
         if (isPrivateIp(candidateIp)) return listOf(DnsUpstreamRoute.UnprotectedFallback)
         val isIpv6 = candidateIp.toIpv6LiteralOrNull() != null
-        val physicalCanReach = if (isIpv6) physicalHasIpv6() else physicalHasIpv4()
         val tunnelCanReach = if (isIpv6) tunnelHasIpv6 else tunnelHasIpv4
+        if (server.protocol == DnsProtocol.dnsOverTls || server.protocol == DnsProtocol.dnsOverHttps) {
+            return if (tunnelCanReach) listOf(DnsUpstreamRoute.UnprotectedFallback) else emptyList()
+        }
+        val physicalCanReach = if (isIpv6) physicalHasIpv6() else physicalHasIpv4()
         if (!physicalCanReach && tunnelCanReach) {
             return listOf(DnsUpstreamRoute.UnprotectedFallback)
         }

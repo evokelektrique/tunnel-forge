@@ -105,4 +105,6 @@
     <string name="app_update_notification_channel_name">به‌روزرسانی‌های برنامه</string>
     <string name="app_update_notification_installed_title">TunnelForge به‌روزرسانی شد</string>
     <string name="app_update_notification_installed_body">برای باز کردن برنامه ضربه بزنید.</string>
+    <string name="app_update_notification_ready_title">به‌روزرسانی آماده نصب است</string>
+    <string name="app_update_notification_ready_body">برای ادامه نصب TunnelForge ضربه بزنید.</string>
 </resources>

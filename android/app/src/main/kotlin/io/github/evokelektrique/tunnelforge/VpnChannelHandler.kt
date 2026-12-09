@@ -32,14 +32,18 @@ internal class VpnChannelHandler(
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
             VpnContract.LIST_VPN_CANDIDATE_APPS -> {
-                diagnosticsExecutor.execute {
-                    try {
-                        val apps = installedAppsForVpnPicker()
-                        mainHandler.post { result.success(apps) }
-                    } catch (e: Exception) {
-                        AppLog.e(TAG, "listVpnCandidateApps failed", e)
-                        mainHandler.post { result.error("list_apps_failed", e.message, null) }
+                try {
+                    diagnosticsExecutor.execute {
+                        try {
+                            val apps = installedAppsForVpnPicker()
+                            mainHandler.post { result.success(apps) }
+                        } catch (e: Exception) {
+                            AppLog.e(TAG, "listVpnCandidateApps failed", e)
+                            mainHandler.post { result.error("list_apps_failed", e.message, null) }
+                        }
                     }
+                } catch (_: RejectedExecutionException) {
+                    result.error("executor_unavailable", "Diagnostics executor stopped", null)
                 }
             }
 
@@ -50,15 +54,19 @@ internal class VpnChannelHandler(
                     return
                 }
                 val sizePx = (40 * activity.resources.displayMetrics.density).toInt().coerceIn(32, 128)
-                diagnosticsExecutor.execute {
-                    val png =
-                        try {
-                            drawableToPngBytes(activity.packageManager.getApplicationIcon(pkg), sizePx)
-                        } catch (e: Exception) {
-                            AppLog.w(TAG, "getAppIcon failed for $pkg: ${e.message}")
-                            null
-                        }
-                    mainHandler.post { result.success(png) }
+                try {
+                    diagnosticsExecutor.execute {
+                        val png =
+                            try {
+                                drawableToPngBytes(activity.packageManager.getApplicationIcon(pkg), sizePx)
+                            } catch (e: Exception) {
+                                AppLog.w(TAG, "getAppIcon failed for $pkg: ${e.message}")
+                                null
+                            }
+                        mainHandler.post { result.success(png) }
+                    }
+                } catch (_: RejectedExecutionException) {
+                    result.success(null)
                 }
             }
 

@@ -12,6 +12,7 @@ import io.flutter.embedding.engine.dart.DartExecutor
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -41,6 +42,11 @@ class SubscriptionAutoUpdateWorker(
                     val liveChannel = SubscriptionLiveBridge.activeChannel()
                     if (liveChannel != null) {
                         runOnLiveEngine(liveChannel, subscriptionId)
+                            ?: if (!isStopped) {
+                                runOnHeadlessEngine(subscriptionId)
+                            } else {
+                                SubscriptionContract.OUTCOME_RETRY
+                            }
                     } else {
                         runOnHeadlessEngine(subscriptionId)
                     }
@@ -66,53 +72,81 @@ class SubscriptionAutoUpdateWorker(
     private fun runOnLiveEngine(
         channel: MethodChannel,
         subscriptionId: String,
-    ): String {
+    ): String? {
         val latch = CountDownLatch(1)
         val outcomeRef = AtomicReference(SubscriptionContract.OUTCOME_RETRY)
-        mainHandler.post {
-            if (isStopped) {
-                outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
-                latch.countDown()
-                return@post
-            }
-            try {
-                channel.invokeMethod(
-                    SubscriptionContract.METHOD_RUN_SCHEDULED_UPDATE,
-                    mapOf(
-                        SubscriptionContract.ARG_SUBSCRIPTION_ID to subscriptionId,
-                        SubscriptionContract.ARG_IS_BACKGROUND to false,
-                    ),
-                    object : MethodChannel.Result {
-                        override fun success(result: Any?) {
-                            outcomeRef.set(result?.toString() ?: SubscriptionContract.OUTCOME_SUCCESS)
-                            latch.countDown()
-                        }
-
-                        override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
-                            AppLog.w(TAG, "Live subscription update error id=$subscriptionId code=$errorCode")
-                            outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
-                            latch.countDown()
-                        }
-
-                        override fun notImplemented() {
-                            // UI engine is still initializing (e.g. onboarding); retry later.
-                            outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
-                            latch.countDown()
-                        }
-                    },
-                )
-            } catch (t: Throwable) {
-                AppLog.w(TAG, "Live subscription dispatch failed id=$subscriptionId: ${t.message}")
-                outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+        val answered = AtomicBoolean(false)
+        val detached = AtomicBoolean(false)
+        val unregisterDetach =
+            SubscriptionLiveBridge.addDetachListener {
+                detached.set(true)
                 latch.countDown()
             }
+        try {
+            mainHandler.post {
+                if (isStopped) {
+                    answered.set(true)
+                    outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                    latch.countDown()
+                    return@post
+                }
+                if (SubscriptionLiveBridge.activeChannel() !== channel) {
+                    detached.set(true)
+                    latch.countDown()
+                    return@post
+                }
+                try {
+                    channel.invokeMethod(
+                        SubscriptionContract.METHOD_RUN_SCHEDULED_UPDATE,
+                        mapOf(
+                            SubscriptionContract.ARG_SUBSCRIPTION_ID to subscriptionId,
+                            SubscriptionContract.ARG_IS_BACKGROUND to false,
+                        ),
+                        object : MethodChannel.Result {
+                            override fun success(result: Any?) {
+                                answered.set(true)
+                                outcomeRef.set(result?.toString() ?: SubscriptionContract.OUTCOME_SUCCESS)
+                                latch.countDown()
+                            }
+
+                            override fun error(errorCode: String, errorMessage: String?, errorDetails: Any?) {
+                                AppLog.w(TAG, "Live subscription update error id=$subscriptionId code=$errorCode")
+                                answered.set(true)
+                                outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                                latch.countDown()
+                            }
+
+                            override fun notImplemented() {
+                                // UI engine is still initializing (e.g. onboarding); retry later.
+                                answered.set(true)
+                                outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                                latch.countDown()
+                            }
+                        },
+                    )
+                } catch (t: Throwable) {
+                    AppLog.w(TAG, "Live subscription dispatch failed id=$subscriptionId: ${t.message}")
+                    if (SubscriptionLiveBridge.activeChannel() !== channel) {
+                        detached.set(true)
+                    } else {
+                        answered.set(true)
+                        outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                    }
+                    latch.countDown()
+                }
+            }
+            val completed = latch.await(WORKER_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+            if (detached.get() && !answered.get()) {
+                return null
+            }
+            if (!completed) {
+                SubscriptionNotification.cancelProgress(applicationContext)
+                return SubscriptionContract.OUTCOME_RETRY
+            }
+            return outcomeRef.get()
+        } finally {
+            unregisterDetach()
         }
-        val completed = latch.await(WORKER_TIMEOUT_SECONDS, TimeUnit.SECONDS)
-        if (!completed) {
-            SubscriptionNotification.cancelProgress(applicationContext)
-            return SubscriptionContract.OUTCOME_RETRY
-        }
-        return outcomeRef.get()
     }
 
     private fun runOnHeadlessEngine(subscriptionId: String): String {
@@ -143,39 +177,45 @@ class SubscriptionAutoUpdateWorker(
                     SubscriptionChannelHandler(
                         context = applicationContext,
                         onBackgroundRunnerReady = {
-                            channel.invokeMethod(
-                                SubscriptionContract.METHOD_RUN_SCHEDULED_UPDATE,
-                                mapOf(
-                                    SubscriptionContract.ARG_SUBSCRIPTION_ID to subscriptionId,
-                                    SubscriptionContract.ARG_IS_BACKGROUND to true,
-                                ),
-                                object : MethodChannel.Result {
-                                    override fun success(result: Any?) {
-                                        outcomeRef.set(
-                                            result?.toString() ?: SubscriptionContract.OUTCOME_SUCCESS,
-                                        )
-                                        latch.countDown()
-                                    }
+                            try {
+                                channel.invokeMethod(
+                                    SubscriptionContract.METHOD_RUN_SCHEDULED_UPDATE,
+                                    mapOf(
+                                        SubscriptionContract.ARG_SUBSCRIPTION_ID to subscriptionId,
+                                        SubscriptionContract.ARG_IS_BACKGROUND to true,
+                                    ),
+                                    object : MethodChannel.Result {
+                                        override fun success(result: Any?) {
+                                            outcomeRef.set(
+                                                result?.toString() ?: SubscriptionContract.OUTCOME_SUCCESS,
+                                            )
+                                            latch.countDown()
+                                        }
 
-                                    override fun error(
-                                        errorCode: String,
-                                        errorMessage: String?,
-                                        errorDetails: Any?,
-                                    ) {
-                                        AppLog.w(
-                                            TAG,
-                                            "Headless subscription update error id=$subscriptionId code=$errorCode",
-                                        )
-                                        outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
-                                        latch.countDown()
-                                    }
+                                        override fun error(
+                                            errorCode: String,
+                                            errorMessage: String?,
+                                            errorDetails: Any?,
+                                        ) {
+                                            AppLog.w(
+                                                TAG,
+                                                "Headless subscription update error id=$subscriptionId code=$errorCode",
+                                            )
+                                            outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                                            latch.countDown()
+                                        }
 
-                                    override fun notImplemented() {
-                                        outcomeRef.set(SubscriptionContract.OUTCOME_FAILURE)
-                                        latch.countDown()
-                                    }
-                                },
-                            )
+                                        override fun notImplemented() {
+                                            outcomeRef.set(SubscriptionContract.OUTCOME_FAILURE)
+                                            latch.countDown()
+                                        }
+                                    },
+                                )
+                            } catch (t: Throwable) {
+                                AppLog.w(TAG, "Headless subscription dispatch failed id=$subscriptionId: ${t.message}")
+                                outcomeRef.set(SubscriptionContract.OUTCOME_RETRY)
+                                latch.countDown()
+                            }
                         },
                     ),
                 )

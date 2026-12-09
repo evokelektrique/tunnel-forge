@@ -12,6 +12,7 @@ import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketAddress
 import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -234,8 +235,8 @@ class GvisorProxyTransport(
     private val logger: (Int, String) -> Unit = { _, _ -> },
     private val allowIpv4: Boolean = true,
     private val allowIpv6: Boolean = true,
+    private val nextSessionId: AtomicInteger = AtomicInteger(1),
 ) : ProxyTransport {
-    private val nextSessionId = AtomicInteger(1)
 
     override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
         GvisorProxyTransportSession(
@@ -315,14 +316,17 @@ private class GvisorProxyTransportSession(
             val id = backend.open(descriptor.sessionId, af, ipBytes, descriptor.request.port, attemptTimeout)
             val openElapsedMs = System.currentTimeMillis() - openStartMs
             if (id > 0) {
+                nativeSessionId.set(id)
                 if (closed.get()) {
-                    backend.close(id)
+                    val toClose = nativeSessionId.getAndSet(0)
+                    if (toClose > 0) {
+                        backend.close(toClose)
+                    }
                     throw ProxyTransportException(
                         ProxyTransportFailureReason.clientAborted,
                         "gVisor TCP connect canceled because the client closed before establishment.",
                     )
                 }
-                nativeSessionId.set(id)
                 connected.set(true)
                 val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
                 logger(
@@ -1019,4 +1023,210 @@ private fun validateProxyTargetAddress(
         }
     }
     return address
+}
+
+/** Opens a [Socket] backed by [GvisorTcpBackend] for tunneled TCP/DoT/DoH DNS queries in Proxy-Only mode. */
+internal fun openGvisorTunneledSocket(
+    server: ResolvedDnsServerConfig,
+    backend: GvisorTcpBackend,
+    openIdCounter: AtomicInteger,
+    allowIpv4: Boolean,
+    allowIpv6: Boolean,
+    connectTimeoutMs: Int = 5_000,
+    readTimeoutMs: Int = 5_000,
+): Socket {
+    val candidates =
+        server.ipCandidates.mapNotNull { raw ->
+            val addr = raw.toIpAddressOrNull() ?: return@mapNotNull null
+            val isV6 = addr is Inet6Address
+            if ((isV6 && !allowIpv6) || (!isV6 && !allowIpv4)) return@mapNotNull null
+            addr
+        }
+    if (candidates.isEmpty()) {
+        throw IOException("No compatible DNS server IP available for ${server.host}.")
+    }
+    val deadlineMs = System.currentTimeMillis() + connectTimeoutMs.toLong().coerceAtLeast(1L)
+    var lastError: IOException? = null
+    for ((index, addr) in candidates.withIndex()) {
+        val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
+        val remainingCount = candidates.size - index
+        val attemptTimeout =
+            if (remainingCount > 1) {
+                (remainingMs / remainingCount).coerceAtLeast(1L).toInt()
+            } else {
+                remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+            }
+        val openId = openIdCounter.getAndIncrement()
+        val af = if (addr is Inet6Address) 6 else 4
+        val sessionId = backend.open(openId, af, addr.address, server.port, attemptTimeout)
+        if (sessionId > 0) {
+            return GvisorTcpSocket(
+                backend = backend,
+                initialSessionId = sessionId,
+                remoteAddress = addr,
+                remotePort = server.port,
+                initialSoTimeoutMs = readTimeoutMs,
+            )
+        }
+        lastError = IOException("gVisor DNS TCP connect failed code=$sessionId for ${server.host}:${server.port}")
+        if (System.currentTimeMillis() >= deadlineMs) break
+    }
+    throw lastError ?: IOException("gVisor DNS TCP connect failed for ${server.host}:${server.port}")
+}
+
+internal class GvisorTcpSocket(
+    private val backend: GvisorTcpBackend,
+    initialSessionId: Int,
+    private val remoteAddress: InetAddress,
+    private val remotePort: Int,
+    initialSoTimeoutMs: Int = 5_000,
+) : Socket() {
+    private val sessionId = AtomicInteger(initialSessionId)
+    private val closed = AtomicBoolean(false)
+    @Volatile
+    private var soTimeoutMs: Int = initialSoTimeoutMs.coerceAtLeast(0)
+    private val inputStreamImpl = GvisorInputStream()
+    private val outputStreamImpl = GvisorOutputStream()
+
+    override fun getInetAddress(): InetAddress = remoteAddress
+
+    override fun getPort(): Int = remotePort
+
+    override fun getRemoteSocketAddress(): SocketAddress = InetSocketAddress(remoteAddress, remotePort)
+
+    override fun getLocalAddress(): InetAddress = InetAddress.getLoopbackAddress()
+
+    override fun getLocalPort(): Int = 0
+
+    override fun isConnected(): Boolean = !closed.get()
+
+    override fun isBound(): Boolean = true
+
+    override fun isClosed(): Boolean = closed.get()
+
+    override fun isInputShutdown(): Boolean = closed.get()
+
+    override fun isOutputShutdown(): Boolean = closed.get()
+
+    override fun setSoTimeout(timeout: Int) {
+        soTimeoutMs = timeout.coerceAtLeast(0)
+    }
+
+    override fun getSoTimeout(): Int = soTimeoutMs
+
+    override fun setTcpNoDelay(on: Boolean) {}
+
+    override fun getTcpNoDelay(): Boolean = true
+
+    override fun setKeepAlive(on: Boolean) {}
+
+    override fun shutdownInput() {}
+
+    override fun shutdownOutput() {}
+
+    override fun getInputStream(): InputStream {
+        if (closed.get()) throw IOException("Socket is closed")
+        return inputStreamImpl
+    }
+
+    override fun getOutputStream(): OutputStream {
+        if (closed.get()) throw IOException("Socket is closed")
+        return outputStreamImpl
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val id = sessionId.getAndSet(0)
+        if (id > 0) {
+            backend.close(id)
+        }
+    }
+
+    private inner class GvisorInputStream : InputStream() {
+        private var pending: ByteArray = ByteArray(0)
+        private var pendingOffset: Int = 0
+
+        @Synchronized
+        override fun read(): Int {
+            val single = ByteArray(1)
+            val n = read(single, 0, 1)
+            return if (n < 0) -1 else (single[0].toInt() and 0xff)
+        }
+
+        @Synchronized
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (off < 0 || len < 0 || off + len > b.size) throw IndexOutOfBoundsException()
+            if (len == 0) return 0
+            if (closed.get()) throw IOException("Socket is closed")
+            if (pendingOffset < pending.size) {
+                val copyLen = minOf(len, pending.size - pendingOffset)
+                pending.copyInto(b, destinationOffset = off, startIndex = pendingOffset, endIndex = pendingOffset + copyLen)
+                pendingOffset += copyLen
+                return copyLen
+            }
+            val startMs = System.currentTimeMillis()
+            while (!closed.get()) {
+                val id = sessionId.get()
+                if (id <= 0) throw IOException("Socket is closed")
+                val timeout = soTimeoutMs
+                val sliceMs =
+                    if (timeout > 0) {
+                        val elapsed = System.currentTimeMillis() - startMs
+                        val remaining = timeout - elapsed
+                        if (remaining <= 0L) {
+                            throw SocketTimeoutException("gVisor DNS socket read timed out after ${timeout}ms")
+                        }
+                        remaining.coerceAtMost(READ_SLICE_MS).toInt()
+                    } else {
+                        READ_SLICE_MS.toInt()
+                    }
+                val chunk = backend.read(id, maxOf(len, DEFAULT_READ_BYTES), sliceMs)
+                if (chunk == null) {
+                    if (timeout > 0 && System.currentTimeMillis() - startMs >= timeout) {
+                        throw SocketTimeoutException("gVisor DNS socket read timed out after ${timeout}ms")
+                    }
+                    continue
+                }
+                if (chunk.isEmpty()) return -1
+                val copyLen = minOf(len, chunk.size)
+                chunk.copyInto(b, destinationOffset = off, startIndex = 0, endIndex = copyLen)
+                pending = chunk
+                pendingOffset = copyLen
+                return copyLen
+            }
+            throw IOException("Socket is closed")
+        }
+    }
+
+    private inner class GvisorOutputStream : OutputStream() {
+        @Synchronized
+        override fun write(b: Int) {
+            write(byteArrayOf(b.toByte()), 0, 1)
+        }
+
+        @Synchronized
+        override fun write(b: ByteArray, off: Int, len: Int) {
+            if (off < 0 || len < 0 || off + len > b.size) throw IndexOutOfBoundsException()
+            if (len == 0) return
+            if (closed.get()) throw IOException("Socket is closed")
+            var pos = off
+            val end = off + len
+            while (pos < end) {
+                val id = sessionId.get()
+                if (id <= 0 || closed.get()) throw IOException("Socket is closed")
+                val slice = b.copyOfRange(pos, end)
+                val written = backend.write(id, slice, WRITE_TIMEOUT_MS)
+                if (written <= 0) {
+                    throw IOException("gVisor DNS socket write failed code=$written")
+                }
+                pos += written
+            }
+        }
+    }
+
+    private companion object {
+        private const val READ_SLICE_MS = 250L
+        private const val DEFAULT_READ_BYTES = 8_192
+        private const val WRITE_TIMEOUT_MS = 5_000
+    }
 }

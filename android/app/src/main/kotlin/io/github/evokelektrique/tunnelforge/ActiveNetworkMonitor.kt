@@ -113,7 +113,7 @@ internal class PhysicalNetworkTracker {
         var bestHandle: Long? = null
         var bestPriority = -1
         for ((handle, tier) in networks) {
-            if (tier.priority >= bestPriority) {
+            if (tier.priority > bestPriority) {
                 bestPriority = tier.priority
                 bestHandle = handle
             }
@@ -160,7 +160,18 @@ internal object LinkPropertiesSnapshotBuilder {
             }
         val hasDefaultV4 = lp.routes.any { it.isDefaultRoute && it.destination.address is Inet4Address }
         val hasDefaultV6 = lp.routes.any { it.isDefaultRoute && it.destination.address is Inet6Address }
-        val stackedV4 = extractStackedIpv4Interface(lp)
+        val stackedV4 =
+            extractStackedIpv4Interface(lp)
+                ?: if (!hasV4Addr &&
+                    !hasDefaultV4 &&
+                    baseIface != null &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    lp.nat64Prefix != null
+                ) {
+                    "v4-$baseIface"
+                } else {
+                    null
+                }
         return NetworkLinkSnapshot(
             baseInterfaceName = baseIface,
             stackedIpv4InterfaceName = stackedV4,
@@ -249,7 +260,10 @@ internal class ActiveNetworkMonitor(
             override fun onLost(network: Network) {
                 knownNetworks.remove(network.networkHandle)
                 linkSnapshots.remove(network.networkHandle)
-                dispatch(tracker.onNetworkLost(network.networkHandle))
+                val event = tracker.onNetworkLost(network.networkHandle)
+                if (!seeding) {
+                    dispatch(event)
+                }
             }
 
             override fun onUnavailable() {
@@ -260,23 +274,26 @@ internal class ActiveNetworkMonitor(
     fun start() {
         if (registered) return
         seeding = true
-        seedActivePhysicalNetwork()
-        val request =
-            NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .build()
-        connectivityManager.registerNetworkCallback(request, callback)
-        registered = true
-        // Wait briefly for initial callback when activeNetwork is still a tearing-down VPN or null.
-        if (!tracker.hasUsableNetwork()) {
-            try {
-                initialSeedLatch.await(150, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
+        try {
+            seedActivePhysicalNetwork()
+            val request =
+                NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                    .build()
+            connectivityManager.registerNetworkCallback(request, callback)
+            registered = true
+            // Wait briefly for initial callback when activeNetwork is still a tearing-down VPN or null.
+            if (!tracker.hasUsableNetwork()) {
+                try {
+                    initialSeedLatch.await(150, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
             }
+        } finally {
+            seeding = false
         }
-        seeding = false
     }
 
     private fun seedActivePhysicalNetwork() {

@@ -77,6 +77,18 @@ class TunnelLaunchConfigTest {
                 proxyAuthPassword = "",
             )
         assertNotNull(incompleteAuth.validationError())
+
+        val emptyInclusiveVpn =
+            base.copy(
+                proxyHttpPort = 10809,
+                proxySocksPort = 10808,
+                connectionMode = VpnContract.MODE_VPN_TUNNEL,
+                splitTunnelEnabled = true,
+                splitTunnelMode = VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE,
+                inclusivePackages = listOf("  ", ""),
+            )
+        assertNotNull(emptyInclusiveVpn.validationError())
+        assertNull(emptyInclusiveVpn.copy(connectionMode = VpnContract.MODE_PROXY_ONLY).validationError())
     }
 
     @Test

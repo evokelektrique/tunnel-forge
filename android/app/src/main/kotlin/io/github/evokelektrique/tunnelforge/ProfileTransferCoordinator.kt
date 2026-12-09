@@ -13,6 +13,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.file.FileSystems
 import java.nio.file.InvalidPathException
 import java.util.Collections
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -100,6 +101,7 @@ internal class ProfileTransferCoordinator(
 ) {
     private var consumerReady = false
     private val pendingTransfers = mutableListOf<Map<String, Any?>>()
+    private val activeStreams = Collections.newSetFromMap(ConcurrentHashMap<InputStream, Boolean>())
 
     fun consumePendingTransfers(): List<Map<String, Any?>> {
         consumerReady = true
@@ -112,11 +114,21 @@ internal class ProfileTransferCoordinator(
         consumerReady = false
     }
 
-    fun handleIntent(intent: Intent?) {
-        if (intent == null) return
-        when (intent.action) {
+    fun dispose() {
+        consumerReady = false
+        val iterator = activeStreams.iterator()
+        while (iterator.hasNext()) {
+            val stream = iterator.next()
+            iterator.remove()
+            closeStreamQuietlyAsync(stream)
+        }
+    }
+
+    fun handleIntent(intent: Intent?): Boolean {
+        if (intent == null) return false
+        return when (intent.action) {
             Intent.ACTION_VIEW -> {
-                val uri = intent.data ?: return
+                val uri = intent.data ?: return false
                 if (uri.scheme?.lowercase() == "tf") {
                     deliverOrQueue(
                         transferPayload(
@@ -125,17 +137,19 @@ internal class ProfileTransferCoordinator(
                             source = "link",
                         ),
                     )
-                    return
+                    return true
                 }
                 val candidate = ProfileImportCandidate.fromUri(uri)
-                if (!matchesProfileFile(intent.type, PROFILE_MIME_TYPE, candidate.lastPathSegment)) return
+                if (!matchesProfileFile(intent.type, PROFILE_MIME_TYPE, candidate.lastPathSegment)) return false
                 enqueueBatch(listOf(candidate), intentMime = intent.type, singleFileMode = true)
             }
 
             Intent.ACTION_SEND -> {
-                val uri = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java) ?: return
+                val uri =
+                    IntentCompat.getParcelableExtra(intent, Intent.EXTRA_STREAM, Uri::class.java)
+                        ?: return false
                 val candidate = ProfileImportCandidate.fromUri(uri)
-                if (!matchesProfileFile(intent.type, PROFILE_MIME_TYPE, candidate.lastPathSegment)) return
+                if (!matchesProfileFile(intent.type, PROFILE_MIME_TYPE, candidate.lastPathSegment)) return false
                 enqueueBatch(listOf(candidate), intentMime = intent.type, singleFileMode = true)
             }
 
@@ -146,6 +160,8 @@ internal class ProfileTransferCoordinator(
                 val candidates = rawUris.map(ProfileImportCandidate::fromUri)
                 enqueueBatch(candidates, intentMime = intent.type, singleFileMode = false)
             }
+
+            else -> false
         }
     }
 
@@ -153,9 +169,9 @@ internal class ProfileTransferCoordinator(
         rawCandidates: List<ProfileImportCandidate>,
         intentMime: String?,
         singleFileMode: Boolean,
-    ) {
+    ): Boolean {
         val candidates = deduplicateAndCap(rawCandidates, maxBatchFiles)
-        if (candidates.isEmpty()) return
+        if (candidates.isEmpty()) return false
 
         val completed = AtomicBoolean(false)
         val activeStream = AtomicReference<InputStream?>(null)
@@ -168,8 +184,12 @@ internal class ProfileTransferCoordinator(
                 timeoutMs,
                 Runnable {
                     if (completed.compareAndSet(false, true)) {
+                        AppLog.w(TAG, "Profile import timed out after ${timeoutMs}ms (singleFile=$singleFileMode)")
                         workerThread.get()?.interrupt()
-                        closeStreamQuietlyAsync(activeStream.getAndSet(null))
+                        activeStream.getAndSet(null)?.let { stream ->
+                            activeStreams.remove(stream)
+                            closeStreamQuietlyAsync(stream)
+                        }
                         val partial = synchronized(results) { results.toList() }
                         val timeoutMsg =
                             if (singleFileMode) {
@@ -198,7 +218,7 @@ internal class ProfileTransferCoordinator(
                         }
                     }
                 } finally {
-                    closeStreamQuietly(activeStream.getAndSet(null))
+                    closeTrackedStream(activeStream.getAndSet(null))
                     workerThread.set(null)
                     Thread.interrupted()
                 }
@@ -216,13 +236,15 @@ internal class ProfileTransferCoordinator(
                     },
                 )
             }
-        } catch (_: RejectedExecutionException) {
+        } catch (e: RejectedExecutionException) {
+            AppLog.w(TAG, "Profile import rejected: executor saturated", e)
             cancelTimeout()
             if (completed.compareAndSet(false, true)) {
                 val source = if (singleFileMode) candidates.first().lastPathSegment else null
                 deliverOrQueue(transferError("Too many profile imports in progress", source))
             }
         }
+        return true
     }
 
     private fun readCandidate(
@@ -243,7 +265,8 @@ internal class ProfileTransferCoordinator(
                 encodedPath = candidate.encodedPath,
                 ownPackageName = ownPackageName,
             )
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.w(TAG, "Rejected unsafe profile import URI: ${e.javaClass.simpleName}")
             return if (singleFileMode ||
                 matchesProfileFile(intentMime, PROFILE_MIME_TYPE, fallbackSource)
             ) {
@@ -253,7 +276,12 @@ internal class ProfileTransferCoordinator(
             }
         }
 
-        val displayName = if (singleFileMode) null else streamPort.queryDisplayName(candidate)
+        val displayName =
+            if (singleFileMode && isTfpFileName(fallbackSource)) {
+                null
+            } else {
+                streamPort.queryDisplayName(candidate)
+            }
         if (!singleFileMode &&
             !matchesProfileFile(intentMime, PROFILE_MIME_TYPE, fallbackSource, displayName)
         ) {
@@ -266,8 +294,9 @@ internal class ProfileTransferCoordinator(
                 streamPort.openInputStream(candidate)
                     ?: throw IllegalStateException("Input stream unavailable")
             activeStream.set(input)
+            activeStreams.add(input)
             if (completed.get()) {
-                closeStreamQuietly(activeStream.getAndSet(null))
+                closeTrackedStream(activeStream.getAndSet(null))
                 throw InterruptedException("Profile import timed out")
             }
             val data = input.use { stream -> readBoundedUtf8Text(stream, maxBytes) }
@@ -276,12 +305,14 @@ internal class ProfileTransferCoordinator(
                 data = data,
                 source = source,
             )
-        } catch (_: ProfileImportTooLargeException) {
+        } catch (e: ProfileImportTooLargeException) {
+            AppLog.w(TAG, "Profile import rejected: exceeds max size ($maxBytes bytes)")
             transferError("Selected .tfp file is too large", source)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            AppLog.e(TAG, "Failed to read imported profile", e)
             transferError("Couldn't read the selected .tfp file", source)
         } finally {
-            closeStreamQuietly(activeStream.getAndSet(null))
+            closeTrackedStream(activeStream.getAndSet(null))
         }
     }
 
@@ -303,6 +334,12 @@ internal class ProfileTransferCoordinator(
         }
     }
 
+    private fun closeTrackedStream(stream: InputStream?) {
+        if (stream == null) return
+        activeStreams.remove(stream)
+        closeStreamQuietly(stream)
+    }
+
     private fun closeStreamQuietlyAsync(stream: InputStream?) {
         if (stream == null) return
         Thread({ closeStreamQuietly(stream) }, "tf-profile-import-close").apply { isDaemon = true }.start()
@@ -314,6 +351,7 @@ internal class ProfileTransferCoordinator(
     }
 
     companion object {
+        private const val TAG = "ProfileTransferCoord"
         const val DEFAULT_OWN_PACKAGE = "io.github.evokelektrique.tunnelforge"
         const val PROFILE_MIME_TYPE = "application/vnd.tunnelforge.profile+json"
         const val DEFAULT_MAX_BYTES = 256 * 1024

@@ -44,6 +44,7 @@ internal object AppUpdateInstaller {
     private const val PENDING_INSTALL_TTL_MS = 10L * 60L * 1000L
     private const val UPDATE_NOTIFICATION_CHANNEL_ID = "tunnel_forge_updates"
     private const val UPDATE_NOTIFICATION_ID = 7601
+    private const val UPDATE_CONFIRM_NOTIFICATION_ID = 7602
     private const val DEBUG_TEST_FILE_NAME = "tunnel-forge-update-test.apk"
     private const val BUFFER_SIZE = 64 * 1024
     private const val CONNECT_TIMEOUT_MS = 15_000
@@ -69,7 +70,8 @@ internal object AppUpdateInstaller {
 
         fun cancel() {
             cancelled.set(true)
-            activeConnection.getAndSet(null)?.disconnect()
+            val conn = activeConnection.getAndSet(null) ?: return
+            Thread({ runCatching { conn.disconnect() } }, "tf-update-cancel").apply { isDaemon = true }.start()
         }
     }
 
@@ -330,8 +332,53 @@ internal object AppUpdateInstaller {
         return isPendingInstallFresh(requestedAtMs, System.currentTimeMillis())
     }
 
-    private fun postInstallSuccessNotification(context: Context) {
+    internal fun postPendingInstallNotification(
+        context: Context,
+        confirmIntent: Intent,
+    ) {
+        val pendingIntent =
+            PendingIntent.getActivity(
+                context,
+                UPDATE_CONFIRM_NOTIFICATION_ID,
+                Intent(confirmIntent).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
         val resContext = AppLocaleSupport.localizedContext(context)
+        postUpdateNotification(
+            resContext = resContext,
+            notificationId = UPDATE_CONFIRM_NOTIFICATION_ID,
+            title = resContext.getString(R.string.app_update_notification_ready_title),
+            body = resContext.getString(R.string.app_update_notification_ready_body),
+            pendingIntent = pendingIntent,
+        )
+    }
+
+    private fun postInstallSuccessNotification(context: Context) {
+        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
+        val pendingIntent =
+            PendingIntent.getActivity(
+                context,
+                UPDATE_NOTIFICATION_ID,
+                launchIntent,
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+            )
+        val resContext = AppLocaleSupport.localizedContext(context)
+        postUpdateNotification(
+            resContext = resContext,
+            notificationId = UPDATE_NOTIFICATION_ID,
+            title = resContext.getString(R.string.app_update_notification_installed_title),
+            body = resContext.getString(R.string.app_update_notification_installed_body),
+            pendingIntent = pendingIntent,
+        )
+    }
+
+    private fun postUpdateNotification(
+        resContext: Context,
+        notificationId: Int,
+        title: String,
+        body: String,
+        pendingIntent: PendingIntent,
+    ) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             ContextCompat.checkSelfPermission(resContext, Manifest.permission.POST_NOTIFICATIONS) !=
             PackageManager.PERMISSION_GRANTED
@@ -346,25 +393,17 @@ internal object AppUpdateInstaller {
                 NotificationManager.IMPORTANCE_DEFAULT,
             ),
         )
-        val launchIntent = context.packageManager.getLaunchIntentForPackage(context.packageName) ?: return
-        val pendingIntent =
-            PendingIntent.getActivity(
-                context,
-                UPDATE_NOTIFICATION_ID,
-                launchIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
         val notification =
             NotificationCompat.Builder(resContext, UPDATE_NOTIFICATION_CHANNEL_ID)
-                .setContentTitle(resContext.getString(R.string.app_update_notification_installed_title))
-                .setContentText(resContext.getString(R.string.app_update_notification_installed_body))
+                .setContentTitle(title)
+                .setContentText(body)
                 .setSmallIcon(R.drawable.ic_qs_tunnel)
                 .setContentIntent(pendingIntent)
                 .setAutoCancel(true)
                 .setCategory(NotificationCompat.CATEGORY_STATUS)
                 .build()
         try {
-            nm.notify(UPDATE_NOTIFICATION_ID, notification)
+            nm.notify(notificationId, notification)
         } catch (_: SecurityException) {
             // Permission may be revoked concurrently on Android 13+.
         }
@@ -570,6 +609,11 @@ internal object AppUpdateInstaller {
             conn.readTimeout = READ_TIMEOUT_MS
             conn.setRequestProperty("User-Agent", "TunnelForgeApp/1.0")
             handle.activeConnection.set(conn)
+            if (handle.cancelled.get()) {
+                handle.activeConnection.compareAndSet(conn, null)
+                runCatching { conn.disconnect() }
+                throw UpdateCancelledException()
+            }
 
             val status = conn.responseCode
             if (status in 200..299) {
@@ -595,6 +639,7 @@ internal object AppUpdateInstaller {
         val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return null
         if (!uri.scheme.equals("https", ignoreCase = true)) return null
         if (!uri.userInfo.isNullOrEmpty()) return null
+        if (uri.port != -1 && uri.port != 443) return null
         val host = uri.host?.lowercase(Locale.ROOT) ?: return null
         if (host !in ALLOWED_DOWNLOAD_HOSTS) return null
         return uri

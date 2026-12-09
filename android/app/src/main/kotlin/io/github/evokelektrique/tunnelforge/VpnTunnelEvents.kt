@@ -19,6 +19,8 @@ object VpnTunnelEvents {
     private var channel: MethodChannel? = null
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
+    internal var postToMainForTest: ((Runnable) -> Unit)? = null
+    internal var postDelayedToMainForTest: ((Runnable, Long) -> Unit)? = null
     private val pendingTerminal = PendingTerminalHolder()
     private val pendingLogEntries = ConcurrentLinkedQueue<Map<String, Any?>>()
     private val flushScheduled = AtomicBoolean(false)
@@ -52,17 +54,22 @@ object VpnTunnelEvents {
         flushPendingLogsFirst: Boolean = false,
     ) {
         val ch = recordDropIfDetached(method, payload) ?: return
-        mainHandler.post {
-            if (flushPendingLogsFirst && !pendingLogEntries.isEmpty()) {
-                flushEngineLogsOnMain(drainAll = true)
+        val task =
+            Runnable {
+                if (flushPendingLogsFirst && !pendingLogEntries.isEmpty()) {
+                    flushEngineLogsOnMain(drainAll = true)
+                }
+                deliverOnMain(ch, method, payload)
             }
-            deliverOnMain(ch, method, payload)
-        }
+        postToMainForTest?.invoke(task) ?: mainHandler.post(task)
     }
 
-    private fun recordDropIfDetached(method: String, payload: Map<String, Any?>): MethodChannel? {
-        val ch = channel
-        if (ch != null) return ch
+    private fun recordTerminalDrop(
+        reason: String,
+        method: String,
+        payload: Map<String, Any?>,
+        errDetail: String? = null,
+    ) {
         if (method == VpnContract.ON_TUNNEL_STATE) {
             pendingTerminal.recordIfTerminal(
                 payload[VpnContract.ARG_TUNNEL_STATE] as? String,
@@ -70,20 +77,36 @@ object VpnTunnelEvents {
                 System.currentTimeMillis(),
             )
         }
-        Log.w(TAG, sanitizeLogMessage("event_drop reason=no_channel method=$method"))
+        val msg =
+            if (errDetail != null) {
+                "event_drop reason=$reason method=$method err=$errDetail"
+            } else {
+                "event_drop reason=$reason method=$method"
+            }
+        runCatching { Log.w(TAG, sanitizeLogMessage(msg)) }
+    }
+
+    private fun recordDropIfDetached(method: String, payload: Map<String, Any?>): MethodChannel? {
+        val ch = channel
+        if (ch != null) return ch
+        recordTerminalDrop(reason = "no_channel", method = method, payload = payload)
         return null
     }
 
     @MainThread
     private fun deliverOnMain(ch: MethodChannel, method: String, payload: Map<String, Any?>) {
+        if (channel !== ch) {
+            recordTerminalDrop(reason = "detached_before_deliver", method = method, payload = payload)
+            return
+        }
         try {
             ch.invokeMethod(method, payload, noopResult)
         } catch (e: Exception) {
-            Log.w(
-                TAG,
-                sanitizeLogMessage(
-                    "event_drop reason=invoke_exception method=$method err=${e.javaClass.simpleName}:${e.message}",
-                ),
+            recordTerminalDrop(
+                reason = "invoke_exception",
+                method = method,
+                payload = payload,
+                errDetail = "${e.javaClass.simpleName}:${e.message}",
             )
         }
     }
@@ -100,7 +123,7 @@ object VpnTunnelEvents {
             Log.INFO,
             VpnContract.LOG_SOURCE_KOTLIN,
             TAG,
-            "tunnel_state state=$state stack=$tunnelIpStack attempt=${attemptId ?: ""} detail=${detail ?: ""}",
+            "tunnel_state state=$state stack=$tunnelIpStack attempt=${attemptId ?: ""}",
         )
         QuickSettingsTileController.requestUpdate()
         invokeOnMain(
@@ -142,8 +165,8 @@ object VpnTunnelEvents {
         source: String = VpnContract.LOG_SOURCE_KOTLIN,
     ) {
         val sanitizedMessage = sanitizeLogMessage(message)
-        DiagnosticLog.write(priority, source, tag, sanitizedMessage)
-        if (!shouldForwardEngineLog(priority)) return
+        DiagnosticLog.write(priority, source, tag, sanitizedMessage, alreadySanitized = true)
+        if (channel == null || !shouldForwardEngineLog(priority)) return
         pendingLogEntries.add(
             mapOf(
                 VpnContract.ARG_ENGINE_LOG_LEVEL to priority,
@@ -153,7 +176,8 @@ object VpnTunnelEvents {
             ),
         )
         if (flushScheduled.compareAndSet(false, true)) {
-            mainHandler.postDelayed(flushRunnable, LOG_BATCH_INTERVAL_MS)
+            postDelayedToMainForTest?.invoke(flushRunnable, LOG_BATCH_INTERVAL_MS)
+                ?: mainHandler.postDelayed(flushRunnable, LOG_BATCH_INTERVAL_MS)
         }
     }
 

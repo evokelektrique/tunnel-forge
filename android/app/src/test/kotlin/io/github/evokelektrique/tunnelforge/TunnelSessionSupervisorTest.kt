@@ -2,6 +2,7 @@ package io.github.evokelektrique.tunnelforge
 
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -239,6 +240,166 @@ class TunnelSessionSupervisorTest {
         assertFalse(supervisor.handleSystemTermination(revoked = false))
     }
 
+    @Test
+    fun `rapid stop then start detaches old worker before join and old finally does not kill new session`() {
+        val host = FakeHost()
+        val firstEntered = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val secondConnected = CountDownLatch(1)
+        val releaseSecond = CountDownLatch(1)
+        val events = CopyOnWriteArrayList<String>()
+        val attempts = AtomicInteger(0)
+
+        val dataplane =
+            object : TunnelDataplane {
+                override fun runAttempt(ctx: TunnelDataplaneAttemptContext): TunnelAttemptOutcome {
+                    val n = attempts.incrementAndGet()
+                    events.add("run-$n:${ctx.attemptId}")
+                    ctx.markConnected("ok #$n", "Office")
+                    if (n == 1) {
+                        firstEntered.countDown()
+                        releaseFirst.await(5, TimeUnit.SECONDS)
+                        return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP)
+                    }
+                    secondConnected.countDown()
+                    releaseSecond.await(5, TimeUnit.SECONDS)
+                    return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP)
+                }
+
+                override fun prepareShutdown(stopReason: String) {
+                    events.add("prepare:$stopReason")
+                }
+
+                override fun closeAfterWorkerExit(stopReason: String) {
+                    events.add("closeAfter:$stopReason")
+                }
+
+                override fun shutdownAll(stopReason: String) {
+                    events.add("shutdown:$stopReason")
+                }
+
+                override fun currentProxyExposure(config: TunnelLaunchConfig?, connected: Boolean): ProxyExposureInfo? = null
+                override fun connectedSnapshotDetail(config: TunnelLaunchConfig?): String = "Connected"
+            }
+
+        val executor = Executors.newSingleThreadExecutor()
+        val supervisor =
+            TunnelSessionSupervisor(
+                host = host,
+                nativePort = FakeNativePort { okNegotiation() },
+                dataplane = dataplane,
+                nativeSessions = NativeTunnelSessionCoordinator(stopNativeTunnel = {}, logger = { _, _ -> }),
+                workerJoinTimeoutMs = 40L,
+                stopExecutor = executor,
+                isMainThread = { true },
+            )
+
+        try {
+            supervisor.startSession(baseConfig(), attemptId = "a-1", threadName = "test-1")
+            assertTrue(firstEntered.await(2, TimeUnit.SECONDS))
+
+            // Stopping on simulated main thread returns immediately without blocking on worker.join().
+            assertTrue(supervisor.handleAppStop("a-1"))
+            assertFalse(supervisor.hasActiveSession())
+
+            // Starting a replacement while a-1 is still unwinding keeps a-2 alive even after a-1 finishes.
+            supervisor.startSession(baseConfig(), attemptId = "a-2", threadName = "test-2")
+            Thread.sleep(60)
+            releaseFirst.countDown()
+            assertTrue(secondConnected.await(2, TimeUnit.SECONDS))
+            assertTrue(supervisor.hasActiveSession())
+            assertTrue(supervisor.isConnected())
+            assertFalse(host.finalizedStopFlags.contains("a-1" to true))
+
+            releaseSecond.countDown()
+            assertTrue(supervisor.handleAppStop("a-2"))
+            executor.shutdown()
+            assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS))
+        } finally {
+            releaseFirst.countDown()
+            releaseSecond.countDown()
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun `pre-attempt permission revocation aborts without negotiation`() {
+        val host = FakeHost()
+        val negCalls = AtomicInteger(0)
+        val dataplane =
+            object : FakeDataplane() {
+                override fun onBeforeAttempt(config: TunnelLaunchConfig, hasEverConnected: Boolean, attemptId: String): TunnelAttemptOutcome =
+                    TunnelAttemptOutcome(
+                        TunnelAttemptOutcomeKind.FATAL_FAILURE,
+                        "VPN permission revoked",
+                        VpnAndroidFailure.map(VpnAndroidFailure.CODE_VPN_PERMISSION_REVOKED),
+                    )
+            }
+        val supervisor =
+            TunnelSessionSupervisor(
+                host = host,
+                nativePort =
+                    FakeNativePort {
+                        negCalls.incrementAndGet()
+                        okNegotiation()
+                    },
+                dataplane = dataplane,
+                nativeSessions = NativeTunnelSessionCoordinator(stopNativeTunnel = {}, logger = { _, _ -> }),
+            )
+
+        supervisor.runSupervisorLoopForTest("a-rev", baseConfig())
+        assertEquals(0, negCalls.get())
+        assertEquals(VpnContract.TUNNEL_FAILED, host.states.last().second)
+    }
+
+    @Test
+    fun `pending negotiated session is closed when validation fails or DNS resolution throws IOException`() {
+        val host = FakeHost()
+        val nativePort = FakeNativePort { okNegotiation(haveIpv4 = false, haveIpv6 = true, mtu = 1200) }
+        val supervisor =
+            TunnelSessionSupervisor(
+                host = host,
+                nativePort = nativePort,
+                dataplane = FakeDataplane(),
+                nativeSessions = NativeTunnelSessionCoordinator(stopNativeTunnel = {}, logger = { _, _ -> }),
+            )
+        supervisor.runSupervisorLoopForTest("a-mtu-close", baseConfig())
+        assertEquals(1, nativePort.pendingCloses.get())
+
+        // Unresolvable manual DNS (IPv6-only manual DoT with disableIpv6=true) throws IOException cleanly without OS DNS lag.
+        val unresolvableConfig =
+            baseConfig().copy(
+                dnsAutomatic = false,
+                disableIpv6 = true,
+                dnsServers = listOf(DnsServerConfig("2001:4860:4860::8888", DnsProtocol.dnsOverTls)),
+            )
+        val host2 = FakeHost()
+        val negCount = AtomicInteger(0)
+        val nativePort2 =
+            FakeNativePort {
+                negCount.incrementAndGet()
+                okNegotiation()
+            }
+        lateinit var supervisor2: TunnelSessionSupervisor
+        supervisor2 =
+            TunnelSessionSupervisor(
+                host = host2,
+                nativePort = nativePort2,
+                dataplane = FakeDataplane(),
+                nativeSessions = NativeTunnelSessionCoordinator(stopNativeTunnel = {}, logger = { _, _ -> }),
+            )
+        val thread = Thread { supervisor2.runSupervisorLoopForTest("a-dns-io", unresolvableConfig) }
+        thread.start()
+        val deadline = System.currentTimeMillis() + 3_000L
+        while (nativePort2.pendingCloses.get() < 1 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(10)
+        }
+        assertTrue(nativePort2.pendingCloses.get() >= 1)
+        supervisor2.handleAppStop("a-dns-io")
+        thread.join(2_000)
+        assertTrue(host2.states.any { it.second == VpnContract.TUNNEL_STOPPED })
+    }
+
     private class FakeNetworkPort(
         private val onTransition: (NetworkTransitionEvent) -> Unit,
     ) : TunnelNetworkPort {
@@ -263,6 +424,7 @@ class TunnelSessionSupervisorTest {
 
         val states = CopyOnWriteArrayList<Triple<String, String, String>>()
         val disconnectAlerts = CopyOnWriteArrayList<String>()
+        val finalizedStopFlags = CopyOnWriteArrayList<Pair<String, Boolean>>()
         private val networkRef = AtomicReference<FakeNetworkPort?>(null)
 
         fun emitNetworkTransition(event: NetworkTransitionEvent) {
@@ -292,12 +454,16 @@ class TunnelSessionSupervisorTest {
             disconnectAlerts.add(detail)
         }
 
-        override fun onSessionFinalized(attemptId: String, worker: Thread, shouldStopService: Boolean) {}
+        override fun onSessionFinalized(attemptId: String, worker: Thread, shouldStopService: Boolean) {
+            finalizedStopFlags.add(attemptId to shouldStopService)
+        }
     }
 
     private class FakeNativePort(
         private val negotiateFn: () -> NativeNegotiatedTunnel,
     ) : TunnelNativePort {
+        val pendingCloses = AtomicInteger(0)
+
         override fun negotiate(
             config: TunnelLaunchConfig,
             attemptId: String,
@@ -305,9 +471,13 @@ class TunnelSessionSupervisorTest {
         ): NativeNegotiatedTunnel = negotiateFn()
 
         override fun failure(exitCode: Int): Map<String, Any>? = null
+
+        override fun closePendingNegotiatedSession() {
+            pendingCloses.incrementAndGet()
+        }
     }
 
-    private class FakeDataplane(
+    private open class FakeDataplane(
         private val onRun: (TunnelDataplaneAttemptContext) -> TunnelAttemptOutcome = {
             TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP)
         },

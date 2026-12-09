@@ -1,12 +1,18 @@
 package io.github.evokelektrique.tunnelforge
 
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Log
+import java.io.IOException
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.Future
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -67,6 +73,7 @@ internal class ActiveNetworkMonitorPort(
 internal interface TunnelNativePort {
     fun negotiate(config: TunnelLaunchConfig, attemptId: String, network: TunnelNetworkPort): NativeNegotiatedTunnel
     fun failure(exitCode: Int): Map<String, Any>?
+    fun closePendingNegotiatedSession() {}
 }
 
 internal class VpnBridgeTunnelNativePort(
@@ -110,6 +117,10 @@ internal class VpnBridgeTunnelNativePort(
     }
 
     override fun failure(exitCode: Int): Map<String, Any>? = VpnBridge.failure(exitCode)
+
+    override fun closePendingNegotiatedSession() {
+        VpnBridge.nativeCloseNegotiatedSession()
+    }
 }
 
 internal data class TunnelDataplaneAttemptContext(
@@ -124,15 +135,20 @@ internal data class TunnelDataplaneAttemptContext(
     val networkInterruptEvent: () -> NetworkTransitionEvent?,
     val markConnected: (connectedDetail: String, notificationText: String) -> Unit,
     val updateConnectingDetail: (String) -> Unit,
+    val stopNativeOwner: (reason: String) -> Unit = {},
 )
 
 /**
  * Two-adapter dataplane seam separating Android VPN TUN mode from Local Proxy Only (gVisor) mode.
  */
 internal interface TunnelDataplane {
-    fun onBeforeAttempt(config: TunnelLaunchConfig, hasEverConnected: Boolean, attemptId: String) {}
+    fun onBeforeAttempt(config: TunnelLaunchConfig, hasEverConnected: Boolean, attemptId: String): TunnelAttemptOutcome? = null
     fun runAttempt(ctx: TunnelDataplaneAttemptContext): TunnelAttemptOutcome
     fun teardownAttempt(preserveKillSwitch: Boolean) {}
+    /** Non-blocking pre-join stop (wakes loops and closes proxy/DNS bridges without closing the TUN FD). */
+    fun prepareShutdown(stopReason: String) = shutdownAll(stopReason)
+    /** Post-join close invoked only after the native C worker thread has exited. */
+    fun closeAfterWorkerExit(stopReason: String) {}
     fun shutdownAll(stopReason: String)
     fun currentProxyExposure(config: TunnelLaunchConfig?, connected: Boolean): ProxyExposureInfo?
     fun connectedSnapshotDetail(config: TunnelLaunchConfig?): String
@@ -177,17 +193,32 @@ internal class TunnelSessionSupervisor(
     private val nativeSessions: NativeTunnelSessionCoordinator = NativeTunnelSessions.shared,
     private val elapsedRealtimeMs: () -> Long = { SystemClock.elapsedRealtime() },
     private val workerJoinTimeoutMs: Long = DEFAULT_WORKER_JOIN_TIMEOUT_MS,
+    private val stopExecutor: ExecutorService = defaultStopExecutor(),
+    private val isMainThread: () -> Boolean = ::isAndroidMainThread,
 ) {
     private val stateLock = Any()
     private val waitLock = ReentrantLock()
     private val waitSignal = waitLock.newCondition()
 
+    private class SessionHandle(
+        val attemptId: String,
+        val owner: NativeTunnelOwner,
+    ) {
+        val stopFlag = AtomicBoolean(false)
+        @Volatile
+        var worker: Thread? = null
+        @Volatile
+        var networkPort: TunnelNetworkPort? = null
+    }
+
+    private var activeSession: SessionHandle? = null
     private var activeWorker: Thread? = null
     private var activeAttemptId: String = ""
     private var activeConfig: TunnelLaunchConfig? = null
     private var lastSessionAttemptId: String = ""
     private var recordedDisconnectReason: String? = null
     private var taskRemovedDuringSession: Boolean = false
+    private var pendingCleanupFuture: Future<*>? = null
 
     @Volatile
     var activeNetworkPort: TunnelNetworkPort? = null
@@ -251,18 +282,18 @@ internal class TunnelSessionSupervisor(
         attemptId: String,
         threadName: String,
     ) {
-        val prevWorker: Thread?
-        val prevOwner: NativeTunnelOwner?
+        val prevSession: SessionHandle?
+        val prevCleanup: Future<*>?
+        val prevNetwork: TunnelNetworkPort?
+        val nextSession = SessionHandle(attemptId = attemptId, owner = nativeOwner(attemptId))
         synchronized(stateLock) {
-            prevWorker = activeWorker
-            prevOwner = activeAttemptId.takeIf { it.isNotEmpty() }?.let(::nativeOwner)
-        }
-        if (prevWorker != null || prevOwner != null) {
-            stopPreviousWorker(prevWorker, prevOwner, reason = "new tunnel start")
-        }
+            prevSession = activeSession
+            prevSession?.stopFlag?.set(true)
+            prevCleanup = pendingCleanupFuture
+            prevNetwork = activeNetworkPort
+            activeNetworkPort = null
 
-        host.cancelAllDisconnectAlerts()
-        synchronized(stateLock) {
+            host.cancelAllDisconnectAlerts()
             stopRequested = false
             networkInterruptEvent = null
             connectedEmitted = false
@@ -272,22 +303,29 @@ internal class TunnelSessionSupervisor(
             recordedDisconnectReason = null
             taskRemovedDuringSession = false
             terminalEmitted.set(false)
+            activeSession = nextSession
             activeAttemptId = attemptId
             if (attemptId.isNotEmpty()) {
                 lastSessionAttemptId = attemptId
             }
             activeConfig = config
-        }
-
-        val worker =
-            Thread(
-                { runSupervisorLoop(attemptId = attemptId, config = config) },
-                threadName,
-            )
-        synchronized(stateLock) {
+            val worker =
+                Thread(
+                    {
+                        runSupervisorLoop(
+                            session = nextSession,
+                            config = config,
+                            prevSession = prevSession,
+                            prevCleanup = prevCleanup,
+                            prevNetwork = prevNetwork,
+                        )
+                    },
+                    threadName,
+                )
+            nextSession.worker = worker
             activeWorker = worker
+            worker.start()
         }
-        worker.start()
     }
 
     /**
@@ -303,8 +341,8 @@ internal class TunnelSessionSupervisor(
             )
             return false
         }
-        val hadActive = shutdownActiveSession(reason = "stopped_by_app", recordReason = "stopped_by_app")
         host.cancelAllDisconnectAlerts()
+        val hadActive = shutdownActiveSession(reason = "stopped_by_app", recordReason = "stopped_by_app")
         if (hadActive) {
             emitTerminalOnce(activeId, VpnContract.TUNNEL_STOPPED, "Stopped by app")
         }
@@ -438,6 +476,7 @@ internal class TunnelSessionSupervisor(
         }
 
     internal fun runSupervisorLoopForTest(attemptId: String, config: TunnelLaunchConfig) {
+        val session = SessionHandle(attemptId = attemptId, owner = nativeOwner(attemptId))
         synchronized(stateLock) {
             stopRequested = false
             networkInterruptEvent = null
@@ -447,28 +486,42 @@ internal class TunnelSessionSupervisor(
             currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
             recordedDisconnectReason = null
             terminalEmitted.set(false)
+            activeSession = session
             activeAttemptId = attemptId
             activeConfig = config
-            activeWorker = Thread.currentThread()
+            session.worker = Thread.currentThread()
+            activeWorker = session.worker
         }
-        runSupervisorLoop(attemptId, config)
+        runSupervisorLoop(session = session, config = config, prevSession = null, prevCleanup = null, prevNetwork = null)
     }
 
-    private fun runSupervisorLoop(attemptId: String, config: TunnelLaunchConfig) {
+    private fun runSupervisorLoop(
+        session: SessionHandle,
+        config: TunnelLaunchConfig,
+        prevSession: SessionHandle?,
+        prevCleanup: Future<*>?,
+        prevNetwork: TunnelNetworkPort?,
+    ) {
+        val attemptId = session.attemptId
         val currentWorker = Thread.currentThread()
-        val owner = nativeOwner(attemptId)
+        val owner = session.owner
         val label = config.displayLabel
         val connectingDetail = host.connectingDetailTemplate(label)
         var nativeOwnerAcquired = false
         var network: TunnelNetworkPort? = null
 
-        currentTunnelState = VpnContract.TUNNEL_CONNECTING
-        currentTunnelDetail = connectingDetail
-        host.emitState(attemptId, VpnContract.TUNNEL_CONNECTING, connectingDetail)
-        host.emitEngineLog(Log.INFO, "${prefixAttempt(attemptId)}Starting tunnel session mode=${host.connectionMode}")
-
-        var hasEverConnected = false
+        val hasEverConnected = AtomicBoolean(false)
         try {
+            stopPreviousWorker(prevSession, prevCleanup, prevNetwork, reason = "new tunnel start")
+            if (session.stopFlag.get() || !isAttemptCurrent(attemptId)) {
+                return
+            }
+
+            currentTunnelState = VpnContract.TUNNEL_CONNECTING
+            currentTunnelDetail = connectingDetail
+            host.emitState(attemptId, VpnContract.TUNNEL_CONNECTING, connectingDetail)
+            host.emitEngineLog(Log.INFO, "${prefixAttempt(attemptId)}Starting tunnel session mode=${host.connectionMode}")
+
             nativeOwnerAcquired = nativeSessions.acquire(owner, reason = "${host.connectionMode} session start")
             if (!nativeOwnerAcquired) {
                 val detail = "Tunnel engine is still stopping; try again."
@@ -479,33 +532,44 @@ internal class TunnelSessionSupervisor(
 
             network =
                 host.createNetworkPort { event ->
-                    handleNetworkTransition(attemptId, owner, event)
+                    handleNetworkTransition(session, event)
                 }.also {
-                    activeNetworkPort = it
+                    session.networkPort = it
+                    synchronized(stateLock) {
+                        if (activeSession === session) {
+                            activeNetworkPort = it
+                        }
+                    }
                     it.start()
                 }
 
-            var reconnectAttempt = 0
+            val reconnectAttempt = AtomicInteger(0)
             var immediateSwitchReconnect = false
 
-            while (!stopRequested && isAttemptCurrent(attemptId)) {
+            while (!session.stopFlag.get() && !stopRequested && isAttemptCurrent(attemptId)) {
                 network.resetTunnelConnected()
                 connectedEmitted = false
 
                 if (!network.hasUsableNetwork()) {
-                    dataplane.onBeforeAttempt(config, hasEverConnected, attemptId)
+                    dataplane.onBeforeAttempt(config, hasEverConnected.get(), attemptId)?.let { preOutcome ->
+                        handleTerminalPreAttemptFailure(attemptId, label, hasEverConnected.get(), preOutcome)
+                        break
+                    }
                     currentTunnelState = VpnContract.TUNNEL_WAITING_FOR_NETWORK
                     currentTunnelDetail = "Waiting for network"
                     host.emitState(attemptId, VpnContract.TUNNEL_WAITING_FOR_NETWORK, currentTunnelDetail)
                     host.updateNotificationForState(VpnContract.TUNNEL_WAITING_FOR_NETWORK)
-                    waitForRecoveryCondition(attemptId, timeoutMs = null, waitForNetwork = true, network = network)
+                    waitForRecoveryCondition(session, timeoutMs = null, waitForNetwork = true, network = network)
                     immediateSwitchReconnect = true
-                    reconnectAttempt = 0
+                    reconnectAttempt.set(0)
                     continue
                 }
 
-                if (hasEverConnected) {
-                    dataplane.onBeforeAttempt(config, hasEverConnected = true, attemptId = attemptId)
+                if (hasEverConnected.get()) {
+                    dataplane.onBeforeAttempt(config, hasEverConnected = true, attemptId = attemptId)?.let { preOutcome ->
+                        handleTerminalPreAttemptFailure(attemptId, label, hasEverConnected = true, preOutcome)
+                        break
+                    }
                     currentTunnelState = VpnContract.TUNNEL_RECONNECTING
                     currentTunnelDetail = "Reconnecting..."
                     host.emitState(attemptId, VpnContract.TUNNEL_RECONNECTING, currentTunnelDetail)
@@ -514,19 +578,23 @@ internal class TunnelSessionSupervisor(
                         if (immediateSwitchReconnect) {
                             0L
                         } else {
-                            TunnelReconnectPolicy.backoffMsForAttempt(reconnectAttempt)
+                            TunnelReconnectPolicy.backoffMsForAttempt(reconnectAttempt.get())
                         }
                     immediateSwitchReconnect = false
                     if (delayMs > 0L) {
                         host.emitEngineLog(
                             Log.INFO,
-                            "${prefixAttempt(attemptId)}Reconnecting tunnel in ${delayMs}ms (attempt=${reconnectAttempt + 1})",
+                            "${prefixAttempt(attemptId)}Reconnecting tunnel in ${delayMs}ms (attempt=${reconnectAttempt.get() + 1})",
                         )
-                        waitForRecoveryCondition(attemptId, timeoutMs = delayMs, waitForNetwork = false, network = network)
+                        waitForRecoveryCondition(session, timeoutMs = delayMs, waitForNetwork = false, network = network)
                     }
-                    if (stopRequested || !isAttemptCurrent(attemptId)) break
+                    if (session.stopFlag.get() || stopRequested || !isAttemptCurrent(attemptId)) break
                     if (!network.hasUsableNetwork()) continue
                 } else {
+                    dataplane.onBeforeAttempt(config, hasEverConnected = false, attemptId = attemptId)?.let { preOutcome ->
+                        handleTerminalPreAttemptFailure(attemptId, label, hasEverConnected = false, preOutcome)
+                        break
+                    }
                     immediateSwitchReconnect = false
                     if (currentTunnelState != VpnContract.TUNNEL_CONNECTING) {
                         currentTunnelState = VpnContract.TUNNEL_CONNECTING
@@ -539,23 +607,26 @@ internal class TunnelSessionSupervisor(
                 networkInterruptEvent = null
                 val outcome =
                     executeSingleAttempt(
-                        attemptId = attemptId,
+                        session = session,
                         worker = currentWorker,
                         config = config,
-                        hasEverConnected = hasEverConnected,
+                        hasEverConnected = hasEverConnected.get(),
                         network = network,
                         onConnected = {
-                            hasEverConnected = true
-                            reconnectAttempt = 0
+                            hasEverConnected.set(true)
+                            reconnectAttempt.set(0)
                         },
                     )
                 val preserveKillSwitch =
-                    outcome.kind == TunnelAttemptOutcomeKind.RECOVERABLE_DISCONNECT && !stopRequested && isAttemptCurrent(attemptId)
+                    outcome.kind == TunnelAttemptOutcomeKind.RECOVERABLE_DISCONNECT &&
+                        !session.stopFlag.get() &&
+                        !stopRequested &&
+                        isAttemptCurrent(attemptId)
                 dataplane.teardownAttempt(preserveKillSwitch = preserveKillSwitch)
 
                 when (outcome.kind) {
                     TunnelAttemptOutcomeKind.CLEAN_STOP -> {
-                        if (!stopRequested && !hasRecordedDisconnectReason()) {
+                        if (!session.stopFlag.get() && !stopRequested && !hasRecordedDisconnectReason()) {
                             val failure = outcome.failure ?: VpnAndroidFailure.map(VpnAndroidFailure.CODE_UNEXPECTED_STOP)
                             val detail = outcome.detail.ifBlank { "Tunnel disconnected unexpectedly." }
                             host.postDisconnectAlert(
@@ -563,7 +634,7 @@ internal class TunnelSessionSupervisor(
                                 detail = detail,
                                 failure = failure,
                                 profileLabel = label,
-                                wasConnected = hasEverConnected,
+                                wasConnected = hasEverConnected.get(),
                                 userStopRequested = false,
                             )
                             emitTerminalOnce(attemptId, VpnContract.TUNNEL_FAILED, detail, failure)
@@ -577,7 +648,7 @@ internal class TunnelSessionSupervisor(
                             detail = outcome.detail,
                             failure = outcome.failure,
                             profileLabel = label,
-                            wasConnected = hasEverConnected,
+                            wasConnected = hasEverConnected.get(),
                             userStopRequested = false,
                         )
                         emitTerminalOnce(attemptId, VpnContract.TUNNEL_FAILED, outcome.detail, outcome.failure)
@@ -587,12 +658,12 @@ internal class TunnelSessionSupervisor(
                         immediateSwitchReconnect =
                             networkInterruptEvent == NetworkTransitionEvent.ACTIVE_NETWORK_SWITCHED
                         if (!immediateSwitchReconnect && network.hasUsableNetwork()) {
-                            reconnectAttempt++
+                            reconnectAttempt.incrementAndGet()
                         } else if (!network.hasUsableNetwork()) {
-                            reconnectAttempt = 0
+                            reconnectAttempt.set(0)
                         }
                         if (TunnelReconnectPolicy.shouldPostStalledReconnectAlert(
-                                onlineFailureCount = reconnectAttempt,
+                                onlineFailureCount = reconnectAttempt.get(),
                                 alreadyNotified = reconnectingAlertShown,
                             )
                         ) {
@@ -603,27 +674,37 @@ internal class TunnelSessionSupervisor(
                 }
             }
         } catch (t: Throwable) {
-            if (!stopRequested && isAttemptCurrent(attemptId)) {
+            if (!session.stopFlag.get() && !stopRequested && isAttemptCurrent(attemptId)) {
                 val detail = t.message ?: "Tunnel session failed"
                 host.emitEngineLog(Log.ERROR, "${prefixAttempt(attemptId)}Tunnel supervisor failed: $detail")
                 host.cancelReconnectAlert()
-                host.postDisconnectAlert(0, detail, null, label, wasConnected = hasEverConnected, userStopRequested = false)
+                host.postDisconnectAlert(0, detail, null, label, wasConnected = hasEverConnected.get(), userStopRequested = false)
                 emitTerminalOnce(attemptId, VpnContract.TUNNEL_FAILED, detail)
             }
         } finally {
             network?.stop()
-            if (activeNetworkPort === network) {
-                activeNetworkPort = null
+            val stillCurrent =
+                synchronized(stateLock) {
+                    if (activeNetworkPort === network) {
+                        activeNetworkPort = null
+                    }
+                    activeSession === session && activeWorker === currentWorker
+                }
+            if (stillCurrent || nativeOwnerAcquired) {
+                dataplane.prepareShutdown("supervisor finalizing")
+                dataplane.closeAfterWorkerExit("supervisor finalizing")
             }
-            dataplane.shutdownAll("supervisor finalizing")
-            sessionHasConnected = false
-            connectedEmitted = false
-            reconnectingAlertShown = false
-            currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+            if (stillCurrent) {
+                sessionHasConnected = false
+                connectedEmitted = false
+                reconnectingAlertShown = false
+                currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+            }
 
             var shouldStopService = false
             synchronized(stateLock) {
-                if (activeWorker === currentWorker) {
+                if (activeSession === session && activeWorker === currentWorker) {
+                    activeSession = null
                     activeWorker = null
                     if (activeAttemptId == attemptId) {
                         activeAttemptId = ""
@@ -639,14 +720,33 @@ internal class TunnelSessionSupervisor(
         }
     }
 
-    private fun executeSingleAttempt(
+    private fun handleTerminalPreAttemptFailure(
         attemptId: String,
+        label: String,
+        hasEverConnected: Boolean,
+        outcome: TunnelAttemptOutcome,
+    ) {
+        host.cancelReconnectAlert()
+        host.postDisconnectAlert(
+            exitCode = outcome.exitCode,
+            detail = outcome.detail,
+            failure = outcome.failure,
+            profileLabel = label,
+            wasConnected = hasEverConnected,
+            userStopRequested = false,
+        )
+        emitTerminalOnce(attemptId, VpnContract.TUNNEL_FAILED, outcome.detail, outcome.failure)
+    }
+
+    private fun executeSingleAttempt(
+        session: SessionHandle,
         worker: Thread,
         config: TunnelLaunchConfig,
         hasEverConnected: Boolean,
         network: TunnelNetworkPort,
         onConnected: () -> Unit,
     ): TunnelAttemptOutcome {
+        val attemptId = session.attemptId
         host.emitEngineLog(Log.DEBUG, "${prefixAttempt(attemptId)}active_network ${network.describeNetworkState()}")
         host.runServerDnsDiagnostics(attemptId, config.server)
 
@@ -654,7 +754,8 @@ internal class TunnelSessionSupervisor(
         val negResult = negotiatedRaw.exitCode
         host.emitEngineLog(Log.DEBUG, "${prefixAttempt(attemptId)}nativeNegotiate finished with exit code=$negResult")
 
-        if (stopRequested || !isAttemptCurrent(attemptId)) {
+        if (session.stopFlag.get() || stopRequested || !isAttemptCurrent(attemptId)) {
+            if (negResult == 0) nativePort.closePendingNegotiatedSession()
             return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP, "Stopped by app")
         }
         val negInterrupt = networkInterruptEvent
@@ -662,6 +763,7 @@ internal class TunnelSessionSupervisor(
             return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP, "Canceled before tunnel establishment")
         }
         if (negResult != 0 || negInterrupt != null) {
+            if (negResult == 0) nativePort.closePendingNegotiatedSession()
             val code = if (negResult != 0) negResult else VpnBridge.EXIT_NETWORK_LOST
             val failure = negotiatedRaw.failureMap(code) ?: nativePort.failure(code)
             val detail = tunnelExitDetail(code)
@@ -684,44 +786,62 @@ internal class TunnelSessionSupervisor(
         }
 
         val validated =
-            validateNegotiation(config, negotiatedRaw, attemptId)
-                ?: return TunnelAttemptOutcome(
-                    TunnelAttemptOutcomeKind.FATAL_FAILURE,
-                    detail =
-                        if (negotiatedRaw.haveIpv6 && !negotiatedRaw.haveIpv4) {
-                            tunnelExitDetail(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL)
-                        } else {
-                            "PPP negotiation did not provide IPv4 or IPv6."
-                        },
-                    exitCode = if (negotiatedRaw.haveIpv6 && !negotiatedRaw.haveIpv4) VpnBridge.EXIT_IPV6_MTU_TOO_SMALL else 0,
-                )
+            try {
+                validateNegotiation(config, negotiatedRaw, attemptId)
+            } catch (e: IOException) {
+                nativePort.closePendingNegotiatedSession()
+                val detail = e.message ?: "Could not resolve manual DNS server."
+                host.emitEngineLog(Log.WARN, "${prefixAttempt(attemptId)}Recoverable DNS resolution failure: $detail")
+                return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.RECOVERABLE_DISCONNECT, detail)
+            }
+                ?: run {
+                    nativePort.closePendingNegotiatedSession()
+                    return TunnelAttemptOutcome(
+                        TunnelAttemptOutcomeKind.FATAL_FAILURE,
+                        detail =
+                            if (negotiatedRaw.haveIpv6 && !negotiatedRaw.haveIpv4) {
+                                tunnelExitDetail(VpnBridge.EXIT_IPV6_MTU_TOO_SMALL)
+                            } else {
+                                "PPP negotiation did not provide IPv4 or IPv6."
+                            },
+                        exitCode = if (negotiatedRaw.haveIpv6 && !negotiatedRaw.haveIpv4) VpnBridge.EXIT_IPV6_MTU_TOO_SMALL else 0,
+                    )
+                }
 
         currentTunnelIpStack = validated.tunnelIpStack
-        return dataplane.runAttempt(
-            TunnelDataplaneAttemptContext(
-                attemptId = attemptId,
-                worker = worker,
-                config = config,
-                negotiated = validated,
-                hasEverConnected = hasEverConnected,
-                network = network,
-                isStopRequested = { stopRequested },
-                isAttemptCurrent = { isAttemptCurrent(attemptId) },
-                networkInterruptEvent = { networkInterruptEvent },
-                markConnected = { connectedDetail, notificationText ->
-                    if (markAttemptConnected(attemptId, connectedDetail, notificationText)) {
-                        onConnected()
-                    }
-                },
-                updateConnectingDetail = { detail ->
-                    if (!hasEverConnected) {
-                        currentTunnelState = VpnContract.TUNNEL_CONNECTING
-                        currentTunnelDetail = detail
-                        host.emitState(attemptId, VpnContract.TUNNEL_CONNECTING, detail)
-                    }
-                },
-            ),
-        )
+        return try {
+            dataplane.runAttempt(
+                TunnelDataplaneAttemptContext(
+                    attemptId = attemptId,
+                    worker = worker,
+                    config = config,
+                    negotiated = validated,
+                    hasEverConnected = hasEverConnected,
+                    network = network,
+                    isStopRequested = { session.stopFlag.get() || stopRequested },
+                    isAttemptCurrent = { isAttemptCurrent(attemptId) },
+                    networkInterruptEvent = { networkInterruptEvent },
+                    markConnected = { connectedDetail, notificationText ->
+                        if (markAttemptConnected(attemptId, connectedDetail, notificationText)) {
+                            onConnected()
+                        }
+                    },
+                    updateConnectingDetail = { detail ->
+                        if (!hasEverConnected) {
+                            currentTunnelState = VpnContract.TUNNEL_CONNECTING
+                            currentTunnelDetail = detail
+                            host.emitState(attemptId, VpnContract.TUNNEL_CONNECTING, detail)
+                        }
+                    },
+                    stopNativeOwner = { reason ->
+                        nativeSessions.stopOwner(session.owner, reason = reason)
+                    },
+                ),
+            )
+        } finally {
+            // Safe no-op once the loop ran; releases C sockets/XFRM/keys if runAttempt returned before starting the loop.
+            nativePort.closePendingNegotiatedSession()
+        }
     }
 
     private fun validateNegotiation(
@@ -783,11 +903,11 @@ internal class TunnelSessionSupervisor(
     }
 
     private fun handleNetworkTransition(
-        attemptId: String,
-        owner: NativeTunnelOwner,
+        session: SessionHandle,
         event: NetworkTransitionEvent,
     ) {
-        if (stopRequested || !isAttemptCurrent(attemptId)) return
+        val attemptId = session.attemptId
+        if (session.stopFlag.get() || stopRequested || !isAttemptCurrent(attemptId)) return
         when (event) {
             NetworkTransitionEvent.GAINED_USABLE_NETWORK -> {
                 host.emitEngineLog(Log.INFO, "${prefixAttempt(attemptId)}Physical network available; waking reconnect loop")
@@ -798,7 +918,7 @@ internal class TunnelSessionSupervisor(
             -> {
                 host.emitEngineLog(Log.INFO, "${prefixAttempt(attemptId)}Network transition=$event; interrupting active tunnel")
                 networkInterruptEvent = event
-                nativeSessions.stopOwner(owner, reason = "${host.connectionMode} network transition $event")
+                nativeSessions.stopOwner(session.owner, reason = "${host.connectionMode} network transition $event")
                 waitLock.withLock { waitSignal.signalAll() }
             }
             NetworkTransitionEvent.NONE -> Unit
@@ -806,14 +926,15 @@ internal class TunnelSessionSupervisor(
     }
 
     private fun waitForRecoveryCondition(
-        attemptId: String,
+        session: SessionHandle,
         timeoutMs: Long?,
         waitForNetwork: Boolean,
         network: TunnelNetworkPort,
     ) {
+        val attemptId = session.attemptId
         val deadlineMs = timeoutMs?.let { elapsedRealtimeMs() + it }
         waitLock.withLock {
-            while (!stopRequested && isAttemptCurrent(attemptId)) {
+            while (!session.stopFlag.get() && !stopRequested && isAttemptCurrent(attemptId)) {
                 if (waitForNetwork) {
                     if (network.hasUsableNetwork()) return
                     try {
@@ -837,54 +958,92 @@ internal class TunnelSessionSupervisor(
         }
     }
 
-    private fun shutdownActiveSession(reason: String, recordReason: String? = null): Boolean {
+    private fun shutdownActiveSession(
+        reason: String,
+        recordReason: String? = null,
+    ): Boolean {
+        val capturedSession: SessionHandle?
         val capturedWorker: Thread?
         val capturedAttemptId: String
+        val capturedNetwork: TunnelNetworkPort?
         val hadActive: Boolean
         synchronized(stateLock) {
-            hadActive = activeWorker != null || activeAttemptId.isNotEmpty()
-            capturedWorker = activeWorker
+            capturedSession = activeSession
+            capturedWorker = activeWorker ?: capturedSession?.worker
             capturedAttemptId = activeAttemptId
+            hadActive = capturedSession != null || capturedWorker != null || capturedAttemptId.isNotEmpty()
+            capturedSession?.stopFlag?.set(true)
             stopRequested = true
+            activeSession = null
+            activeWorker = null
             activeAttemptId = ""
             activeConfig = null
+            capturedNetwork = activeNetworkPort
+            activeNetworkPort = null
         }
         if (recordReason != null && capturedAttemptId.isNotEmpty()) {
             recordDisconnectReason(capturedAttemptId, recordReason, Log.INFO)
         }
-        activeNetworkPort?.stop()
-        activeNetworkPort = null
         waitLock.withLock { waitSignal.signalAll() }
-
-        val owner = capturedAttemptId.takeIf { it.isNotEmpty() }?.let(::nativeOwner)
-        nativeSessions.stopOwner(owner, reason = reason)
-        dataplane.shutdownAll(reason)
-        if (capturedWorker != null && capturedWorker !== Thread.currentThread()) {
-            capturedWorker.interrupt()
-            try {
-                capturedWorker.join(workerJoinTimeoutMs)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            }
-        }
-        synchronized(stateLock) {
-            if (activeWorker === capturedWorker) {
-                activeWorker = null
-            }
-        }
-        if (owner != null) {
-            nativeSessions.release(owner, reason = "$reason completed")
-        }
         connectedEmitted = false
         sessionHasConnected = false
         currentTunnelIpStack = VpnContract.IP_STACK_UNKNOWN
+
+        val owner = capturedSession?.owner ?: capturedAttemptId.takeIf { it.isNotEmpty() }?.let(::nativeOwner)
+        val cleanupTask =
+            Runnable {
+                capturedNetwork?.stop()
+                nativeSessions.stopOwner(owner, reason = reason)
+                dataplane.prepareShutdown(reason)
+                if (capturedWorker != null && capturedWorker !== Thread.currentThread()) {
+                    capturedWorker.interrupt()
+                    try {
+                        capturedWorker.join(workerJoinTimeoutMs)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                }
+                if (capturedWorker == null || !capturedWorker.isAlive) {
+                    dataplane.closeAfterWorkerExit(reason)
+                    if (owner != null) {
+                        nativeSessions.release(owner, reason = "$reason completed")
+                    }
+                }
+            }
+
+        if (isMainThread()) {
+            val future = stopExecutor.submit(cleanupTask)
+            synchronized(stateLock) {
+                pendingCleanupFuture = future
+            }
+        } else {
+            cleanupTask.run()
+        }
         return hadActive
     }
 
-    private fun stopPreviousWorker(worker: Thread?, owner: NativeTunnelOwner?, reason: String) {
-        stopRequested = true
+    private fun stopPreviousWorker(
+        prevSession: SessionHandle?,
+        prevCleanup: Future<*>?,
+        prevNetwork: TunnelNetworkPort?,
+        reason: String,
+    ) {
+        if (prevCleanup != null) {
+            try {
+                prevCleanup.get(workerJoinTimeoutMs + 1_000L, TimeUnit.MILLISECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            } catch (_: Exception) {
+            }
+        }
+        if (prevSession == null && prevNetwork == null) return
+        prevSession?.stopFlag?.set(true)
+        prevNetwork?.stop()
         waitLock.withLock { waitSignal.signalAll() }
+        val owner = prevSession?.owner
+        val worker = prevSession?.worker
         nativeSessions.stopOwner(owner, reason = reason)
+        dataplane.prepareShutdown(reason)
         if (worker != null && worker !== Thread.currentThread()) {
             worker.interrupt()
             try {
@@ -893,8 +1052,11 @@ internal class TunnelSessionSupervisor(
                 Thread.currentThread().interrupt()
             }
         }
-        if (owner != null) {
-            nativeSessions.release(owner, reason = "$reason completed")
+        if (worker == null || !worker.isAlive) {
+            dataplane.closeAfterWorkerExit(reason)
+            if (owner != null) {
+                nativeSessions.release(owner, reason = "$reason completed")
+            }
         }
     }
 
@@ -933,6 +1095,19 @@ internal class TunnelSessionSupervisor(
 
     companion object {
         private const val DEFAULT_WORKER_JOIN_TIMEOUT_MS = 5_000L
+
+        private fun defaultStopExecutor(): ExecutorService =
+            Executors.newSingleThreadExecutor { runnable ->
+                Thread(runnable, "tunnel-stop-lifecycle").apply { isDaemon = true }
+            }
+
+        private fun isAndroidMainThread(): Boolean =
+            try {
+                val main = Looper.getMainLooper()
+                main != null && Looper.myLooper() === main
+            } catch (_: RuntimeException) {
+                false
+            }
 
         internal fun prefixAttempt(attemptId: String): String =
             if (attemptId.isEmpty()) "" else "attempt=$attemptId "

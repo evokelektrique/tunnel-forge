@@ -46,6 +46,16 @@ class AppUpdateInstallerTest {
                 "https://user:pass@github.com/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
             ),
         )
+        assertTrue(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://github.com:443/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
+        assertFalse(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://github.com:8443/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
     }
 
     @Test

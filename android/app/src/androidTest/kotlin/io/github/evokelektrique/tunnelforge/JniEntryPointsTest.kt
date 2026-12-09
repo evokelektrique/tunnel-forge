@@ -46,7 +46,6 @@ class JniEntryPointsTest {
 
     @Test
     fun nativeBridgeMethodsAreRegisteredAndCallable() {
-        VpnBridge.nativeSetSocketProtectionEnabled(false)
         assertFalse(VpnBridge.nativeIsProxyPacketBridgeActive())
         assertNull(VpnBridge.nativeReadProxyInboundPacket(0))
         VpnBridge.nativeStopTunnel()
@@ -54,7 +53,7 @@ class JniEntryPointsTest {
 
     @Test
     fun nativeBridgeStartsAndStopsThePackagedGoStack() {
-        assertEquals(0, VpnBridge.nativeGvisorStart(intArrayOf(192, 0, 2, 1), 1500))
+        assertEquals(0, VpnBridge.nativeGvisorStart(intArrayOf(192, 0, 2, 1), true, null, 0, false, 1500))
         try {
             assertEquals(1, VpnBridge.nativeGvisorStats()[0])
             assertNull(VpnBridge.nativeGvisorReadOutbound(1500, 0))

@@ -12,7 +12,8 @@ import java.security.SecureRandom
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
-import javax.net.ssl.SSLParameters
+import java.util.concurrent.atomic.AtomicReference
+import javax.net.ssl.SSLSocket
 
 internal class TunneledDnsResolver(
     private val bridge: TunneledOutboundPacketSink,
@@ -62,52 +63,109 @@ internal class TunneledDnsResolver(
         if (queryOrder.isEmpty()) {
             throw IOException("No active tunnel address family available for DNS resolution.")
         }
+        val results =
+            if (queryOrder.size == 1) {
+                listOf(resolveFamily(queryHost, queryOrder.first()))
+            } else {
+                resolveFamiliesConcurrently(queryHost, queryOrder)
+            }
         val resolvedAll = mutableListOf<InetAddress>()
         val seenIps = linkedSetOf<String>()
         var lastError: IOException? = null
-        for (qType in queryOrder) {
-            var lastRetryableMessage: String? = null
-            for ((index, dnsServer) in dnsServers.withIndex()) {
-                when (val outcome = queryServer(queryHost, dnsServer, qType)) {
-                    is QueryOutcome.Success -> {
-                        for (addr in outcome.resolvedAddresses) {
-                            val key = (addr as? Inet6Address)?.address?.toRfc5952Ipv6Literal() ?: addr.hostAddress ?: continue
-                            if (seenIps.add(key)) {
-                                resolvedAll.add(addr)
-                            }
-                        }
-                        logger(
-                            Log.DEBUG,
-                            "proxy dns resolved host=$queryHost qtype=$qType count=${outcome.resolvedAddresses.size} first=${outcome.resolvedAddresses.first().hostAddress} server=${dnsServer.host}[${dnsServer.protocol.shortLabel}]=>${dnsServer.resolvedIp.ifEmpty { dnsServer.resolvedIpv4 }}",
-                        )
-                        break
-                    }
-                    is QueryOutcome.TerminalFailure -> {
-                        lastError = IOException(outcome.message)
-                        logger(
-                            Log.WARN,
-                            "proxy dns negative host=$queryHost qtype=$qType server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}",
-                        )
-                        break
-                    }
-                    is QueryOutcome.RetryableFailure -> {
-                        lastRetryableMessage = outcome.message
-                        val hasNext = index < dnsServers.lastIndex
-                        logger(
-                            Log.WARN,
-                            "proxy dns failover host=$queryHost qtype=$qType server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}${if (hasNext) " next=${dnsServers[index + 1].host}[${dnsServers[index + 1].protocol.shortLabel}]" else ""}",
-                        )
+        for (result in results) {
+            if (result.addresses.isNotEmpty()) {
+                for (addr in result.addresses) {
+                    val key = (addr as? Inet6Address)?.address?.toRfc5952Ipv6Literal() ?: addr.hostAddress ?: continue
+                    if (seenIps.add(key)) {
+                        resolvedAll.add(addr)
                     }
                 }
-            }
-            if (lastRetryableMessage != null && resolvedAll.isEmpty()) {
-                lastError = IOException(lastRetryableMessage)
+            } else if (result.error != null) {
+                lastError = result.error
             }
         }
         if (resolvedAll.isNotEmpty()) {
             return resolvedAll
         }
         throw lastError ?: IOException("Tunneled DNS lookup timed out for $queryHost.")
+    }
+
+    private data class FamilyQueryResult(
+        val addresses: List<InetAddress> = emptyList(),
+        val error: IOException? = null,
+    )
+
+    private fun resolveFamiliesConcurrently(
+        queryHost: String,
+        queryOrder: List<Int>,
+    ): List<FamilyQueryResult> {
+        val slots = Array(queryOrder.size) { AtomicReference<FamilyQueryResult?>(null) }
+        val allDone = CountDownLatch(queryOrder.size)
+        val firstSuccess = CountDownLatch(1)
+        val threads =
+            queryOrder.mapIndexed { index, qType ->
+                Thread(
+                    {
+                        val result = resolveFamily(queryHost, qType)
+                        slots[index].set(result)
+                        if (result.addresses.isNotEmpty()) {
+                            firstSuccess.countDown()
+                        }
+                        allDone.countDown()
+                    },
+                    "proxy-dns-q$qType",
+                ).apply {
+                    isDaemon = true
+                    start()
+                }
+            }
+        while (true) {
+            if (allDone.await(50, TimeUnit.MILLISECONDS)) break
+            if (firstSuccess.count == 0L) {
+                allDone.await(SECONDARY_FAMILY_GRACE_MS, TimeUnit.MILLISECONDS)
+                break
+            }
+            if (threads.none { it.isAlive }) break
+        }
+        return slots.map { it.get() ?: FamilyQueryResult() }
+    }
+
+    private fun resolveFamily(queryHost: String, qType: Int): FamilyQueryResult {
+        val addresses = mutableListOf<InetAddress>()
+        var lastError: IOException? = null
+        var lastRetryableMessage: String? = null
+        for ((index, dnsServer) in dnsServers.withIndex()) {
+            when (val outcome = queryServer(queryHost, dnsServer, qType)) {
+                is QueryOutcome.Success -> {
+                    addresses.addAll(outcome.resolvedAddresses)
+                    logger(
+                        Log.DEBUG,
+                        "proxy dns resolved host=$queryHost qtype=$qType count=${outcome.resolvedAddresses.size} first=${outcome.resolvedAddresses.first().hostAddress} server=${dnsServer.host}[${dnsServer.protocol.shortLabel}]=>${dnsServer.resolvedIp.ifEmpty { dnsServer.resolvedIpv4 }}",
+                    )
+                    break
+                }
+                is QueryOutcome.TerminalFailure -> {
+                    lastError = IOException(outcome.message)
+                    logger(
+                        Log.WARN,
+                        "proxy dns negative host=$queryHost qtype=$qType server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}",
+                    )
+                    break
+                }
+                is QueryOutcome.RetryableFailure -> {
+                    lastRetryableMessage = outcome.message
+                    val hasNext = index < dnsServers.lastIndex
+                    logger(
+                        Log.WARN,
+                        "proxy dns failover host=$queryHost qtype=$qType server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}${if (hasNext) " next=${dnsServers[index + 1].host}[${dnsServers[index + 1].protocol.shortLabel}]" else ""}",
+                    )
+                }
+            }
+        }
+        if (lastRetryableMessage != null && addresses.isEmpty()) {
+            lastError = IOException(lastRetryableMessage)
+        }
+        return FamilyQueryResult(addresses = addresses, error = lastError)
     }
 
     fun handleInboundPacket(ipv4: ParsedIpv4Packet, udp: ParsedUdpDatagram, packet: ByteArray): Boolean =
@@ -119,10 +177,10 @@ internal class TunneledDnsResolver(
     private fun handleInboundSource(sourceIp: String, udp: ParsedUdpDatagram, packet: ByteArray): Boolean {
         val query = pendingQueries[udp.destinationPort] ?: return false
         val canonicalSource = sourceIp.toIpLiteralOrNull() ?: sourceIp
-        if (canonicalSource != query.serverIp || udp.sourcePort != DNS_PORT) {
+        if (canonicalSource != query.serverIp || udp.sourcePort != query.expectedPort) {
             logger(
                 Log.DEBUG,
-                "proxy dns ignore source=$canonicalSource:${udp.sourcePort} expected=${query.serverIp}:$DNS_PORT sport=${query.sourcePort}",
+                "proxy dns ignore source=$canonicalSource:${udp.sourcePort} expected=${query.serverIp}:${query.expectedPort} sport=${query.sourcePort}",
             )
             return false
         }
@@ -184,22 +242,26 @@ internal class TunneledDnsResolver(
             val targetIp = rawTargetIp.toIpLiteralOrNull() ?: rawTargetIp
             val isV6 = targetIp.toIpv6LiteralOrNull() != null
             if ((isV6 && !hasIpv6) || (!isV6 && !hasIpv4)) continue
-            val sourcePort = allocateSourcePort()
             val txId = readUint16(payload, 0)
             val query =
                 PendingDnsQuery(
                     txId = txId,
-                    sourcePort = sourcePort,
                     host = host,
                     serverIp = targetIp,
+                    expectedPort = dnsServer.port,
                 )
+            val sourcePort = allocateAndRegisterQuery(query)
+            query.sourcePort = sourcePort
             logger(
                 Log.DEBUG,
-                "proxy dns start host=$host server=${dnsServer.host}[UDP] ip=$targetIp txid=$txId sport=$sourcePort",
+                "proxy dns start host=$host server=${dnsServer.host}[UDP] ip=$targetIp txid=$txId sport=$sourcePort dport=${dnsServer.port}",
             )
             val packet =
                 if (isV6) {
-                    val src6 = clientIpv6 ?: throw IOException("Tunnel IPv6 address missing for IPv6 UDP DNS.")
+                    val src6 = clientIpv6 ?: run {
+                        pendingQueries.remove(sourcePort, query)
+                        throw IOException("Tunnel IPv6 address missing for IPv6 UDP DNS.")
+                    }
                     UdpPacketBuilder.buildIpv6UdpPacket(
                         sourceIp = src6,
                         destinationIp = targetIp,
@@ -208,7 +270,10 @@ internal class TunneledDnsResolver(
                         payload = payload,
                     )
                 } else {
-                    val src4 = clientIpv4 ?: throw IOException("Tunnel IPv4 address missing for IPv4 UDP DNS.")
+                    val src4 = clientIpv4 ?: run {
+                        pendingQueries.remove(sourcePort, query)
+                        throw IOException("Tunnel IPv4 address missing for IPv4 UDP DNS.")
+                    }
                     UdpPacketBuilder.buildIpv4UdpPacket(
                         sourceIp = src4,
                         destinationIp = targetIp,
@@ -217,7 +282,6 @@ internal class TunneledDnsResolver(
                         payload = payload,
                     )
                 }
-            pendingQueries[sourcePort] = query
             try {
                 for (attempt in 0 until MAX_QUERY_ATTEMPTS) {
                     if (!bridge.queueOutboundPacket(packet)) {
@@ -246,28 +310,30 @@ internal class TunneledDnsResolver(
 
     @Throws(IOException::class)
     private fun exchangeTls(payload: ByteArray, dnsServer: ResolvedDnsServerConfig): ByteArray =
-        openTlsSocket(openTunneledSocket(dnsServer), dnsServer).use { sslSocket ->
-            val sslParameters: SSLParameters = sslSocket.sslParameters
-            sslParameters.endpointIdentificationAlgorithm = "HTTPS"
-            sslSocket.sslParameters = sslParameters
-            exchangeDnsOverStream(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload)
+        openTunneledSocket(dnsServer).use { plainSocket ->
+            openTlsSocket(plainSocket, dnsServer).use { sslSocket ->
+                exchangeDnsOverStream(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload)
+            }
         }
 
     @Throws(IOException::class)
     private fun exchangeHttps(payload: ByteArray, dnsServer: ResolvedDnsServerConfig): ByteArray =
-        openTlsSocket(openTunneledSocket(dnsServer), dnsServer).use { sslSocket ->
-            val sslParameters: SSLParameters = sslSocket.sslParameters
-            sslParameters.endpointIdentificationAlgorithm = "HTTPS"
-            sslSocket.sslParameters = sslParameters
-            exchangeDnsOverHttps(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload, dnsServer)
+        openTunneledSocket(dnsServer).use { plainSocket ->
+            openTlsSocket(plainSocket, dnsServer).use { sslSocket ->
+                exchangeDnsOverHttps(sslSocket.getInputStream(), sslSocket.getOutputStream(), payload, dnsServer)
+            }
         }
 
-    private fun allocateSourcePort(): Int {
+    private fun allocateAndRegisterQuery(query: PendingDnsQuery): Int {
         val span = MAX_SOURCE_PORT - INITIAL_SOURCE_PORT + 1
-        while (true) {
+        val maxAttempts = minOf(span, MAX_PORT_ALLOC_ATTEMPTS)
+        repeat(maxAttempts) {
             val candidate = INITIAL_SOURCE_PORT + secureRandom.nextInt(span)
-            if (!pendingQueries.containsKey(candidate)) return candidate
+            if (pendingQueries.putIfAbsent(candidate, query) == null) {
+                return candidate
+            }
         }
+        throw IOException("Exhausted ephemeral UDP source ports for tunneled DNS.")
     }
 
     @Throws(IOException::class)
@@ -319,6 +385,7 @@ internal class TunneledDnsResolver(
         val flags = readUint16(payload, 2)
         val isResponse = (flags and 0x8000) != 0
         if (!isResponse) return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
+        val isTruncated = (flags and 0x0200) != 0
         val rcode = flags and 0x000f
         if (rcode != 0) {
             return ParsedDnsResponse(
@@ -361,8 +428,13 @@ internal class TunneledDnsResolver(
             return ParsedDnsResponse(answerAddresses = answers)
         }
         return ParsedDnsResponse(
-            failureMessage = "No ${if (expectedType == TYPE_AAAA) "IPv6" else "IPv4"} DNS answer returned.",
-            terminalFailure = true,
+            failureMessage =
+                if (isTruncated) {
+                    "DNS response was truncated (TC=1)."
+                } else {
+                    "No ${if (expectedType == TYPE_AAAA) "IPv6" else "IPv4"} DNS answer returned."
+                },
+            terminalFailure = !isTruncated,
         )
     }
 
@@ -397,9 +469,10 @@ internal class TunneledDnsResolver(
 
     private data class PendingDnsQuery(
         val txId: Int,
-        val sourcePort: Int,
         val host: String,
         val serverIp: String,
+        val expectedPort: Int = DNS_PORT,
+        @Volatile var sourcePort: Int = 0,
     ) {
         private val responseLatch = CountDownLatch(1)
 
@@ -439,6 +512,8 @@ internal class TunneledDnsResolver(
         private const val DNS_PORT = 53
         private const val INITIAL_SOURCE_PORT = 32000
         private const val MAX_SOURCE_PORT = 65000
+        private const val MAX_PORT_ALLOC_ATTEMPTS = 512
+        private const val SECONDARY_FAMILY_GRACE_MS = 150L
         private const val RESPONSE_WAIT_MS = 2_000L
         private const val MAX_QUERY_ATTEMPTS = 2
         private const val DNS_HEADER_LEN = 12

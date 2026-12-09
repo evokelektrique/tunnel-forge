@@ -75,6 +75,28 @@ class GvisorDataplaneBridgeTest {
         assertFalse(bridge.queueOutboundPacket(gvisorOut))
     }
 
+    @Test
+    fun `dispatchDnsInbound routes IPv4 and IPv6 UDP DNS replies and ignores TCP`() {
+        val bridge = GvisorDataplaneBridge(backend = FakeGvisorBackend(activeAfterChecks = 1))
+        val query = byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 1, 'a'.code.toByte(), 0, 0, 1, 0, 1)
+        val resolver =
+            TunneledDnsResolver(
+                bridge = bridge,
+                clientIpv4 = "10.0.0.2",
+                clientIpv6 = "2001:db8::1",
+                dnsServers = listOf(ResolvedDnsServerConfig("1.1.1.1", DnsProtocol.dnsOverUdp, resolvedIpv4 = "1.1.1.1")),
+                openTunneledSocket = { java.net.Socket() },
+                logger = { _, _ -> },
+            )
+        val v4Udp = UdpPacketBuilder.buildIpv4UdpPacket("1.1.1.1", "10.0.0.2", 53, 32001, query)
+        val v6Udp = UdpPacketBuilder.buildIpv6UdpPacket("2606:4700:4700::1111", "2001:db8::1", 53, 32002, query)
+        val v4Tcp = byteArrayOf(0x45, 0x00, 0x00, 0x28, 0, 0, 0, 0, 64, 6, 0, 0, 1, 1, 1, 1, 10, 0, 0, 2)
+        // False because no pending query matches txId/port, yet parser accepts UDP and rejects TCP without throwing.
+        assertFalse(bridge.dispatchDnsInbound(resolver, v4Udp))
+        assertFalse(bridge.dispatchDnsInbound(resolver, v6Udp))
+        assertFalse(bridge.dispatchDnsInbound(resolver, v4Tcp))
+    }
+
     private class FakeGvisorBackend(
         private val activeAfterChecks: Int,
     ) : GvisorDataplaneBackend {

@@ -399,4 +399,69 @@ class ProfileTransferCoordinatorTest {
         assertEquals(1, delivered.size)
         assertEquals("Too many profile imports in progress", delivered.single()[ProfileTransferContract.ARG_MESSAGE])
     }
+
+    @Test
+    fun singleFileModeQueriesDisplayNameForOpaqueUri() {
+        val delivered = mutableListOf<Map<String, Any?>>()
+        val candidate = safeCandidate(uriString = "content://com.example.provider/item/42", lastPathSegment = "42")
+        val coordinator =
+            ProfileTransferCoordinator(
+                ownPackageName = ProfileTransferCoordinator.DEFAULT_OWN_PACKAGE,
+                streamPort = FakeStreamPort(
+                    displayNames = mapOf(candidate.uriString to "office.tfp"),
+                    streams = mapOf(candidate.uriString to { ByteArrayInputStream("""{"n":"ok"}""".toByteArray()) }),
+                ),
+                executor = Executor { it.run() },
+                scheduler = FakeScheduler(),
+                onDeliver = { delivered.add(it) },
+            )
+        coordinator.consumePendingTransfers()
+
+        coordinator.enqueueBatch(listOf(candidate), intentMime = ProfileTransferCoordinator.PROFILE_MIME_TYPE, singleFileMode = true)
+
+        assertEquals(1, delivered.size)
+        assertEquals(ProfileTransferContract.TYPE_TFP_JSON, delivered.single()[ProfileTransferContract.ARG_TYPE])
+        assertEquals("office.tfp", delivered.single()[ProfileTransferContract.ARG_SOURCE])
+    }
+
+    @Test
+    fun disposeClosesActiveInputStream() {
+        val streamClosed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val streamOpened = java.util.concurrent.CountDownLatch(1)
+        val allowFinish = java.util.concurrent.CountDownLatch(1)
+        val worker = java.util.concurrent.Executors.newSingleThreadExecutor()
+        val blockingStream =
+            object : InputStream() {
+                override fun read(): Int {
+                    allowFinish.await(5, java.util.concurrent.TimeUnit.SECONDS)
+                    return -1
+                }
+
+                override fun close() {
+                    streamClosed.set(true)
+                    allowFinish.countDown()
+                }
+            }
+        val candidate = safeCandidate()
+        val coordinator =
+            ProfileTransferCoordinator(
+                ownPackageName = ProfileTransferCoordinator.DEFAULT_OWN_PACKAGE,
+                streamPort = FakeStreamPort(streams = mapOf(candidate.uriString to {
+                    streamOpened.countDown()
+                    blockingStream
+                })),
+                executor = worker,
+                scheduler = FakeScheduler(),
+                onDeliver = {},
+            )
+        try {
+            coordinator.enqueueBatch(listOf(candidate), intentMime = null, singleFileMode = true)
+            assertTrue(streamOpened.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            coordinator.dispose()
+            assertTrue(allowFinish.await(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(streamClosed.get())
+        } finally {
+            worker.shutdownNow()
+        }
+    }
 }

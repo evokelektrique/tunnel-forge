@@ -5,7 +5,7 @@ import android.util.Log
 object AppLog {
     fun println(priority: Int, tag: String, message: String, throwable: Throwable? = null) {
         val rendered = renderForwardedMessage(message, throwable)
-        Log.println(priority, tag, rendered)
+        runCatching { Log.println(priority, tag, rendered) }
         VpnTunnelEvents.emitEngineLog(priority, tag, rendered)
     }
 
@@ -111,6 +111,8 @@ private val ipv4EndpointPattern =
     Regex("""^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$""")
 private val hostnameEndpointPattern =
     Regex("""^(?:[A-Za-z0-9-]+\.)+[A-Za-z0-9-]+(?::\d{1,5})?$""")
+private val bracketedPortPattern = Regex("""\]:(\d{1,5})$""")
+private val trailingPortPattern = Regex(""":(\d{1,5})$""")
 
 internal fun sanitizeLogMessage(input: String): String {
     var output = input
@@ -169,11 +171,12 @@ private fun locationPlaceholder(
     value: String,
 ): String? {
     if (isLocalIpv4Endpoint(value) || isLocalIpv6Endpoint(value)) return null
-    if (key.equals("expected", ignoreCase = true) && !looksLikeSensitiveEndpoint(value)) {
+    val normalizedKey = key.trim('"')
+    if (normalizedKey.equals("expected", ignoreCase = true) && !looksLikeSensitiveEndpoint(value)) {
         return null
     }
     val placeholder =
-        when (key.lowercase()) {
+        when (normalizedKey.lowercase()) {
             "uri", "url" -> "[REDACTED_URI]"
             "target" -> "[REDACTED_TARGET]"
             else -> "[REDACTED_HOST]"
@@ -196,13 +199,13 @@ private fun placeholderWithPort(
     if (placeholder == "[REDACTED_URI]") return placeholder
     val core = unwrapLogValue(rawValue)
     if (core.startsWith("[")) {
-        val match = Regex("""\]:(\d{1,5})$""").find(core) ?: return placeholder
+        val match = bracketedPortPattern.find(core) ?: return placeholder
         return "$placeholder:${match.groupValues[1]}"
     }
     if (core.indexOf(':') != core.lastIndexOf(':')) {
         return placeholder
     }
-    val match = Regex(""":(\d{1,5})$""").find(core) ?: return placeholder
+    val match = trailingPortPattern.find(core) ?: return placeholder
     return "$placeholder:${match.groupValues[1]}"
 }
 
@@ -275,7 +278,7 @@ private fun keyValuePattern(
         }
     val bareValuePattern = if (allowCommas) """(?:[^\s,;]|,(?=[^\s;]))+""" else """[^\s,;]+"""
     return Regex(
-        """\b($keyPattern)\b(\s*[:=]\s*)("[^"]*"|'[^']*'|\([^)]+\)|$bareValuePattern)""",
+        """("(?:$keyPattern)"|\b(?:$keyPattern)\b)(\s*[:=]\s*)("[^"]*"|'[^']*'|\([^)]+\)|$bareValuePattern)""",
         RegexOption.IGNORE_CASE,
     )
 }

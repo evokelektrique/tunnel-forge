@@ -137,7 +137,7 @@ class ProxyTunnelService : Service() {
                     }
 
                     override fun onSessionFinalized(attemptId: String, worker: Thread, shouldStopService: Boolean) {
-                        if (shouldStopService) {
+                        if (shouldStopService && !supervisor.hasActiveSession()) {
                             stopForegroundNotification()
                             stopSelf()
                         }
@@ -212,10 +212,15 @@ class ProxyTunnelService : Service() {
                     return START_NOT_STICKY
                 }
                 supervisor.startSession(config = config, attemptId = attemptId, threadName = "proxy-tunnel-supervisor")
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
-            else -> return START_NOT_STICKY
+            else -> {
+                if (!supervisor.hasActiveSession()) {
+                    stopSelf()
+                }
+                return START_NOT_STICKY
+            }
         }
     }
 
@@ -318,52 +323,63 @@ class ProxyTunnelService : Service() {
                 }
                 VpnTunnelEvents.emitEngineLog(Log.INFO, TAG, "${prefix}gVisor proxy dataplane ready")
 
-                val udpDnsServers =
+                val compatibleDnsServers =
                     effectiveDnsServers.filter { server ->
-                        server.protocol == DnsProtocol.dnsOverUdp &&
-                            server.ipCandidates.any { ip ->
-                                val isV6 = ip.toIpv6LiteralOrNull() != null
-                                (isV6 && negotiated.haveIpv6) || (!isV6 && negotiated.haveIpv4)
-                            }
+                        server.ipCandidates.any { ip ->
+                            val isV6 = ip.toIpv6LiteralOrNull() != null
+                            (isV6 && negotiated.haveIpv6) || (!isV6 && negotiated.haveIpv4)
+                        }
                     }
+                if (compatibleDnsServers.isEmpty()) {
+                    val detail =
+                        if (!ctx.config.dnsAutomatic) {
+                            "No compatible manual DNS server is available for tunnel stack ${negotiated.tunnelIpStack}."
+                        } else if (!negotiated.haveIpv4 && negotiated.haveIpv6) {
+                            "IPv6-only tunnel did not receive an IPv6 DNS server."
+                        } else {
+                            "PPP negotiation did not provide any compatible DNS servers."
+                        }
+                    VpnTunnelEvents.emitEngineLog(Log.ERROR, TAG, "${prefix}$detail")
+                    return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.FATAL_FAILURE, detail)
+                }
+
+                val openIdCounter = AtomicInteger(1)
                 val dnsResolver =
-                    if (udpDnsServers.isNotEmpty()) {
-                        TunneledDnsResolver(
-                            bridge = gvisorBridge,
-                            clientIpv4 = negotiated.clientIpv4String,
-                            dnsServers = udpDnsServers,
-                            openTunneledSocket = {
-                                throw java.io.IOException("Only DNS-over-UDP is supported in proxy-only gVisor resolver.")
-                            },
-                            logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
-                            clientIpv6 = negotiated.clientIpv6String,
-                            hasIpv4 = negotiated.haveIpv4,
-                            hasIpv6 = negotiated.haveIpv6,
-                        )
-                    } else {
-                        VpnTunnelEvents.emitEngineLog(
-                            Log.WARN,
-                            TAG,
-                            "${prefix}No family-compatible UDP DNS server available for stack=${negotiated.tunnelIpStack}; hostname targets will fail closed instead of using Android DNS",
-                        )
-                        null
-                    }
+                    TunneledDnsResolver(
+                        bridge = gvisorBridge,
+                        clientIpv4 = negotiated.clientIpv4String,
+                        dnsServers = compatibleDnsServers,
+                        openTunneledSocket = { dnsServer ->
+                            openGvisorTunneledSocket(
+                                server = dnsServer,
+                                backend = VpnBridgeGvisorTcpBackend,
+                                openIdCounter = openIdCounter,
+                                allowIpv4 = negotiated.haveIpv4,
+                                allowIpv6 = negotiated.haveIpv6,
+                            )
+                        },
+                        logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
+                        clientIpv6 = negotiated.clientIpv6String,
+                        hasIpv4 = negotiated.haveIpv4,
+                        hasIpv6 = negotiated.haveIpv6,
+                    )
 
                 gvisorBridge.startPumps(
                     isLoopAlive = { localLoop.isAlive },
                     isStopRequested = ctx.isStopRequested,
                     onInboundDnsPacket = { pkt ->
-                        dnsResolver != null && gvisorBridge.dispatchDnsInbound(dnsResolver, pkt)
+                        gvisorBridge.dispatchDnsInbound(dnsResolver, pkt)
                     },
                 )
 
                 val transport =
                     GvisorProxyTransport(
-                        tunneledCandidatesResolver = dnsResolver?.let { r -> { host, fam -> r.resolveCandidates(host, fam) } },
+                        tunneledCandidatesResolver = { host, fam -> dnsResolver.resolveCandidates(host, fam) },
                         requireTunneledDns = true,
                         logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
                         allowIpv4 = negotiated.haveIpv4,
                         allowIpv6 = negotiated.haveIpv6,
+                        nextSessionId = openIdCounter,
                     )
 
                 val requestedProxy =
@@ -443,7 +459,7 @@ class ProxyTunnelService : Service() {
                 if (bridge === gvisorBridge) {
                     bridge = null
                 }
-                VpnBridge.nativeStopTunnel()
+                ctx.stopNativeOwner("proxy dataplane finally")
                 try {
                     localLoop.join(LOOP_JOIN_TIMEOUT_MS)
                 } catch (_: InterruptedException) {
@@ -455,10 +471,13 @@ class ProxyTunnelService : Service() {
             }
         }
 
-        override fun shutdownAll(stopReason: String) {
+        override fun prepareShutdown(stopReason: String) {
             proxyHost.stop(supervisor.currentConfig()?.toProxyRuntimeConfig())
             bridge?.stop()
             bridge = null
+        }
+
+        override fun closeAfterWorkerExit(stopReason: String) {
             val capturedLoop = loopThread
             if (capturedLoop != null && capturedLoop !== Thread.currentThread() && capturedLoop.isAlive) {
                 try {
@@ -467,7 +486,14 @@ class ProxyTunnelService : Service() {
                     Thread.currentThread().interrupt()
                 }
             }
-            loopThread = null
+            if (loopThread === capturedLoop) {
+                loopThread = null
+            }
+        }
+
+        override fun shutdownAll(stopReason: String) {
+            prepareShutdown(stopReason)
+            closeAfterWorkerExit(stopReason)
         }
 
         override fun currentProxyExposure(config: TunnelLaunchConfig?, connected: Boolean): ProxyExposureInfo? =
@@ -506,10 +532,12 @@ class ProxyTunnelService : Service() {
     private fun updateForegroundNotification(text: String) {
         synchronized(notificationLock) {
             if (!foregroundNotificationActive) return
+            val notification = buildNotification(text)
             val nm = getSystemService(NOTIFICATION_SERVICE) as? NotificationManager ?: return
             try {
-                nm.notify(NOTIFICATION_ID, buildNotification(text))
+                nm.notify(NOTIFICATION_ID, notification)
             } catch (_: SecurityException) {
+                runCatching { startForegroundWithType(notification) }
             }
         }
     }
@@ -533,12 +561,14 @@ class ProxyTunnelService : Service() {
         createChannelIfNeeded()
         val launchIntent = packageManager.getLaunchIntentForPackage(packageName)
         val pending =
-            PendingIntent.getActivity(
-                this,
-                0,
-                launchIntent,
-                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
-            )
+            launchIntent?.let {
+                PendingIntent.getActivity(
+                    this,
+                    0,
+                    it,
+                    PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+                )
+            }
         val stopIntent =
             Intent(this, ProxyTunnelService::class.java).apply {
                 action = ACTION_STOP

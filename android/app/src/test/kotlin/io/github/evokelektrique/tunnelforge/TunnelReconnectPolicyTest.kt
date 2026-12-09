@@ -172,6 +172,23 @@ class TunnelReconnectPolicyTest {
     }
 
     @Test
+    fun keepsPreferredHandleOnEqualTierNetwork() {
+        val tracker = PhysicalNetworkTracker()
+        assertEquals(
+            NetworkTransitionEvent.GAINED_USABLE_NETWORK,
+            tracker.onNetworkAvailable(handle = 10L, tier = TransportTier.WIFI),
+        )
+        tracker.markConnected()
+        assertEquals(10L, tracker.preferredHandle())
+
+        assertEquals(
+            NetworkTransitionEvent.NONE,
+            tracker.onNetworkAvailable(handle = 11L, tier = TransportTier.WIFI),
+        )
+        assertEquals(10L, tracker.preferredHandle())
+    }
+
+    @Test
     fun disconnectNotificationFormatsSpecificReasonsAndAlertGates() {
         assertTrue(
             TunnelDisconnectNotification.isPeerTeardownFailure(

@@ -112,14 +112,16 @@ class NettyProxyServerRuntime(
     }
 
     override fun stop() {
-        if (!running.getAndSet(false)) return
-        info("netty proxy runtime stop ${runtimeDiagnostics()}")
-        for (channel in serverChannels.toList()) {
-            channel.close().awaitUninterruptibly(1000)
-        }
-        serverChannels.clear()
-        for (channel in clientChannels.toList()) {
-            channel.close()
+        val wasRunning = running.getAndSet(false)
+        if (wasRunning) {
+            info("netty proxy runtime stop ${runtimeDiagnostics()}")
+            for (channel in serverChannels) {
+                channel.close().awaitUninterruptibly(1000)
+            }
+            serverChannels.clear()
+            for (channel in clientChannels) {
+                channel.close()
+            }
         }
         blockingExecutor.shutdownNow()
         bossGroup.shutdownGracefully(0, 1, TimeUnit.SECONDS)
@@ -145,6 +147,7 @@ class NettyProxyServerRuntime(
                 .group(bossGroup, workerGroup)
                 .channelFactory(serverChannelFactory)
                 .option(ChannelOption.SO_BACKLOG, LISTENER_BACKLOG)
+                .option(ChannelOption.SO_REUSEADDR, true)
                 .childOption(ChannelOption.SO_KEEPALIVE, true)
                 .childHandler(initializer())
                 .bind(InetSocketAddress(InetAddress.getByName(bindHost), port))
@@ -712,7 +715,9 @@ class NettyProxyServerRuntime(
         }
 
         override fun channelRead0(ctx: ChannelHandlerContext, msg: ByteBuf) {
-            val bytes = ByteArray(msg.readableBytes())
+            val readable = msg.readableBytes()
+            if (readable <= 0) return
+            val bytes = ByteArray(readable)
             msg.readBytes(bytes)
             ctx.channel().config().isAutoRead = false
             enqueueOutbound(ctx, listOf(bytes))
@@ -777,6 +782,11 @@ class NettyProxyServerRuntime(
                 close(ctx)
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
+                close(ctx)
+            } catch (t: Throwable) {
+                if (!closed.get()) {
+                    warn("netty drainOutbound error sid=${session.descriptor.sessionId} err=${t.message ?: t.javaClass.simpleName}")
+                }
                 close(ctx)
             }
         }
