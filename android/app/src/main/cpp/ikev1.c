@@ -3808,6 +3808,7 @@ static int ike_neg_send_qm1(ike_neg_state_t *s) {
 /** Filter Informational notifies arriving before QM2 and return the validated QM2 packet length. */
 static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
   for (int qm_info_skips = 0;;) {
+    /* Cookies and declared length must match before any payload is trusted. */
     if (inlen < 28 || util_read_be32(s->in + 24) != (uint32_t)inlen || memcmp(s->in, s->ike->icookie, 8u) != 0 ||
         memcmp(s->in + 8, s->ike->rcookie, 8u) != 0) {
       return -1;
@@ -3820,6 +3821,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
       inlen = ike_recv_only(s->fd, s->root, s->in, IKE_MAX_MSG_BYTES, 2500, s->prefix);
       continue;
     }
+    /* Anything other than an encrypted Informational is the QM2 candidate. */
     if (s->in[18] != IKE_EXCH_INFO || (s->in[19] & IKE_FLAG_ENC) == 0)
       return inlen;
 
@@ -3848,6 +3850,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
           return -1;
         }
       }
+      /* The plaintext must start with a HASH payload of the expected size. */
       size_t hash_pl_len = 4u + s->hlen;
       if (info_plain_len < hash_pl_len || s->in[16] != IKE_PT_HASH || util_read_be16(info_plain + 2) != hash_pl_len)
         return -1;
@@ -3863,6 +3866,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
         np_check = info_plain[payload_end];
         payload_end += pl;
       }
+      /* HASH(1) = prf(SKEYID_a, msgid | payloads following the HASH payload). */
       util_write_be32(hash_input, info_mid);
       memcpy(hash_input + 4, info_plain + hash_pl_len, payload_end - hash_pl_len);
       if (ike_prf(s->p1_sha256, s->skeyid_a, s->hlen, hash_input, 4u + payload_end - hash_pl_len, expected_hash) != 0 ||
@@ -3897,6 +3901,7 @@ static int ike_neg_recv_qm2(ike_neg_state_t *s, int inlen) {
           break;
       }
     }
+    /* Benign status notices: keep waiting (bounded) for the real QM2 instead of failing. */
     if (!info_fatal && info_status && qm_info_skips < 4) {
       qm_info_skips++;
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,

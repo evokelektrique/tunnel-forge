@@ -2709,10 +2709,12 @@ static int ppp_unwrap_mppe_or_comp(ppp_transport_t *transport, ppp_session_t *pp
   return -1;
 }
 
+/** Autoconfig receive hook: return the next inbound IPv6 PPP frame, 0 on idle, or -1 on stop/error. */
 static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_ms) {
   ppp_v6_autoconfig_ctx_t *ac = (ppp_v6_autoconfig_ctx_t *)ctx;
   ppp_comp_state_t *rx_comp = ppp_session_rx_comp(ac->ppp);
   if (ac->ppp != NULL && !ac->ppp->mppe.enabled && rx_comp != NULL && rx_comp->enabled) {
+    /* Serve frames the compressor already released out of order before reading the wire. */
     uint8_t dec_buf[4200];
     size_t dec_len = 0u;
     int prc;
@@ -2738,6 +2740,7 @@ static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_
     return -1;
   if (n < 0) {
     if (ac->ppp != NULL && ac->ppp->mp.rx_enabled) {
+      /* Receive timed out: flush expired MP fragments so a lost fragment cannot stall reassembly. */
       uint8_t reassembled[4200];
       size_t reasm_len = 0u;
       int rrc =
@@ -2782,6 +2785,7 @@ static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_
     (void)ppp_flush_pending_mp_over_transport(ac->transport, ac->ppp, (int64_t)ppp_now_ms(), NULL);
     return 0; /* Poll timeout or idle -> let autoconfig resend timers run. */
   }
+  /* Strip the HDLC address/control bytes, then dispatch on the PPP protocol field. */
   const uint8_t *p = raw;
   size_t plen = (size_t)n;
   ppp_strip(raw, (size_t)n, &p, &plen);
@@ -2793,6 +2797,7 @@ static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_
     ppp_handle_ccp_reset_frame(ac->transport, ac->ppp, p + proto_len, plen - proto_len);
     return 0;
   }
+  /* Encrypted or compressed data: unwrap it, then accept only an inner IPv6 packet. */
   uint8_t dec_buf[4200];
   if (proto == PROTO_MPPE_DATA && ac->ppp != NULL &&
       (ac->ppp->mppe.enabled || ac->ppp->ccp_rx_algo != PPP_COMP_ALGO_NONE)) {
@@ -4026,7 +4031,7 @@ static int ppp_dispatch_ppp_frame_internal(ppp_transport_t *transport, ppp_sessi
       return -1;
     }
     if (len >= 4 && p[0] == 5u) {
-      int include_ac = (log_frame_len >= 2u && log_b0 == 0xffu && log_b1 == 0x03u) ? 1 : 0;
+      int include_ac = (log_b0 == 0xffu && log_b1 == 0x03u) ? 1 : 0;
       if (transport != NULL)
         ppp_send_lcp_terminate_ack(transport, ppp, p[1], include_ac);
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp dispatch: peer sent LCP Terminate-Request id=%u",

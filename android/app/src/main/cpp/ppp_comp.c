@@ -1438,8 +1438,6 @@ int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, siz
       plain++;
       plain_len--;
     }
-    if (plain_len == 0u)
-      return 0;
     uint32_t oldcode = plain[0];
     b->rx_have_old = 1;
     b->rx_finchar = plain[0];

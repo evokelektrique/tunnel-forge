@@ -165,7 +165,7 @@ internal object LinkPropertiesSnapshotBuilder {
                 ?: if (!hasV4Addr &&
                     !hasDefaultV4 &&
                     baseIface != null &&
-                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
                     lp.nat64Prefix != null
                 ) {
                     "v4-$baseIface"
