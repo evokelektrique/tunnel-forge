@@ -1,7 +1,5 @@
 package io.github.evokelektrique.tunnelforge
 
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 
 data class ParsedIpv4Packet(
@@ -402,10 +400,10 @@ internal fun String.toIpv6LiteralOrNull(): String? {
 internal fun String.toIpAddressOrNull(): InetAddress? {
     toIpv4LiteralOrNull()?.let { v4 ->
         val octets = v4.split('.').map { it.toInt().toByte() }.toByteArray()
-        return InetAddress.getByAddress(octets) as Inet4Address
+        return InetAddress.getByAddress(octets)
     }
     toIpv6BytesOrNull()?.let { bytes ->
-        return InetAddress.getByAddress(bytes) as Inet6Address
+        return InetAddress.getByAddress(bytes)
     }
     return null
 }

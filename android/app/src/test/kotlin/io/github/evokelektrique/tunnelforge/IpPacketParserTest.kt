@@ -197,5 +197,6 @@ class IpPacketParserTest {
         assertNull("-0.1.1.1".toIpv4LiteralOrNull())
         assertNull("01.1.1.1".toIpv4LiteralOrNull())
         assertNull("0001.1.1.1".toIpv4LiteralOrNull())
+        assertEquals("127.0.0.1", "::ffff:127.0.0.1".toIpAddressOrNull()?.hostAddress)
     }
 }
