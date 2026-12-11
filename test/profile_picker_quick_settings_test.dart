@@ -61,6 +61,18 @@ void main() {
     return ProfileStore(prefsOverride: prefs, secretsOverride: secrets);
   }
 
+  FakeAppInfoBridge createAppInfoBridge() {
+    return FakeAppInfoBridge(
+      versionInfo: const AppVersionInfo(
+        displayVersion: '0.8.0+213',
+        semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
+      ),
+      batteryStatus: const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.unsupported,
+      ),
+    );
+  }
+
   Future<void> pumpStartup(WidgetTester tester) async {
     await tester.pump();
     for (var i = 0; i < 20; i++) {
@@ -114,12 +126,7 @@ void main() {
         TunnelForgeApp(
           profileStore: store,
           networkProbe: FakeNetworkProbe(),
-          appInfoBridge: FakeAppInfoBridge(
-            versionInfo: const AppVersionInfo(
-              displayVersion: '0.8.0+213',
-              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-            ),
-          ),
+          appInfoBridge: createAppInfoBridge(),
           appUpdateService: FakeAppUpdateService(
             latestRelease: AppReleaseInfo(
               version: const SemanticVersion(major: 0, minor: 8, patch: 0),
@@ -221,12 +228,7 @@ void main() {
         TunnelForgeApp(
           profileStore: store,
           networkProbe: FakeNetworkProbe(),
-          appInfoBridge: FakeAppInfoBridge(
-            versionInfo: const AppVersionInfo(
-              displayVersion: '0.8.0+213',
-              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-            ),
-          ),
+          appInfoBridge: createAppInfoBridge(),
           appUpdateService: FakeAppUpdateService(
             latestRelease: AppReleaseInfo(
               version: const SemanticVersion(major: 0, minor: 8, patch: 0),
@@ -264,12 +266,7 @@ void main() {
         TunnelForgeApp(
           profileStore: store,
           networkProbe: FakeNetworkProbe(),
-          appInfoBridge: FakeAppInfoBridge(
-            versionInfo: const AppVersionInfo(
-              displayVersion: '0.8.0+213',
-              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-            ),
-          ),
+          appInfoBridge: createAppInfoBridge(),
           appUpdateService: FakeAppUpdateService(
             latestRelease: AppReleaseInfo(
               version: const SemanticVersion(major: 0, minor: 8, patch: 0),
@@ -354,12 +351,7 @@ void main() {
         TunnelForgeApp(
           profileStore: store,
           networkProbe: FakeNetworkProbe(),
-          appInfoBridge: FakeAppInfoBridge(
-            versionInfo: const AppVersionInfo(
-              displayVersion: '0.8.0+213',
-              semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-            ),
-          ),
+          appInfoBridge: createAppInfoBridge(),
           appUpdateService: FakeAppUpdateService(
             latestRelease: AppReleaseInfo(
               version: const SemanticVersion(major: 0, minor: 8, patch: 0),
@@ -446,12 +438,7 @@ void main() {
       TunnelForgeApp(
         profileStore: store,
         networkProbe: FakeNetworkProbe(),
-        appInfoBridge: FakeAppInfoBridge(
-          versionInfo: const AppVersionInfo(
-            displayVersion: '0.8.0+213',
-            semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-          ),
-        ),
+        appInfoBridge: createAppInfoBridge(),
         appUpdateService: FakeAppUpdateService(
           latestRelease: AppReleaseInfo(
             version: const SemanticVersion(major: 0, minor: 8, patch: 0),
