@@ -1,0 +1,51 @@
+TunnelForge 2.0.0
+
+Major changes
+
+- Redesigned the app with Material 3 Expressive. Settings and the profile editor now use swipeable tabs, with a new navigation bar, rounded inputs, grouped pickers, bottom sheets for appearance and language, a centered connect button, and tap or swipe to dismiss toasts. (abacad6, 6980f01, 8ab8207, 60fea98, f589a6d, 24af304, f5afba4, 9cb7515, 4ccfee2, 34e443c, 42767ec)
+- Added L2TPv3 profiles over UDP, plus an experimental raw IP 115 mode for rooted devices. Imported IP 115 profiles on unrooted devices fall back to UDP 1701. (4dce787, 84af8e1)
+- Added dual-stack IPv6 support, including IPv6 inside the tunnel, DNS from router advertisements and DHCPv6, and IPv6 proxy and routing. (85fbc11)
+- Added IKEv1 X.509 certificate authentication for L2TP and L2TPv3, alongside pre-shared keys. Certificates travel with .tfp profile files. (48dc7f3)
+- Added an in-app updater with a download, SHA-256 check, and system installer, plus an optional auto-check at launch. F-Droid builds leave the updater out. (da08b41, 295c346)
+- Added PPP settings per profile: authentication method (Auto, MS-CHAPv2, CHAP, PAP), MPPE mode for PPTP, LCP extensions, software compression, and multilink. You can leave MTU empty and let the server negotiate it. (fa206aa, f59f092, faf5e8f)
+- Lowered the minimum Android version to Android 9 and added an armeabi-v7a APK for older 32-bit devices. (f293ba9)
+
+New options
+
+- Added "Allow direct connection to LAN devices" for VPN mode, so local network traffic skips the tunnel. The LAN proxy toggle is now "Allow proxy connections from LAN". (0555071)
+- Added an optional IPv4 and IPv6 address check after connecting. Tap it to re-check, or hold it to copy the addresses. (6bb15a1)
+- Made the connectivity check optional and committed its URL and timeout edits when you leave the field. (efbab49)
+- Showed the local and LAN proxy addresses together when LAN sharing is on. (5efd03f)
+- Added L2TP/IPsec through the Linux kernel on rooted devices, with a silent fallback to the built-in VPN stack on unrooted devices. You can force the built-in stack per profile. (f3b37a0)
+- Added import of several .tfp files at once. Holding a profile now selects it faster. (967a8e0)
+- Added hints for DNS 1 and DNS 2 and grouped the DNS fields in the profile editor. (e6363d2, b46a13c)
+- Improved accessibility: TalkBack labels, larger touch targets, high-contrast themes, 200% font scaling, and reduced-motion support. (505ff3c)
+
+VPN and proxy fixes
+
+- Fixed L2TP connections to Windows Server RRAS behind NAT, including servers that confirm Quick Mode with the Commit bit, and fixed standalone MPPC compression with RRAS. (54bf979, issue #38, PR #39)
+- Fixed IPsec negotiation failing on some Wi-Fi networks while mobile data worked. IKE sockets now use the active physical network. (2ab3077, issue #33, PR #35)
+- Fixed tunnels dropping when the network reports an oversized ESP packet. (2330c7b)
+- Fixed MPPE stateless encryption that made some PPTP servers reply with Protocol-Reject. (1b96a5b)
+- Fixed multilink negotiation, IPCP and CCP over multilink, and Deflate compression with some servers. Removed BSD-Compress. (1856a41, 4d1df5f, 79b989e, 9b2df93, df3bf78)
+- Fixed teardown, handshake, and retry problems across PPP, L2TP, and IKEv1. The first connectivity check after connecting is more reliable. (15ed187, 06e2e70)
+- Fixed the proxy: port 1723 is reserved for PPTP, proxy authentication works without LAN sharing, SOCKS5 data is kept during setup, and PPTP traffic stays on the physical network when another VPN is active. (24fc406, 86daf97, 63c4b4f, f449e90, 7c94400)
+- Fixed HTTPS connectivity checks through the local proxy. (78b953b)
+- Reconnected the active tunnel when you edit its profile or a subscription updates it, and disconnected it when you delete the profile. (f059654)
+- Showed validation errors as normal toasts instead of "APP UNKNOWN". (39d222d)
+- Asked for battery optimization exemption before connecting instead of during setup. (257471e)
+- Tightened DNS validation for IP addresses, hostnames, and DNS over HTTPS. (e696e34)
+
+Security and stability
+
+- Hardened packet parsing and bounds checks in the native PPP, MS-CHAPv2, IKEv1, ESP, L2TP, and JNI code. (10bd89a, c7b9fce, 2d63095)
+- Hardened the VPN service, Quick Settings tile, exported components, proxy bridge, DNS, and logging. (18419d1, 51d3d41, 3d43355, 73e7c2e, 36c1a19)
+- Hardened subscriptions, updates, and profile import, and enforced PPP username and password limits. (da61911, 01cd10d, 1c224bf, 0a2f2b6, 0cf4764)
+
+Logs and localization
+
+- Added app and device details to the start of exported debug logs. (7ec7799)
+- Made log levels show only their own entries and moved expected events from warnings to info. Warnings now appear in orange. (25c1c16)
+- Updated notification language right away when you change the app language. (1d2e38d)
+- Refined the English and Persian text and localized the Persian app name. (989be1d, db3113b)
+- Added a themed (monochrome) launcher icon using a sharper vector emblem. Thanks to @dav23r. (4374fb3, issue #37)
