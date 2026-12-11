@@ -55,12 +55,30 @@ final class SettingsBatteryOptimizationStatusChanged extends SettingsEvent {
 }
 
 final class SettingsBatteryOptimizationRequestPressed extends SettingsEvent {
-  const SettingsBatteryOptimizationRequestPressed();
+  const SettingsBatteryOptimizationRequestPressed({this.completed});
+
+  final Completer<BatteryOptimizationRequestOutcome>? completed;
+
+  @override
+  List<Object?> get props => [completed];
 }
 
-final class SettingsBatteryOptimizationVpnConnectAttempted
-    extends SettingsEvent {
-  const SettingsBatteryOptimizationVpnConnectAttempted();
+final class SettingsBatteryOptimizationPreConnectChecked extends SettingsEvent {
+  const SettingsBatteryOptimizationPreConnectChecked(this.completer);
+
+  final Completer<bool> completer;
+
+  @override
+  List<Object?> get props => [completer];
+}
+
+final class SettingsTunnelActivityChanged extends SettingsEvent {
+  const SettingsTunnelActivityChanged(this.active);
+
+  final bool active;
+
+  @override
+  List<Object?> get props => [active];
 }
 
 final class SettingsBatteryOptimizationSettingsPressed extends SettingsEvent {
@@ -205,8 +223,13 @@ class SettingsState extends Equatable {
 ///
 /// App update checks and downloads live in [AppUpdateBloc].
 class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
-  SettingsBloc(this._settingsStore, this._appInfoBridge, this._logStore)
-    : super(const SettingsState()) {
+  SettingsBloc(
+    this._settingsStore,
+    this._appInfoBridge,
+    this._logStore, {
+    Duration postDisconnectGuardDuration = const Duration(milliseconds: 2500),
+  }) : _postDisconnectGuardDuration = postDisconnectGuardDuration,
+       super(const SettingsState()) {
     on<SettingsStarted>(_onStarted);
     on<SettingsConnectionModeChanged>(_onConnectionModeChanged);
     on<SettingsSplitTunnelSettingsChanged>(_onSplitTunnelSettingsChanged);
@@ -225,9 +248,10 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     on<SettingsBatteryOptimizationRequestPressed>(
       _onBatteryOptimizationRequestPressed,
     );
-    on<SettingsBatteryOptimizationVpnConnectAttempted>(
-      _onBatteryOptimizationVpnConnectAttempted,
+    on<SettingsBatteryOptimizationPreConnectChecked>(
+      _onBatteryOptimizationPreConnectChecked,
     );
+    on<SettingsTunnelActivityChanged>(_onTunnelActivityChanged);
     on<SettingsBatteryOptimizationSettingsPressed>(
       _onBatteryOptimizationSettingsPressed,
     );
@@ -245,9 +269,11 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   final AppSettingsStore _settingsStore;
   final AppInfoBridge _appInfoBridge;
   final DiagnosticsLogStore _logStore;
+  final Duration _postDisconnectGuardDuration;
   StreamSubscription<BatteryOptimizationStatus>? _batteryStatusSubscription;
   int _messageId = 0;
-  bool _batteryOptimizationConnectPromptInFlight = false;
+  bool _tunnelActive = false;
+  Timer? _postDisconnectGuardTimer;
   bool _batteryRefreshInFlight = false;
   bool _batteryRefreshQueued = false;
   bool _batteryUnrestrictedLoggedThisSession = false;
@@ -255,8 +281,13 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   Future<void> _proxyWriteQueue = Future<void>.value();
   final Map<String, Timer> _debouncedLogTimers = <String, Timer>{};
 
+  bool get _postDisconnectGuardActive =>
+      _postDisconnectGuardTimer?.isActive ?? false;
+
   @override
   Future<void> close() async {
+    _postDisconnectGuardTimer?.cancel();
+    _postDisconnectGuardTimer = null;
     for (final timer in _debouncedLogTimers.values) {
       timer.cancel();
     }
@@ -310,7 +341,9 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         clearIpCheckUrlError: true,
       ),
     );
-    final batteryOptimizationStatus = await batteryOptimizationStatusFuture;
+    final batteryOptimizationStatus = _effectiveBatteryOptimizationStatus(
+      await batteryOptimizationStatusFuture,
+    );
     if (!isClosed &&
         batteryOptimizationStatus != state.batteryOptimizationStatus) {
       emit(
@@ -351,10 +384,35 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     _applyBatteryOptimizationStatus(event.status, emit: emit);
   }
 
+  BatteryOptimizationStatus _effectiveBatteryOptimizationStatus(
+    BatteryOptimizationStatus status,
+  ) {
+    if (status.state == BatteryOptimizationState.allowed) {
+      _postDisconnectGuardTimer?.cancel();
+      _postDisconnectGuardTimer = null;
+      return status;
+    }
+    // Preserve known allowed status while tunnel is active or settling so OEM
+    // VPN-active false negatives never flicker Settings back to restricted.
+    if ((_tunnelActive || _postDisconnectGuardActive) &&
+        state.batteryOptimizationStatus.state ==
+            BatteryOptimizationState.allowed &&
+        status.state == BatteryOptimizationState.restricted) {
+      return BatteryOptimizationStatus(
+        state: BatteryOptimizationState.allowed,
+        powerSaveMode: status.powerSaveMode,
+        manufacturer: status.manufacturer,
+        androidSdkInt: status.androidSdkInt,
+      );
+    }
+    return status;
+  }
+
   void _applyBatteryOptimizationStatus(
-    BatteryOptimizationStatus status, {
+    BatteryOptimizationStatus rawStatus, {
     required Emitter<SettingsState> emit,
   }) {
+    final status = _effectiveBatteryOptimizationStatus(rawStatus);
     final changed = status != state.batteryOptimizationStatus;
     final shouldLog = changed || _pendingExternalBatterySettingsLog;
     _pendingExternalBatterySettingsLog = false;
@@ -370,20 +428,25 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     SettingsBatteryOptimizationRequestPressed event,
     Emitter<SettingsState> emit,
   ) async {
-    await _runBatteryOptimizationAction(
-      emit,
-      action: _appInfoBridge.requestIgnoreBatteryOptimizations,
-      logAction: 'request',
-    );
+    var outcome = BatteryOptimizationRequestOutcome.failed;
+    try {
+      outcome = await _runBatteryOptimizationAction(
+        emit,
+        action: _appInfoBridge.requestIgnoreBatteryOptimizations,
+        logAction: 'request',
+      );
+    } finally {
+      if (event.completed != null && !event.completed!.isCompleted) {
+        event.completed!.complete(outcome);
+      }
+    }
   }
 
-  Future<void> _onBatteryOptimizationVpnConnectAttempted(
-    SettingsBatteryOptimizationVpnConnectAttempted event,
+  Future<void> _onBatteryOptimizationPreConnectChecked(
+    SettingsBatteryOptimizationPreConnectChecked event,
     Emitter<SettingsState> emit,
   ) async {
-    if (_batteryOptimizationConnectPromptInFlight) return;
-    if (state.batteryOptimizationBusy) return;
-    _batteryOptimizationConnectPromptInFlight = true;
+    var shouldPrompt = false;
     try {
       final alreadyShown = await _settingsStore
           .loadBatteryOptimizationConnectPromptShown();
@@ -391,19 +454,45 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
 
       var status = state.batteryOptimizationStatus;
       if (status.state == BatteryOptimizationState.unknown) {
-        status = await _appInfoBridge.getBatteryOptimizationStatus();
-        emit(state.copyWith(batteryOptimizationStatus: status));
+        status = _effectiveBatteryOptimizationStatus(
+          await _appInfoBridge.getBatteryOptimizationStatus(),
+        );
+        if (isClosed) return;
+        if (status != state.batteryOptimizationStatus) {
+          emit(state.copyWith(batteryOptimizationStatus: status));
+        }
       }
       if (!status.canRequestExemption) return;
 
       await _settingsStore.saveBatteryOptimizationConnectPromptShown(true);
-      await _runBatteryOptimizationAction(
-        emit,
-        action: _appInfoBridge.requestIgnoreBatteryOptimizations,
-        logAction: 'connect-prompt',
-      );
+      if (isClosed) return;
+      shouldPrompt = true;
     } finally {
-      _batteryOptimizationConnectPromptInFlight = false;
+      if (!event.completer.isCompleted) {
+        event.completer.complete(shouldPrompt);
+      }
+    }
+  }
+
+  void _onTunnelActivityChanged(
+    SettingsTunnelActivityChanged event,
+    Emitter<SettingsState> emit,
+  ) {
+    final wasActive = _tunnelActive;
+    _tunnelActive = event.active;
+    if (event.active) {
+      _postDisconnectGuardTimer?.cancel();
+      _postDisconnectGuardTimer = null;
+      return;
+    }
+    if (wasActive &&
+        state.batteryOptimizationStatus.state ==
+            BatteryOptimizationState.allowed &&
+        _postDisconnectGuardDuration > Duration.zero) {
+      _postDisconnectGuardTimer?.cancel();
+      _postDisconnectGuardTimer = Timer(_postDisconnectGuardDuration, () {
+        _postDisconnectGuardTimer = null;
+      });
     }
   }
 
@@ -429,19 +518,24 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     );
   }
 
-  Future<void> _runBatteryOptimizationAction(
+  Future<BatteryOptimizationRequestOutcome> _runBatteryOptimizationAction(
     Emitter<SettingsState> emit, {
     required Future<BatteryOptimizationRequestResult> Function() action,
     required String logAction,
   }) async {
     emit(state.copyWith(batteryOptimizationBusy: true, clearMessage: true));
+    var outcome = BatteryOptimizationRequestOutcome.failed;
     try {
       final result = await action();
-      final status = await _appInfoBridge.getBatteryOptimizationStatus();
+      outcome = result.outcome;
+      final status = _effectiveBatteryOptimizationStatus(
+        await _appInfoBridge.getBatteryOptimizationStatus(),
+      );
       final message = _batteryOptimizationMessage(result, status);
-      if (result.outcome == BatteryOptimizationRequestOutcome.settingsOpened ||
-          (result.outcome == BatteryOptimizationRequestOutcome.requested &&
-              status.state != BatteryOptimizationState.allowed)) {
+      if ((result.outcome == BatteryOptimizationRequestOutcome.settingsOpened ||
+              result.outcome == BatteryOptimizationRequestOutcome.requested ||
+              result.outcome == BatteryOptimizationRequestOutcome.granted) &&
+          status.state != BatteryOptimizationState.allowed) {
         _pendingExternalBatterySettingsLog = true;
       }
       _logBatteryOptimization(
@@ -453,10 +547,14 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         state.copyWith(
           batteryOptimizationBusy: false,
           batteryOptimizationStatus: status,
-          message: _nextMessage(
-            message,
-            error: result.outcome == BatteryOptimizationRequestOutcome.failed,
-          ),
+          message: message == null
+              ? null
+              : _nextMessage(
+                  message,
+                  error:
+                      result.outcome ==
+                      BatteryOptimizationRequestOutcome.failed,
+                ),
         ),
       );
     } finally {
@@ -468,6 +566,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         add(const SettingsBatteryOptimizationRefreshRequested());
       }
     }
+    return outcome;
   }
 
   void _logBatteryOptimization({
@@ -502,22 +601,24 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     return HomeMessage(id: _messageId, text: text, error: error);
   }
 
-  String _batteryOptimizationMessage(
+  String? _batteryOptimizationMessage(
     BatteryOptimizationRequestResult result,
     BatteryOptimizationStatus status,
   ) {
     final t = AppL10n.current;
-    if (result.outcome == BatteryOptimizationRequestOutcome.requested &&
-        status.state == BatteryOptimizationState.allowed) {
-      return t.batteryOptimizationDisabled;
+    if (result.outcome == BatteryOptimizationRequestOutcome.requested) {
+      return status.state == BatteryOptimizationState.allowed
+          ? t.batteryOptimizationDisabled
+          : null;
     }
     return switch (result.outcome) {
       BatteryOptimizationRequestOutcome.unsupported =>
         t.batteryOptimizationUnsupportedDevice,
       BatteryOptimizationRequestOutcome.alreadyAllowed =>
         t.batteryOptimizationAlreadyDisabled,
-      BatteryOptimizationRequestOutcome.requested =>
-        t.batteryOptimizationRequestOpened,
+      BatteryOptimizationRequestOutcome.granted =>
+        t.batteryOptimizationDisabled,
+      BatteryOptimizationRequestOutcome.requested => null,
       BatteryOptimizationRequestOutcome.settingsOpened =>
         t.batterySettingsOpened,
       BatteryOptimizationRequestOutcome.failed =>

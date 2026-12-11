@@ -697,6 +697,7 @@ class BatteryOptimizationStatus extends Equatable {
 enum BatteryOptimizationRequestOutcome {
   unsupported,
   alreadyAllowed,
+  granted,
   requested,
   settingsOpened,
   failed,
@@ -717,6 +718,7 @@ class BatteryOptimizationRequestResult extends Equatable {
       outcome: switch (raw['outcome']?.toString()) {
         'unsupported' => BatteryOptimizationRequestOutcome.unsupported,
         'alreadyAllowed' => BatteryOptimizationRequestOutcome.alreadyAllowed,
+        'granted' => BatteryOptimizationRequestOutcome.granted,
         'requested' => BatteryOptimizationRequestOutcome.requested,
         'settingsOpened' => BatteryOptimizationRequestOutcome.settingsOpened,
         _ => BatteryOptimizationRequestOutcome.failed,

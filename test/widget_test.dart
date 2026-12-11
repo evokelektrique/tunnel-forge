@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
+import 'package:tunnel_forge/core/platform/app_info_contract.dart';
 import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
@@ -43,9 +44,28 @@ void main() {
 
   setUp(() {
     DiagnosticsBridge.instance = FakeDiagnosticsBridge();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(AppInfoContract.channel),
+          (call) async {
+            switch (call.method) {
+              case AppInfoContract.getBatteryOptimizationStatus:
+                return <String, Object?>{'state': 'unsupported'};
+              case AppInfoContract.isRootDetected:
+                return false;
+              default:
+                return null;
+            }
+          },
+        );
   });
 
   tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(AppInfoContract.channel),
+          null,
+        );
     DiagnosticsBridge.instance = MethodChannelDiagnosticsBridge();
   });
 

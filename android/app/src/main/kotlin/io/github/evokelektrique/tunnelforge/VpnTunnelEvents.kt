@@ -18,6 +18,9 @@ object VpnTunnelEvents {
     @Volatile
     private var channel: MethodChannel? = null
 
+    @Volatile
+    private var onTunnelStoppedListener: (() -> Unit)? = null
+
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
     internal var postToMainForTest: ((Runnable) -> Unit)? = null
     internal var postDelayedToMainForTest: ((Runnable, Long) -> Unit)? = null
@@ -43,6 +46,10 @@ object VpnTunnelEvents {
         if (channel === c) {
             channel = null
         }
+    }
+
+    fun setOnTunnelStopped(listener: (() -> Unit)?) {
+        onTunnelStoppedListener = listener
     }
 
     fun consumePendingTerminal(): Map<String, Any?>? = pendingTerminal.consume()
@@ -101,6 +108,11 @@ object VpnTunnelEvents {
         }
         try {
             ch.invokeMethod(method, payload, noopResult)
+            if (method == VpnContract.ON_TUNNEL_STATE &&
+                payload[VpnContract.ARG_TUNNEL_STATE] == VpnContract.TUNNEL_STOPPED
+            ) {
+                onTunnelStoppedListener?.invoke()
+            }
         } catch (e: Exception) {
             recordTerminalDrop(
                 reason = "invoke_exception",

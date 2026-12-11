@@ -23,6 +23,7 @@ import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.
 import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/home_session_coordinator.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/battery_optimization_prompt_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/connection_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/logs_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/protocol_security_notice_dialog.dart';
@@ -115,6 +116,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
       onMissingProfile: _handleMissingProfileTap,
       onMissingSecrets: _handleMissingSecrets,
       onConnectionHaptic: _playConnectionHaptic,
+      onBatteryOptimizationPrompt: _showBatteryOptimizationPromptDialog,
     );
     _coordinator.start();
   }
@@ -340,6 +342,11 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
     } finally {
       _updateDialogOpen = false;
     }
+  }
+
+  Future<bool?> _showBatteryOptimizationPromptDialog() {
+    if (!mounted) return Future<bool?>.value(false);
+    return BatteryOptimizationPromptDialog.show(context);
   }
 
   void _handleMissingProfileTap(ProfilesState profilesState) {

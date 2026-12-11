@@ -406,10 +406,6 @@ class TunnelBloc extends Bloc<TunnelEvent, TunnelState> {
         ),
       );
       _scheduleAwaitTimeout(attemptId);
-      _toast(
-        emit,
-        proxyMode ? AppL10n.current.startingProxy : AppL10n.current.connecting,
-      );
       await _vpnClient.connect(config, attemptId: attemptId);
       _logDebug(
         'Connect acknowledged; waiting for ${proxyMode ? 'proxy readiness' : 'TUN'} from Android... attempt=$attemptId',

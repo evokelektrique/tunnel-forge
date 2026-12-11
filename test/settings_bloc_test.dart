@@ -5,6 +5,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/core/storage/app_settings_models.dart';
 import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
@@ -91,50 +92,105 @@ void main() {
               'battery state',
               BatteryOptimizationState.restricted,
             )
-            .having((s) => s.message?.error, 'message error', isFalse),
+            .having((s) => s.message, 'message', isNull),
       ],
     );
 
-    blocTest<SettingsBloc, SettingsState>(
-      'prompts for battery optimization once on VPN connect attempt',
-      build: () {
+    test(
+      'pre-connect check prompts once when restricted and persists shown flag',
+      () async {
         appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
           state: BatteryOptimizationState.restricted,
         );
-        return SettingsBloc(settingsStore, appInfoBridge, logStore);
-      },
-      seed: () => const SettingsState(
-        batteryOptimizationStatus: BatteryOptimizationStatus(
-          state: BatteryOptimizationState.restricted,
-        ),
-      ),
-      act: (bloc) {
-        bloc
-          ..add(const SettingsBatteryOptimizationVpnConnectAttempted())
-          ..add(const SettingsBatteryOptimizationVpnConnectAttempted());
-      },
-      expect: () => [
-        const SettingsState(
-          batteryOptimizationStatus: BatteryOptimizationStatus(
-            state: BatteryOptimizationState.restricted,
-          ),
-          batteryOptimizationBusy: true,
-        ),
-        isA<SettingsState>()
-            .having((s) => s.batteryOptimizationBusy, 'busy', isFalse)
-            .having(
-              (s) => s.batteryOptimizationStatus.state,
-              'battery state',
-              BatteryOptimizationState.restricted,
-            )
-            .having((s) => s.message?.error, 'message error', isFalse),
-      ],
-      verify: (_) async {
+        final bloc = SettingsBloc(settingsStore, appInfoBridge, logStore);
+        addTearDown(bloc.close);
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(Duration.zero);
+
+        final first = Completer<bool>();
+        bloc.add(SettingsBatteryOptimizationPreConnectChecked(first));
+        expect(await first.future, isTrue);
         expect(
           await settingsStore.loadBatteryOptimizationConnectPromptShown(),
           isTrue,
         );
-        expect(appInfoBridge.requestIgnoreCalls, 1);
+        expect(appInfoBridge.requestIgnoreCalls, 0);
+
+        final second = Completer<bool>();
+        bloc.add(SettingsBatteryOptimizationPreConnectChecked(second));
+        expect(await second.future, isFalse);
+      },
+    );
+
+    test(
+      'pre-connect check skips prompt when already allowed without persisting flag',
+      () async {
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        );
+        final bloc = SettingsBloc(settingsStore, appInfoBridge, logStore);
+        addTearDown(bloc.close);
+        bloc.emit(
+          const SettingsState(
+            batteryOptimizationStatus: BatteryOptimizationStatus(
+              state: BatteryOptimizationState.allowed,
+            ),
+          ),
+        );
+
+        final completer = Completer<bool>();
+        bloc.add(SettingsBatteryOptimizationPreConnectChecked(completer));
+        expect(await completer.future, isFalse);
+        expect(
+          await settingsStore.loadBatteryOptimizationConnectPromptShown(),
+          isFalse,
+        );
+        expect(appInfoBridge.getBatteryStatusCalls, 0);
+        expect(appInfoBridge.requestIgnoreCalls, 0);
+      },
+    );
+
+    blocTest<SettingsBloc, SettingsState>(
+      'pre-connect check resolves unknown battery status and skips when allowed or unsupported',
+      build: () {
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.allowed,
+        );
+        return SettingsBloc(settingsStore, appInfoBridge, logStore);
+      },
+      act: (bloc) async {
+        final first = Completer<bool>();
+        bloc.add(SettingsBatteryOptimizationPreConnectChecked(first));
+        expect(await first.future, isFalse);
+
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.unsupported,
+        );
+        bloc.add(const SettingsBatteryOptimizationRefreshRequested());
+        await Future<void>.delayed(Duration.zero);
+
+        final second = Completer<bool>();
+        bloc.add(SettingsBatteryOptimizationPreConnectChecked(second));
+        expect(await second.future, isFalse);
+      },
+      expect: () => [
+        const SettingsState(
+          batteryOptimizationStatus: BatteryOptimizationStatus(
+            state: BatteryOptimizationState.allowed,
+          ),
+        ),
+        const SettingsState(
+          batteryOptimizationStatus: BatteryOptimizationStatus(
+            state: BatteryOptimizationState.unsupported,
+          ),
+        ),
+      ],
+      verify: (_) async {
+        expect(
+          await settingsStore.loadBatteryOptimizationConnectPromptShown(),
+          isFalse,
+        );
+        expect(appInfoBridge.requestIgnoreCalls, 0);
       },
     );
 
@@ -200,6 +256,202 @@ void main() {
             ),
       ],
     );
+
+    blocTest<SettingsBloc, SettingsState>(
+      'shows disabled message when request returns granted while status still reports restricted',
+      build: () {
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        );
+        appInfoBridge.requestIgnoreResult =
+            const BatteryOptimizationRequestResult(
+              outcome: BatteryOptimizationRequestOutcome.granted,
+            );
+        return SettingsBloc(settingsStore, appInfoBridge, logStore);
+      },
+      act: (bloc) async {
+        bloc.add(const SettingsBatteryOptimizationRequestPressed());
+        await Future<void>.delayed(Duration.zero);
+        appInfoBridge.emitBatteryStatus(
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.allowed,
+          ),
+        );
+      },
+      expect: () => [
+        const SettingsState(batteryOptimizationBusy: true),
+        isA<SettingsState>()
+            .having((s) => s.batteryOptimizationBusy, 'busy', isFalse)
+            .having(
+              (s) => s.batteryOptimizationStatus.state,
+              'battery state',
+              BatteryOptimizationState.restricted,
+            )
+            .having((s) => s.message?.id, 'message id', 1)
+            .having(
+              (s) => s.message?.text,
+              'message text',
+              'Battery optimization disabled for TunnelForge.',
+            ),
+        isA<SettingsState>()
+            .having(
+              (s) => s.batteryOptimizationStatus.state,
+              'battery state',
+              BatteryOptimizationState.allowed,
+            )
+            .having((s) => s.message?.id, 'message id unchanged', 1),
+      ],
+    );
+
+    blocTest<SettingsBloc, SettingsState>(
+      'emits no toast while restricted and never emits delayed toast when status later transitions to allowed',
+      build: () {
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        );
+        return SettingsBloc(settingsStore, appInfoBridge, logStore);
+      },
+      act: (bloc) async {
+        final completed = Completer<BatteryOptimizationRequestOutcome>();
+        bloc.add(
+          SettingsBatteryOptimizationRequestPressed(completed: completed),
+        );
+        expect(
+          await completed.future,
+          BatteryOptimizationRequestOutcome.requested,
+        );
+        appInfoBridge.emitBatteryStatus(
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.allowed,
+          ),
+        );
+      },
+      expect: () => [
+        const SettingsState(batteryOptimizationBusy: true),
+        isA<SettingsState>()
+            .having((s) => s.batteryOptimizationBusy, 'busy', isFalse)
+            .having(
+              (s) => s.batteryOptimizationStatus.state,
+              'battery state',
+              BatteryOptimizationState.restricted,
+            )
+            .having((s) => s.message, 'message', isNull),
+        isA<SettingsState>()
+            .having(
+              (s) => s.batteryOptimizationStatus.state,
+              'battery state',
+              BatteryOptimizationState.allowed,
+            )
+            .having((s) => s.message, 'message remains null', isNull),
+      ],
+    );
+
+    test(
+      'preserves allowed status while tunnel is active and during post-disconnect guard window',
+      () async {
+        appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.allowed,
+        );
+        final bloc = SettingsBloc(
+          settingsStore,
+          appInfoBridge,
+          logStore,
+          postDisconnectGuardDuration: const Duration(milliseconds: 30),
+        );
+        addTearDown(bloc.close);
+
+        bloc.add(const SettingsStarted());
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.batteryOptimizationStatus.state,
+          BatteryOptimizationState.allowed,
+        );
+
+        bloc.add(const SettingsTunnelActivityChanged(true));
+        await Future<void>.delayed(Duration.zero);
+
+        // Restricted push while active keeps allowed state and updates metadata.
+        appInfoBridge.emitBatteryStatus(
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.restricted,
+            powerSaveMode: true,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.batteryOptimizationStatus,
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.allowed,
+            powerSaveMode: true,
+          ),
+        );
+
+        // Restricted push immediately after disconnect stays guarded.
+        bloc.add(const SettingsTunnelActivityChanged(false));
+        await Future<void>.delayed(Duration.zero);
+        appInfoBridge.emitBatteryStatus(
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.restricted,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.batteryOptimizationStatus.state,
+          BatteryOptimizationState.allowed,
+        );
+
+        // Genuine restricted push after guard window expires is accepted.
+        await Future<void>.delayed(const Duration(milliseconds: 45));
+        appInfoBridge.emitBatteryStatus(
+          const BatteryOptimizationStatus(
+            state: BatteryOptimizationState.restricted,
+          ),
+        );
+        await Future<void>.delayed(Duration.zero);
+        expect(
+          bloc.state.batteryOptimizationStatus.state,
+          BatteryOptimizationState.restricted,
+        );
+      },
+    );
+
+    test('clears post-disconnect guard when allowed status arrives', () async {
+      appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.allowed,
+      );
+      final bloc = SettingsBloc(
+        settingsStore,
+        appInfoBridge,
+        logStore,
+        postDisconnectGuardDuration: const Duration(seconds: 5),
+      );
+      addTearDown(bloc.close);
+
+      bloc.add(const SettingsStarted());
+      await Future<void>.delayed(Duration.zero);
+      bloc.add(const SettingsTunnelActivityChanged(true));
+      await Future<void>.delayed(Duration.zero);
+      bloc.add(const SettingsTunnelActivityChanged(false));
+      await Future<void>.delayed(Duration.zero);
+
+      appInfoBridge.emitBatteryStatus(
+        const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.allowed,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+
+      appInfoBridge.emitBatteryStatus(
+        const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        ),
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(
+        bloc.state.batteryOptimizationStatus.state,
+        BatteryOptimizationState.restricted,
+      );
+    });
 
     blocTest<SettingsBloc, SettingsState>(
       'replays queued battery refresh requested while action was busy',

@@ -24,6 +24,7 @@ class HomeSessionCoordinator {
     required void Function(ProfilesState profilesState) onMissingProfile,
     required Future<void> Function(Profile profile) onMissingSecrets,
     required Future<void> Function({required bool failure}) onConnectionHaptic,
+    Future<bool?> Function()? onBatteryOptimizationPrompt,
     Duration dueSubscriptionsInterval = const Duration(minutes: 1),
   }) : _vpnClient = vpnClient,
        _profilesBloc = profilesBloc,
@@ -33,6 +34,7 @@ class HomeSessionCoordinator {
        _onMissingProfile = onMissingProfile,
        _onMissingSecrets = onMissingSecrets,
        _onConnectionHaptic = onConnectionHaptic,
+       _onBatteryOptimizationPrompt = onBatteryOptimizationPrompt,
        _dueSubscriptionsInterval = dueSubscriptionsInterval;
 
   final VpnClient _vpnClient;
@@ -43,6 +45,7 @@ class HomeSessionCoordinator {
   final void Function(ProfilesState profilesState) _onMissingProfile;
   final Future<void> Function(Profile profile) _onMissingSecrets;
   final Future<void> Function({required bool failure}) _onConnectionHaptic;
+  final Future<bool?> Function()? _onBatteryOptimizationPrompt;
   final Duration _dueSubscriptionsInterval;
 
   bool _started = false;
@@ -53,8 +56,10 @@ class HomeSessionCoordinator {
   int _lastProfilesTunnelEffectId = 0;
   int _lastTunnelMessageIdForHaptic = 0;
   bool _lastTunnelUp = false;
+  bool _lastTunnelBusyOrActive = false;
   bool _connectionAttemptActive = false;
   bool _pendingAutoProbes = false;
+  bool _connectPreparationInFlight = false;
 
   StreamSubscription<void>? _quickSettingsConnectSub;
   StreamSubscription<ProfilesState>? _profilesSub;
@@ -69,6 +74,8 @@ class HomeSessionCoordinator {
     _started = true;
     final currentTunnel = _tunnelBloc.state;
     _lastTunnelUp = currentTunnel.tunnelUp;
+    _lastTunnelBusyOrActive = currentTunnel.isBusyOrActive;
+    _settingsBloc.add(SettingsTunnelActivityChanged(_lastTunnelBusyOrActive));
 
     _quickSettingsConnectSub = _vpnClient.quickSettingsConnectRequests.listen(
       (_) => _handleQuickSettingsConnectSignal(),
@@ -194,7 +201,9 @@ class HomeSessionCoordinator {
     final profilesState = _profilesBloc.state;
     final settingsState = _settingsBloc.state;
     final tunnelState = _tunnelBloc.state;
-    if (tunnelState.busy || tunnelState.stopRequested) {
+    if (_connectPreparationInFlight ||
+        tunnelState.busy ||
+        tunnelState.stopRequested) {
       return;
     }
     if (tunnelState.tunnelUp ||
@@ -214,14 +223,60 @@ class HomeSessionCoordinator {
       unawaited(_onMissingSecrets(row.profile));
       return;
     }
-    if (settingsState.connectionMode == ConnectionMode.vpnTunnel) {
-      _settingsBloc.add(const SettingsBatteryOptimizationVpnConnectAttempted());
+    unawaited(_prepareAndConnect(row));
+  }
+
+  Future<void> _prepareAndConnect(ProfileWithSecrets row) async {
+    if (_connectPreparationInFlight || _disposed) return;
+    _connectPreparationInFlight = true;
+    try {
+      if (_onBatteryOptimizationPrompt != null && !_settingsBloc.isClosed) {
+        final promptCompleter = Completer<bool>();
+        _settingsBloc.add(
+          SettingsBatteryOptimizationPreConnectChecked(promptCompleter),
+        );
+        final shouldPrompt = await promptCompleter.future;
+        if (_disposed) return;
+        if (shouldPrompt) {
+          final confirmed = await _onBatteryOptimizationPrompt();
+          if (_disposed) return;
+          if (confirmed == true && !_settingsBloc.isClosed) {
+            final requestCompleter =
+                Completer<BatteryOptimizationRequestOutcome>();
+            _settingsBloc.add(
+              SettingsBatteryOptimizationRequestPressed(
+                completed: requestCompleter,
+              ),
+            );
+            final outcome = await requestCompleter.future;
+            if (_disposed ||
+                outcome == BatteryOptimizationRequestOutcome.settingsOpened) {
+              return;
+            }
+          }
+        }
+      }
+      if (_disposed || _tunnelBloc.isClosed || _settingsBloc.isClosed) return;
+      final tunnelState = _tunnelBloc.state;
+      if (tunnelState.isBusyOrActive || tunnelState.stopRequested) return;
+      final profilesState = _profilesBloc.state;
+      final currentRow = profilesState.activeProfileRow;
+      final targetRow =
+          (currentRow != null && currentRow.profile.id == row.profile.id)
+          ? currentRow
+          : row;
+      if (targetRow.secretsMissing) return;
+      _tunnelBloc.add(
+        TunnelConnectRequested(
+          TunnelSessionConfig.fromProfile(
+            targetRow,
+            _settingsBloc.state.runtimeSettings,
+          ),
+        ),
+      );
+    } finally {
+      _connectPreparationInFlight = false;
     }
-    _tunnelBloc.add(
-      TunnelConnectRequested(
-        TunnelSessionConfig.fromProfile(row, settingsState.runtimeSettings),
-      ),
-    );
   }
 
   void reconnectToRow(ProfileWithSecrets row) {
@@ -230,9 +285,6 @@ class HomeSessionCoordinator {
       return;
     }
     final settingsState = _settingsBloc.state;
-    if (settingsState.connectionMode == ConnectionMode.vpnTunnel) {
-      _settingsBloc.add(const SettingsBatteryOptimizationVpnConnectAttempted());
-    }
     _tunnelBloc.add(
       TunnelReconnectRequested(
         TunnelSessionConfig.fromProfile(row, settingsState.runtimeSettings),
@@ -352,6 +404,11 @@ class HomeSessionCoordinator {
 
   void _handleTunnelState(TunnelState current) {
     if (_disposed) return;
+    final busyOrActive = current.isBusyOrActive;
+    if (busyOrActive != _lastTunnelBusyOrActive) {
+      _lastTunnelBusyOrActive = busyOrActive;
+      _settingsBloc.add(SettingsTunnelActivityChanged(busyOrActive));
+    }
     if (current.busy && !_lastTunnelUp) {
       _connectionAttemptActive = true;
     }
@@ -377,6 +434,7 @@ class HomeSessionCoordinator {
     } else if (_lastTunnelUp && !current.tunnelUp) {
       _pendingAutoProbes = false;
       _networkProbeBloc.add(const NetworkProbeAllReset());
+      _settingsBloc.add(const SettingsBatteryOptimizationRefreshRequested());
     }
     final selectWhenIdle = !current.isBusyOrActive;
     if (_profilesBloc.state.selectImportedProfileWhenIdle != selectWhenIdle) {

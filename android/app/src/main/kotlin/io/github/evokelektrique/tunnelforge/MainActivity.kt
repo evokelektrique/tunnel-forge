@@ -296,6 +296,7 @@ class MainActivity : FlutterActivity() {
         val vpnCh = MethodChannel(messenger, VpnContract.METHOD_CHANNEL)
         vpnChannel = vpnCh
         VpnTunnelEvents.attach(vpnCh)
+        VpnTunnelEvents.setOnTunnelStopped { batteryController.onTunnelStopped() }
         vpnCh.setMethodCallHandler(
             VpnChannelHandler(
                 activity = this,
@@ -379,6 +380,7 @@ class MainActivity : FlutterActivity() {
         diagnosticsExecutor.shutdownNow()
         appUpdateExecutor.shutdownNow()
         vpnChannel?.let { VpnTunnelEvents.detach(it) }
+        VpnTunnelEvents.setOnTunnelStopped(null)
         vpnChannel = null
         super.onDestroy()
     }
@@ -393,7 +395,7 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQUEST_BATTERY_OPTIMIZATION) {
-            batteryController.onActivityResult()
+            batteryController.onActivityResult(resultCode)
             return
         }
         if (requestCode != REQUEST_VPN_PERMISSION) return

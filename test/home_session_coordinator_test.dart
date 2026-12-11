@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
@@ -45,6 +47,7 @@ void main() {
   createHarness({
     bool pendingQuickSettingsConnect = false,
     bool seedProfile = true,
+    Future<bool?> Function()? onBatteryOptimizationPrompt,
   }) async {
     final secrets = MemorySecretStore();
     final profileStore = ProfileStore(secretsOverride: secrets);
@@ -100,6 +103,7 @@ void main() {
       onMissingProfile: missingProfiles.add,
       onMissingSecrets: (p) async => missingSecrets.add(p),
       onConnectionHaptic: ({required failure}) async => haptics.add(failure),
+      onBatteryOptimizationPrompt: onBatteryOptimizationPrompt,
       dueSubscriptionsInterval: Duration.zero,
     );
 
@@ -295,6 +299,229 @@ void main() {
       expect(
         h.probe.pingCalls.single.request.route,
         NetworkProbeRoute.localHttpProxy,
+      );
+    },
+  );
+
+  test(
+    'shows pre-connect battery prompt before connecting for VPN and Proxy-only modes and continues on Not now',
+    () async {
+      for (final mode in [ConnectionMode.vpnTunnel, ConnectionMode.proxyOnly]) {
+        SharedPreferences.setMockInitialValues({
+          AppSettingsStore.prefsKeyConnectionMode: mode.jsonValue,
+        });
+        var promptCount = 0;
+        final h = await createHarness(
+          onBatteryOptimizationPrompt: () async {
+            promptCount += 1;
+            return false;
+          },
+        );
+        h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        );
+        h.coordinator.start();
+        h.profilesBloc.add(const ProfilesStarted());
+        h.settingsBloc.add(const SettingsStarted());
+        h.tunnelBloc.add(const TunnelStarted());
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        h.coordinator.primaryAction();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+
+        expect(promptCount, 1);
+        expect(h.appInfoBridge.requestIgnoreCalls, 0);
+        expect(h.vpnClient.connectCalls, hasLength(1));
+        expect(h.vpnClient.connectCalls.single.config.connectionMode, mode);
+        expect(
+          await h.settingsStore.loadBatteryOptimizationConnectPromptShown(),
+          isTrue,
+        );
+
+        // Subsequent connects do not show the one-time prompt again.
+        h.vpnClient.emitTunnelState(
+          TunnelHostUpdate(
+            state: VpnTunnelState.stopped,
+            detail: 'Idle',
+            attemptId: h.vpnClient.connectCalls.single.attemptId ?? '',
+          ),
+        );
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        h.coordinator.primaryAction();
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(promptCount, 1);
+        expect(h.vpnClient.connectCalls, hasLength(2));
+      }
+    },
+  );
+
+  test(
+    'awaits Android battery optimization request while disconnected before connecting',
+    () async {
+      final requestCompleter = Completer<BatteryOptimizationRequestResult>();
+      var promptCount = 0;
+      final h = await createHarness(
+        onBatteryOptimizationPrompt: () async {
+          promptCount += 1;
+          return true;
+        },
+      );
+      h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.restricted,
+      );
+      h.appInfoBridge.onRequestIgnore = () => requestCompleter.future;
+      h.coordinator.start();
+      h.profilesBloc.add(const ProfilesStarted());
+      h.settingsBloc.add(const SettingsStarted());
+      h.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      h.coordinator.primaryAction();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(promptCount, 1);
+      expect(h.appInfoBridge.requestIgnoreCalls, 1);
+      expect(h.vpnClient.connectCalls, isEmpty);
+
+      h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.allowed,
+      );
+      requestCompleter.complete(
+        const BatteryOptimizationRequestResult(
+          outcome: BatteryOptimizationRequestOutcome.granted,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(h.vpnClient.connectCalls, hasLength(1));
+      expect(
+        h.settingsBloc.state.batteryOptimizationStatus.state,
+        BatteryOptimizationState.allowed,
+      );
+    },
+  );
+
+  test(
+    'does not connect behind external settings when battery request falls back to settingsOpened',
+    () async {
+      final h = await createHarness(
+        onBatteryOptimizationPrompt: () async => true,
+      );
+      h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.restricted,
+      );
+      h.appInfoBridge.requestIgnoreResult =
+          const BatteryOptimizationRequestResult(
+            outcome: BatteryOptimizationRequestOutcome.settingsOpened,
+          );
+      h.coordinator.start();
+      h.profilesBloc.add(const ProfilesStarted());
+      h.settingsBloc.add(const SettingsStarted());
+      h.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      h.coordinator.primaryAction();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      expect(h.appInfoBridge.requestIgnoreCalls, 1);
+      expect(h.vpnClient.connectCalls, isEmpty);
+    },
+  );
+
+  test(
+    'ignores double-tap primaryAction while pre-connect prompt is open and skips prompt when already allowed',
+    () async {
+      final promptCompleter = Completer<bool?>();
+      var promptCount = 0;
+      final h = await createHarness(
+        onBatteryOptimizationPrompt: () {
+          promptCount += 1;
+          return promptCompleter.future;
+        },
+      );
+      h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.restricted,
+      );
+      h.coordinator.start();
+      h.profilesBloc.add(const ProfilesStarted());
+      h.settingsBloc.add(const SettingsStarted());
+      h.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      h.coordinator.primaryAction();
+      h.coordinator.primaryAction();
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(promptCount, 1);
+      expect(h.vpnClient.connectCalls, isEmpty);
+
+      promptCompleter.complete(false);
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(h.vpnClient.connectCalls, hasLength(1));
+
+      // Already-allowed status skips the prompt and does not persist shown flag.
+      var allowedPromptCount = 0;
+      SharedPreferences.setMockInitialValues({});
+      final h2 = await createHarness(
+        onBatteryOptimizationPrompt: () async {
+          allowedPromptCount += 1;
+          return true;
+        },
+      );
+      h2.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.allowed,
+      );
+      h2.coordinator.start();
+      h2.profilesBloc.add(const ProfilesStarted());
+      h2.settingsBloc.add(const SettingsStarted());
+      h2.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+
+      h2.coordinator.primaryAction();
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(allowedPromptCount, 0);
+      expect(h2.vpnClient.connectCalls, hasLength(1));
+      expect(
+        await h2.settingsStore.loadBatteryOptimizationConnectPromptShown(),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'syncs tunnel activity to SettingsBloc so allowed status stays preserved while active',
+    () async {
+      final h = await createHarness();
+      h.appInfoBridge.batteryStatus = const BatteryOptimizationStatus(
+        state: BatteryOptimizationState.allowed,
+      );
+      h.coordinator.start();
+      h.profilesBloc.add(const ProfilesStarted());
+      h.settingsBloc.add(const SettingsStarted());
+      h.tunnelBloc.add(const TunnelStarted());
+      await Future<void>.delayed(const Duration(milliseconds: 30));
+      expect(
+        h.settingsBloc.state.batteryOptimizationStatus.state,
+        BatteryOptimizationState.allowed,
+      );
+
+      h.vpnClient.emitTunnelState(
+        const TunnelHostUpdate(
+          state: VpnTunnelState.connected,
+          detail: 'Connected',
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+
+      // OEM false-negative restricted push while tunnel is active stays allowed.
+      h.appInfoBridge.emitBatteryStatus(
+        const BatteryOptimizationStatus(
+          state: BatteryOptimizationState.restricted,
+        ),
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(
+        h.settingsBloc.state.batteryOptimizationStatus.state,
+        BatteryOptimizationState.allowed,
       );
     },
   );

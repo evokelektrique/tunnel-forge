@@ -24,6 +24,7 @@ internal class BatteryOptimizationController(
 ) {
     private var pendingResult: MethodChannel.Result? = null
     private var awaitingReturn = false
+    private var postDisconnectPolling = false
 
     fun status(): Map<String, Any?> =
         mapOf(
@@ -50,6 +51,7 @@ internal class BatteryOptimizationController(
             }
         if (launchSafely(requestIntent, requestCode)) {
             pendingResult = result
+            postDisconnectPolling = false
             awaitingReturn = true
             AppLog.d(TAG, "battery_optimization request dialog opened")
         } else {
@@ -66,6 +68,7 @@ internal class BatteryOptimizationController(
     fun openBatteryOptimizationSettings(): Map<String, Any?> {
         val settingsIntent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
         return if (launchSafely(settingsIntent)) {
+            postDisconnectPolling = false
             awaitingReturn = true
             outcomeResult(OUTCOME_SETTINGS_OPENED)
         } else {
@@ -85,6 +88,7 @@ internal class BatteryOptimizationController(
                 }
         for (intent in intents) {
             if (launchSafely(intent)) {
+                postDisconnectPolling = false
                 awaitingReturn = true
                 return outcomeResult(OUTCOME_SETTINGS_OPENED)
             }
@@ -92,10 +96,26 @@ internal class BatteryOptimizationController(
         return outcomeResult(OUTCOME_FAILED, "Could not open manufacturer background settings.")
     }
 
-    fun onActivityResult(): Boolean {
+    fun onActivityResult(resultCode: Int): Boolean {
         val pending = pendingResult ?: return false
-        resolvePermissionResult(pending, RESULT_POLL_MAX_ATTEMPTS)
+        val grantedByResult = resultCode == Activity.RESULT_OK
+        AppLog.d(TAG, "battery_optimization activity resultCode=$resultCode")
+        resolvePermissionResult(pending, RESULT_POLL_MAX_ATTEMPTS, grantedByResult)
         return true
+    }
+
+    fun onTunnelStopped() {
+        if (BatteryOptimizationDiagnostics.isIgnoringBatteryOptimizations(activity)) {
+            BatteryOptimizationLogPolicy.shared.markUnrestrictedLogged()
+            postDisconnectPolling = false
+            awaitingReturn = false
+            mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
+            onStatusChanged(status())
+            return
+        }
+        postDisconnectPolling = true
+        awaitingReturn = true
+        scheduleReturnPolling(POST_DISCONNECT_RECHECK_MAX_ATTEMPTS)
     }
 
     fun onPause() {
@@ -103,34 +123,50 @@ internal class BatteryOptimizationController(
     }
 
     fun onResumeOrFocus() {
-        onStatusChanged(status())
         if (BatteryOptimizationDiagnostics.isIgnoringBatteryOptimizations(activity)) {
             BatteryOptimizationLogPolicy.shared.markUnrestrictedLogged()
+            postDisconnectPolling = false
             awaitingReturn = false
             mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
+            onStatusChanged(status())
             return
         }
+        if (!postDisconnectPolling) {
+            onStatusChanged(status())
+        }
         if (!awaitingReturn) return
-        scheduleReturnPolling(RETURN_RECHECK_MAX_ATTEMPTS)
+        scheduleReturnPolling(
+            if (postDisconnectPolling) {
+                POST_DISCONNECT_RECHECK_MAX_ATTEMPTS
+            } else {
+                RETURN_RECHECK_MAX_ATTEMPTS
+            },
+        )
     }
 
     fun dispose() {
         pendingResult = null
         awaitingReturn = false
+        postDisconnectPolling = false
         mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
         mainHandler.removeCallbacksAndMessages(RESULT_CALLBACK_TOKEN)
     }
 
-    private fun resolvePermissionResult(pending: MethodChannel.Result, remainingAttempts: Int) {
+    private fun resolvePermissionResult(
+        pending: MethodChannel.Result,
+        remainingAttempts: Int,
+        grantedByResult: Boolean,
+    ) {
         if (BatteryOptimizationDiagnostics.isIgnoringBatteryOptimizations(activity)) {
             BatteryOptimizationLogPolicy.shared.markUnrestrictedLogged()
+            postDisconnectPolling = false
             awaitingReturn = false
             mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
             mainHandler.removeCallbacksAndMessages(RESULT_CALLBACK_TOKEN)
             if (pendingResult === pending) {
                 pendingResult = null
             }
-            pending.success(outcomeResult(OUTCOME_REQUESTED))
+            pending.success(outcomeResult(OUTCOME_GRANTED))
             onStatusChanged(status())
             return
         }
@@ -144,7 +180,7 @@ internal class BatteryOptimizationController(
                         }
                         return@postAtTime
                     }
-                    resolvePermissionResult(pending, remainingAttempts - 1)
+                    resolvePermissionResult(pending, remainingAttempts - 1, grantedByResult)
                 },
                 RESULT_CALLBACK_TOKEN,
                 SystemClock.uptimeMillis() + RESULT_POLL_INTERVAL_MS,
@@ -155,14 +191,19 @@ internal class BatteryOptimizationController(
             pendingResult = null
         }
         awaitingReturn = true
-        pending.success(outcomeResult(OUTCOME_REQUESTED))
+        pending.success(outcomeResult(if (grantedByResult) OUTCOME_GRANTED else OUTCOME_REQUESTED))
         scheduleReturnPolling(RETURN_RECHECK_MAX_ATTEMPTS)
     }
 
     private fun scheduleReturnPolling(remainingAttempts: Int) {
         mainHandler.removeCallbacksAndMessages(REFRESH_CALLBACK_TOKEN)
         if (remainingAttempts <= 0) {
+            val shouldEmitFinal = postDisconnectPolling
+            postDisconnectPolling = false
             awaitingReturn = false
+            if (shouldEmitFinal) {
+                onStatusChanged(status())
+            }
             return
         }
         mainHandler.postAtTime(
@@ -170,12 +211,18 @@ internal class BatteryOptimizationController(
                 if (activity.isFinishing || activity.isDestroyed) return@postAtTime
                 if (BatteryOptimizationDiagnostics.isIgnoringBatteryOptimizations(activity)) {
                     BatteryOptimizationLogPolicy.shared.markUnrestrictedLogged()
+                    postDisconnectPolling = false
                     awaitingReturn = false
                     onStatusChanged(status())
                 } else if (awaitingReturn && remainingAttempts > 1) {
                     scheduleReturnPolling(remainingAttempts - 1)
                 } else {
+                    val shouldEmitFinal = postDisconnectPolling
+                    postDisconnectPolling = false
                     awaitingReturn = false
+                    if (shouldEmitFinal) {
+                        onStatusChanged(status())
+                    }
                 }
             },
             REFRESH_CALLBACK_TOKEN,
@@ -189,6 +236,7 @@ internal class BatteryOptimizationController(
                 data = "package:${activity.packageName}".toUri()
             }
         return if (launchSafely(intent)) {
+            postDisconnectPolling = false
             awaitingReturn = true
             outcomeResult(fallbackOutcome)
         } else {
@@ -269,9 +317,11 @@ internal class BatteryOptimizationController(
         private const val RESULT_POLL_MAX_ATTEMPTS = 10
         private const val RETURN_RECHECK_INTERVAL_MS = 200L
         private const val RETURN_RECHECK_MAX_ATTEMPTS = 50
+        private const val POST_DISCONNECT_RECHECK_MAX_ATTEMPTS = 15
         private val REFRESH_CALLBACK_TOKEN = Any()
         private val RESULT_CALLBACK_TOKEN = Any()
         private const val OUTCOME_ALREADY_ALLOWED = "alreadyAllowed"
+        private const val OUTCOME_GRANTED = "granted"
         private const val OUTCOME_REQUESTED = "requested"
         private const val OUTCOME_SETTINGS_OPENED = "settingsOpened"
         private const val OUTCOME_FAILED = "failed"

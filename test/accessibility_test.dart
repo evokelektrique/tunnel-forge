@@ -20,6 +20,7 @@ import 'package:tunnel_forge/features/app_update/presentation/bloc/app_update_bl
 import 'package:tunnel_forge/features/app_update/presentation/widgets/app_update_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/battery_optimization_prompt_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/connection_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/logs_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.dart';
@@ -466,6 +467,56 @@ void main() {
               findsOneWidget,
             );
             expect(find.byKey(const ValueKey('vpn_progress')), findsNothing);
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
+    testWidgets(
+      'BatteryOptimizationPromptDialog meets guidelines across themes, RTL, and 2.0x scale',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final config in [
+            (theme: appTheme(Brightness.light), locale: const Locale('en')),
+            (theme: appTheme(Brightness.dark), locale: const Locale('en')),
+            (
+              theme: appTheme(Brightness.light, highContrast: true),
+              locale: const Locale('en'),
+            ),
+            (
+              theme: appTheme(Brightness.dark, highContrast: true),
+              locale: const Locale('fa'),
+            ),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                locale: config.locale,
+                theme: config.theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: const Scaffold(body: BatteryOptimizationPromptDialog()),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            final confirmButton = find.byKey(
+              const Key('battery_optimization_prompt_confirm_button'),
+            );
+            final dismissButton = find.byKey(
+              const Key('battery_optimization_prompt_dismiss_button'),
+            );
+            expect(confirmButton, findsOneWidget);
+            expect(dismissButton, findsOneWidget);
+            expect(
+              tester.getSize(confirmButton).height,
+              greaterThanOrEqualTo(50),
+            );
+            expect(
+              tester.getSize(dismissButton).height,
+              greaterThanOrEqualTo(48),
+            );
+            expect(tester.takeException(), isNull);
             await _expectGuidelines(tester);
           }
         });
