@@ -92,17 +92,20 @@ class TunnelRuntimeSettings extends Equatable {
     this.connectionMode = ConnectionMode.vpnTunnel,
     this.splitTunnelSettings = const SplitTunnelSettings(),
     this.proxySettings = const ProxySettings(),
+    this.allowDirectLan = false,
   });
 
   final ConnectionMode connectionMode;
   final SplitTunnelSettings splitTunnelSettings;
   final ProxySettings proxySettings;
+  final bool allowDirectLan;
 
   @override
   List<Object?> get props => [
     connectionMode,
     splitTunnelSettings,
     proxySettings,
+    allowDirectLan,
   ];
 }
 
@@ -202,6 +205,7 @@ class TunnelSessionConfig extends Equatable {
   ConnectionMode get connectionMode => runtime.connectionMode;
   SplitTunnelSettings get splitTunnelSettings => runtime.splitTunnelSettings;
   ProxySettings get proxySettings => runtime.proxySettings;
+  bool get allowDirectLan => runtime.allowDirectLan;
   String get password => secrets.password;
   String get psk => secrets.psk;
   String get clientCert => secrets.clientCert;
@@ -357,6 +361,7 @@ class TunnelSessionConfig extends Equatable {
         fallback: ProxySettings.defaultSocksPort,
       ),
       VpnContract.argProxyAllowLan: proxySettings.allowLanConnections,
+      VpnContract.argAllowDirectLan: allowDirectLan,
       VpnContract.argProxyAuthEnabled: proxySettings.authEnabled,
       VpnContract.argProxyAuthUsername: proxySettings.authUsername.trim(),
       VpnContract.argProxyAuthPassword: proxySettings.authPassword,

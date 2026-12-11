@@ -691,6 +691,16 @@ void main() {
       expect(await settingsStore.loadUpdateCheckConsentGranted(), isTrue);
     });
 
+    test('defaults allowDirectLan false and persists updates', () async {
+      expect(await settingsStore.loadAllowDirectLan(), isFalse);
+
+      await settingsStore.saveAllowDirectLan(true);
+      expect(await settingsStore.loadAllowDirectLan(), isTrue);
+
+      await settingsStore.saveAllowDirectLan(false);
+      expect(await settingsStore.loadAllowDirectLan(), isFalse);
+    });
+
     test('loads v0.7.4 profile JSON fixture with equal fields', () async {
       await prefs.setString(
         ProfileStore.prefsKeyProfilesJson,

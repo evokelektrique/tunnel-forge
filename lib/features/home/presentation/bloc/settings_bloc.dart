@@ -126,6 +126,15 @@ final class SettingsConnectionHapticsChanged extends SettingsEvent {
   List<Object?> get props => [enabled];
 }
 
+final class SettingsAllowDirectLanChanged extends SettingsEvent {
+  const SettingsAllowDirectLanChanged(this.enabled);
+
+  final bool enabled;
+
+  @override
+  List<Object?> get props => [enabled];
+}
+
 class SettingsState extends Equatable {
   const SettingsState({
     this.loading = true,
@@ -135,6 +144,7 @@ class SettingsState extends Equatable {
     this.connectivityCheckSettings = const ConnectivityCheckSettings(),
     this.ipCheckSettings = const IpCheckSettings(),
     this.connectionHapticsEnabled = true,
+    this.allowDirectLan = false,
     this.connectivityUrlError,
     this.ipCheckUrlError,
     this.batteryOptimizationStatus = const BatteryOptimizationStatus.unknown(),
@@ -149,6 +159,7 @@ class SettingsState extends Equatable {
   final ConnectivityCheckSettings connectivityCheckSettings;
   final IpCheckSettings ipCheckSettings;
   final bool connectionHapticsEnabled;
+  final bool allowDirectLan;
   final String? connectivityUrlError;
   final String? ipCheckUrlError;
   final BatteryOptimizationStatus batteryOptimizationStatus;
@@ -159,6 +170,7 @@ class SettingsState extends Equatable {
     connectionMode: connectionMode,
     splitTunnelSettings: splitTunnelSettings,
     proxySettings: proxySettings,
+    allowDirectLan: allowDirectLan,
   );
 
   SettingsState copyWith({
@@ -169,6 +181,7 @@ class SettingsState extends Equatable {
     ConnectivityCheckSettings? connectivityCheckSettings,
     IpCheckSettings? ipCheckSettings,
     bool? connectionHapticsEnabled,
+    bool? allowDirectLan,
     String? connectivityUrlError,
     bool clearConnectivityUrlError = false,
     String? ipCheckUrlError,
@@ -188,6 +201,7 @@ class SettingsState extends Equatable {
       ipCheckSettings: ipCheckSettings ?? this.ipCheckSettings,
       connectionHapticsEnabled:
           connectionHapticsEnabled ?? this.connectionHapticsEnabled,
+      allowDirectLan: allowDirectLan ?? this.allowDirectLan,
       connectivityUrlError: clearConnectivityUrlError
           ? null
           : (connectivityUrlError ?? this.connectivityUrlError),
@@ -211,6 +225,7 @@ class SettingsState extends Equatable {
     connectivityCheckSettings,
     ipCheckSettings,
     connectionHapticsEnabled,
+    allowDirectLan,
     connectivityUrlError,
     ipCheckUrlError,
     batteryOptimizationStatus,
@@ -239,6 +254,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     );
     on<SettingsIpCheckSettingsChanged>(_onIpCheckSettingsChanged);
     on<SettingsConnectionHapticsChanged>(_onConnectionHapticsChanged);
+    on<SettingsAllowDirectLanChanged>(_onAllowDirectLanChanged);
     on<SettingsBatteryOptimizationRefreshRequested>(
       _onBatteryOptimizationRefreshRequested,
     );
@@ -318,6 +334,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final ipCheckSettingsFuture = _settingsStore.loadIpCheckSettings();
     final connectionHapticsEnabledFuture = _settingsStore
         .loadConnectionHapticsEnabled();
+    final allowDirectLanFuture = _settingsStore.loadAllowDirectLan();
     final batteryOptimizationStatusFuture = _appInfoBridge
         .getBatteryOptimizationStatus();
 
@@ -327,6 +344,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
     final connectivityCheckSettings = await connectivityCheckSettingsFuture;
     final ipCheckSettings = await ipCheckSettingsFuture;
     final connectionHapticsEnabled = await connectionHapticsEnabledFuture;
+    final allowDirectLan = await allowDirectLanFuture;
 
     emit(
       state.copyWith(
@@ -337,6 +355,7 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
         connectivityCheckSettings: connectivityCheckSettings,
         ipCheckSettings: ipCheckSettings,
         connectionHapticsEnabled: connectionHapticsEnabled,
+        allowDirectLan: allowDirectLan,
         clearConnectivityUrlError: true,
         clearIpCheckUrlError: true,
       ),
@@ -769,5 +788,18 @@ class SettingsBloc extends Bloc<SettingsEvent, SettingsState> {
   ) async {
     emit(state.copyWith(connectionHapticsEnabled: event.enabled));
     await _settingsStore.saveConnectionHapticsEnabled(event.enabled);
+  }
+
+  Future<void> _onAllowDirectLanChanged(
+    SettingsAllowDirectLanChanged event,
+    Emitter<SettingsState> emit,
+  ) async {
+    emit(state.copyWith(allowDirectLan: event.enabled));
+    await _settingsStore.saveAllowDirectLan(event.enabled);
+    _logStore.logDart(
+      LogLevel.debug,
+      'settings',
+      'Direct LAN bypass updated enabled=${event.enabled}',
+    );
   }
 }

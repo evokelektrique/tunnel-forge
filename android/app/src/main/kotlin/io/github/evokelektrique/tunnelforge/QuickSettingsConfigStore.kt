@@ -235,6 +235,7 @@ internal class QuickSettingsConfigStore(
             putInt(KEY_PROXY_HTTP_PORT, config.proxyHttpPort)
             putInt(KEY_PROXY_SOCKS_PORT, config.proxySocksPort)
             putBoolean(KEY_PROXY_ALLOW_LAN, config.proxyAllowLan)
+            putBoolean(KEY_ALLOW_DIRECT_LAN, config.allowDirectLan)
             putBoolean(KEY_PROXY_AUTH_ENABLED, config.proxyAuthEnabled)
             putString(KEY_PROXY_AUTH_USERNAME, config.proxyAuthUsername)
             if (encryptedProxyAuthPassword != null) {
@@ -346,6 +347,7 @@ internal class QuickSettingsConfigStore(
                 ProxyTunnelService.DEFAULT_SOCKS_PORT,
             ),
             proxyAllowLan = store.getBoolean(KEY_PROXY_ALLOW_LAN, false),
+            allowDirectLan = store.getBoolean(KEY_ALLOW_DIRECT_LAN, false),
             protocol = protocol,
             pppAuth = pppAuth,
             mppe = mppe,
@@ -470,6 +472,7 @@ internal class QuickSettingsConfigStore(
         private const val KEY_PROXY_HTTP_PORT = "proxy_http_port"
         private const val KEY_PROXY_SOCKS_PORT = "proxy_socks_port"
         private const val KEY_PROXY_ALLOW_LAN = "proxy_allow_lan"
+        private const val KEY_ALLOW_DIRECT_LAN = "allow_direct_lan"
         private const val KEY_PROXY_AUTH_ENABLED = "proxy_auth_enabled"
         private const val KEY_PROXY_AUTH_USERNAME = "proxy_auth_username"
         private const val KEY_PROXY_AUTH_PASSWORD = "proxy_auth_password"

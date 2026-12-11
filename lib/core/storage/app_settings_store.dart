@@ -75,6 +75,7 @@ class AppSettingsStore {
   static const prefsKeyUpdateCheckConsentGranted =
       'update_check_consent_granted_v1';
   static const prefsKeyAutoUpdateCheckEnabled = 'auto_update_check_enabled_v1';
+  static const prefsKeyAllowDirectLan = 'allow_direct_lan_v1';
 
   final SharedPreferences? _prefsOverride;
   final SecretStore _secrets;
@@ -311,5 +312,15 @@ class AppSettingsStore {
   Future<void> saveAutoUpdateCheckEnabled(bool enabled) async {
     final p = await _prefs();
     await p.setBool(prefsKeyAutoUpdateCheckEnabled, enabled);
+  }
+
+  Future<bool> loadAllowDirectLan() async {
+    final p = await _prefs();
+    return p.getBool(prefsKeyAllowDirectLan) ?? false;
+  }
+
+  Future<void> saveAllowDirectLan(bool enabled) async {
+    final p = await _prefs();
+    await p.setBool(prefsKeyAllowDirectLan, enabled);
   }
 }

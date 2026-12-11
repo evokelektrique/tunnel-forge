@@ -713,6 +713,7 @@ void main() {
                       onConnectionModeChanged: (_) {},
                       onSplitTunnelSettingsChanged: (_) {},
                       onProxySettingsChanged: (_) {},
+                      onAllowDirectLanChanged: (_) {},
                       onConnectivityCheckSettingsChanged: (_) {},
                       onIpCheckSettingsChanged: (_) {},
                       onRequestBatteryOptimization: () {},

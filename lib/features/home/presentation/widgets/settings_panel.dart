@@ -36,6 +36,7 @@ class SettingsConnectionView {
     required this.connectionMode,
     required this.splitTunnelSettings,
     required this.proxySettings,
+    this.allowDirectLan = false,
     this.proxyExposure,
     required this.connectivityCheckSettings,
     this.ipCheckSettings = const IpCheckSettings(),
@@ -45,6 +46,7 @@ class SettingsConnectionView {
   final ConnectionMode connectionMode;
   final SplitTunnelSettings splitTunnelSettings;
   final ProxySettings proxySettings;
+  final bool allowDirectLan;
   final ProxyExposure? proxyExposure;
   final ConnectivityCheckSettings connectivityCheckSettings;
   final IpCheckSettings ipCheckSettings;
@@ -87,6 +89,7 @@ class SettingsPanelActions {
     required this.onConnectionModeChanged,
     required this.onSplitTunnelSettingsChanged,
     required this.onProxySettingsChanged,
+    this.onAllowDirectLanChanged,
     this.onCheckProxyPortAvailable,
     required this.onConnectivityCheckSettingsChanged,
     this.onIpCheckSettingsChanged,
@@ -107,6 +110,7 @@ class SettingsPanelActions {
   final ValueChanged<ConnectionMode> onConnectionModeChanged;
   final ValueChanged<SplitTunnelSettings> onSplitTunnelSettingsChanged;
   final ValueChanged<ProxySettings> onProxySettingsChanged;
+  final ValueChanged<bool>? onAllowDirectLanChanged;
   final ProxyPortAvailabilityChecker? onCheckProxyPortAvailable;
   final ValueChanged<ConnectivityCheckSettings>
   onConnectivityCheckSettingsChanged;
@@ -966,13 +970,17 @@ class _SettingsPanelState extends State<SettingsPanel>
                 key: const Key('split_tunnel_enabled_switch'),
                 contentPadding: EdgeInsets.zero,
                 title: _cardTitle(t.enableSplitTunneling),
-                subtitle: _cardText(
-                  splitTunnelSettings.enabled
+                subtitle: _fixedHeightCardSubtitle(
+                  activeText: splitTunnelSettings.enabled
                       ? t.splitTunnelApply(
                           isInclusive ? t.inclusive : t.exclusive,
                         )
                       : t.splitTunnelRouteAll,
-                  color: widget.colorScheme.onSurfaceVariant,
+                  alternateTexts: [
+                    t.splitTunnelRouteAll,
+                    t.splitTunnelApply(t.inclusive),
+                    t.splitTunnelApply(t.exclusive),
+                  ],
                 ),
                 value: splitTunnelSettings.enabled,
                 onChanged: conn.routingLocked
@@ -1068,15 +1076,33 @@ class _SettingsPanelState extends State<SettingsPanel>
               color: widget.colorScheme.onSurfaceVariant,
             ),
             const SizedBox(height: 12),
+            if (!proxyMode) ...[
+              SwitchListTile(
+                key: const Key('allow_direct_lan_switch'),
+                contentPadding: EdgeInsets.zero,
+                title: _cardTitle(t.allowDirectLan),
+                subtitle: _cardText(
+                  t.allowDirectLanHelp,
+                  color: widget.colorScheme.onSurfaceVariant,
+                ),
+                value: conn.allowDirectLan,
+                onChanged:
+                    conn.routingLocked ||
+                        actions.onAllowDirectLanChanged == null
+                    ? null
+                    : actions.onAllowDirectLanChanged,
+              ),
+              const SizedBox(height: 8),
+            ],
             SwitchListTile(
               key: const Key('proxy_allow_lan_switch'),
               contentPadding: EdgeInsets.zero,
               title: _cardTitle(t.allowLan),
-              subtitle: _cardText(
-                conn.proxySettings.allowLanConnections
+              subtitle: _fixedHeightCardSubtitle(
+                activeText: conn.proxySettings.allowLanConnections
                     ? t.allowLanOn
                     : t.allowLanOff,
-                color: widget.colorScheme.onSurfaceVariant,
+                alternateTexts: [t.allowLanOn, t.allowLanOff],
               ),
               value: conn.proxySettings.allowLanConnections,
               onChanged: conn.routingLocked
@@ -1569,6 +1595,28 @@ class _SettingsPanelState extends State<SettingsPanel>
         text,
         style: widget.textTheme.bodySmall?.copyWith(color: color),
       ),
+    );
+  }
+
+  /// Reserves the maximum height across [alternateTexts] so toggling does not shift layout.
+  Widget _fixedHeightCardSubtitle({
+    required String activeText,
+    required List<String> alternateTexts,
+  }) {
+    final muted = widget.colorScheme.onSurfaceVariant;
+    return Stack(
+      alignment: AlignmentDirectional.topStart,
+      children: [
+        for (final text in alternateTexts)
+          if (text != activeText)
+            ExcludeSemantics(
+              child: Visibility.maintain(
+                visible: false,
+                child: _cardText(text, color: muted),
+              ),
+            ),
+        _cardText(activeText, color: muted),
+      ],
     );
   }
 

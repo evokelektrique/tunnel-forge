@@ -24,8 +24,6 @@ import android.util.Log
 import androidx.annotation.Keep
 import androidx.core.app.NotificationCompat
 import java.net.DatagramSocket
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CountDownLatch
@@ -339,7 +337,7 @@ class TunnelVpnService : VpnService() {
                 )
             }
             if (hasEverConnected) {
-                activateBlockingTun(attemptId)
+                activateBlockingTun(attemptId, allowDirectLan = config.allowDirectLan)
             }
             return null
         }
@@ -417,24 +415,38 @@ class TunnelVpnService : VpnService() {
                     selfPackageName = packageName,
                 )
 
+            val clientIpv6 = negotiated.clientIpv6String
+            val hasIpv4 = negotiated.haveIpv4
+            val hasIpv6 = negotiated.haveIpv6 && clientIpv6 != null
             val builder =
                 Builder()
                     .setSession(getString(R.string.vpn_session_name))
                     .setMtu(negotiated.effectiveMtu)
-            if (negotiated.haveIpv4) {
+            if (hasIpv4) {
                 builder.addAddress(addressForTun, 32)
-                builder.addRoute("0.0.0.0", 0)
                 builder.allowFamily(OsConstants.AF_INET)
             }
-            if (negotiated.haveIpv6 && negotiated.clientIpv6String != null) {
-                builder.addAddress(negotiated.clientIpv6String, negotiated.prefixLen6)
-                builder.addRoute("::", 0)
+            if (hasIpv6) {
+                builder.addAddress(clientIpv6, negotiated.prefixLen6)
                 builder.allowFamily(OsConstants.AF_INET6)
             }
             for (dnsServer in builderDnsServers) {
                 builder.addDnsServer(dnsServer)
             }
-            applyExcludeRouteForVpnServer(builder, config.server, negotiated.peerAddress)
+            val parsedDnsServers =
+                builderDnsServers.mapNotNull { ip ->
+                    runCatching { InetAddress.getByName(ip) }.getOrNull()
+                }
+            val routePlan =
+                VpnRoutePlanner.planRoutes(
+                    hasIpv4 = hasIpv4,
+                    hasIpv6 = hasIpv6,
+                    allowDirectLan = config.allowDirectLan,
+                    supportsExcludeRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                    vpnDnsServers = parsedDnsServers,
+                    excludedServerPeers = resolveVpnServerPeers(config.server, negotiated.peerAddress),
+                )
+            applyRoutePlan(builder, routePlan)
             if (config.splitTunnelEnabled && config.splitTunnelMode == VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE) {
                 for (pkg in effectiveInclusive) {
                     try {
@@ -468,7 +480,7 @@ class TunnelVpnService : VpnService() {
             VpnTunnelEvents.emitEngineLog(
                 Log.INFO,
                 TAG,
-                "${prefix}TUN established stack=${negotiated.tunnelIpStack} mtu=${negotiated.effectiveMtu}; starting loop",
+                "${prefix}TUN established stack=${negotiated.tunnelIpStack} mtu=${negotiated.effectiveMtu} directLan=${config.allowDirectLan}; starting loop",
             )
             engineThread = ctx.worker
             activeAttemptCtx = ctx
@@ -517,7 +529,10 @@ class TunnelVpnService : VpnService() {
 
         override fun teardownAttempt(preserveKillSwitch: Boolean) {
             if (preserveKillSwitch) {
-                activateBlockingTun(supervisor.currentAttemptId())
+                activateBlockingTun(
+                    supervisor.currentAttemptId(),
+                    allowDirectLan = supervisor.currentConfig()?.allowDirectLan == true,
+                )
             }
             prepareShutdown("teardown attempt")
             closeTunInterfaceOnly()
@@ -597,20 +612,28 @@ class TunnelVpnService : VpnService() {
 
         fun isEngineWorkerCurrent(worker: Thread): Boolean = engineThread === worker
 
-        private fun activateBlockingTun(attemptId: String) {
+        private fun activateBlockingTun(attemptId: String, allowDirectLan: Boolean) {
             if (blockingTunInterface != null) return
             if (VpnService.prepare(this@TunnelVpnService) != null) return
             try {
-                val pfd =
+                val builder =
                     Builder()
                         .setSession(getString(R.string.vpn_session_name))
                         .setMtu(DEFAULT_TUN_MTU)
                         .addAddress(TUN_LOCAL_IPV4, 32)
-                        .addRoute("0.0.0.0", 0)
                         .addAddress(BLOCKING_TUN_IPV6, 128)
-                        .addRoute("::", 0)
                         .addDisallowedApplication(packageName)
-                        .establish()
+                val blockingPlan =
+                    VpnRoutePlanner.planRoutes(
+                        hasIpv4 = true,
+                        hasIpv6 = true,
+                        allowDirectLan = allowDirectLan,
+                        supportsExcludeRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
+                        vpnDnsServers = emptyList(),
+                        excludedServerPeers = emptyList(),
+                    )
+                applyRoutePlan(builder, blockingPlan)
+                val pfd = builder.establish()
                 blockingTunInterface = pfd
                 if (pfd != null) {
                     VpnTunnelEvents.emitEngineLog(
@@ -646,21 +669,23 @@ class TunnelVpnService : VpnService() {
         }
     }
 
-    private fun applyExcludeRouteForVpnServer(builder: Builder, server: String, connectedPeer: InetAddress? = null) {
+    private fun resolveVpnServerPeers(server: String, connectedPeer: InetAddress? = null): List<InetAddress> =
         try {
-            val targets =
-                connectedPeer?.let { listOf(it) }
-                    ?: InetAddress.getAllByName(server.trim().removePrefix("[").removeSuffix("]")).toList()
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                for (addr in targets) {
-                    when (addr) {
-                        is Inet4Address -> builder.excludeRoute(IpPrefix(addr, 32))
-                        is Inet6Address -> builder.excludeRoute(IpPrefix(addr, 128))
-                    }
-                }
-            }
+            connectedPeer?.let { listOf(it) }
+                ?: InetAddress.getAllByName(server.trim().removePrefix("[").removeSuffix("]")).toList()
         } catch (e: Exception) {
-            AppLog.w(TAG, "Could not resolve VPN server for excludeRoute: ${e.message}")
+            AppLog.w(TAG, "Could not resolve VPN server for route exclusion: ${e.message}")
+            emptyList()
+        }
+
+    private fun applyRoutePlan(builder: Builder, plan: VpnRoutePlan) {
+        for (route in plan.includedRoutes) {
+            builder.addRoute(route.address, route.prefixLength)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            for (excluded in plan.excludedRoutes) {
+                builder.excludeRoute(IpPrefix(excluded.address, excluded.prefixLength))
+            }
         }
     }
 

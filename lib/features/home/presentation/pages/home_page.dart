@@ -920,6 +920,7 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                           splitTunnelSettings:
                               settingsState.splitTunnelSettings,
                           proxySettings: settingsState.proxySettings,
+                          allowDirectLan: settingsState.allowDirectLan,
                           proxyExposure: tunnelState.proxyExposure,
                           connectivityCheckSettings:
                               settingsState.connectivityCheckSettings,
@@ -975,6 +976,9 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                           onProxySettingsChanged: (settings) => context
                               .read<SettingsBloc>()
                               .add(SettingsProxySettingsChanged(settings)),
+                          onAllowDirectLanChanged: (enabled) => context
+                              .read<SettingsBloc>()
+                              .add(SettingsAllowDirectLanChanged(enabled)),
                           onCheckProxyPortAvailable:
                               (port, {required allowLan}) => widget
                                   .locator<VpnClient>()

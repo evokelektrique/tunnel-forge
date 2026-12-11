@@ -229,6 +229,7 @@ void main() {
         ProxySettings.defaultSocksPort,
       );
       expect(args[VpnContract.argProxyAllowLan], isFalse);
+      expect(args[VpnContract.argAllowDirectLan], isFalse);
       calls.clear();
 
       await client.connect(
@@ -769,6 +770,43 @@ void main() {
         expect(args[VpnContract.argPsk], isEmpty);
         expect(args[VpnContract.argClientCertPem], contains('CERT'));
         expect(args[VpnContract.argClientKeyPem], contains('KEY'));
+      },
+    );
+
+    test(
+      'connect and syncQuickSettingsProfile include allowDirectLan',
+      () async {
+        const qsChannel = MethodChannel(QuickSettingsContract.channel);
+        final qsCalls = <MethodCall>[];
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(qsChannel, (call) async {
+              qsCalls.add(call);
+              return null;
+            });
+        addTearDown(
+          () => TestDefaultBinaryMessengerBinding
+              .instance
+              .defaultBinaryMessenger
+              .setMockMethodCallHandler(qsChannel, null),
+        );
+
+        const config = TunnelSessionConfig(
+          server: 'vpn.example.com',
+          runtime: TunnelRuntimeSettings(allowDirectLan: true),
+        );
+        final client = VpnClient();
+        await client.connect(config);
+        expect(
+          (calls.last.arguments as Map)[VpnContract.argAllowDirectLan],
+          isTrue,
+        );
+
+        await client.syncQuickSettingsProfile(config);
+        expect(qsCalls.single.method, QuickSettingsContract.syncProfile);
+        expect(
+          (qsCalls.single.arguments as Map)[VpnContract.argAllowDirectLan],
+          isTrue,
+        );
       },
     );
   });

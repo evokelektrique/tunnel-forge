@@ -73,6 +73,22 @@ void main() {
       expect(await settingsStore.loadConnectionHapticsEnabled(), isFalse);
     });
 
+    test(
+      'persists allowDirectLan changes and updates runtimeSettings',
+      () async {
+        final bloc = SettingsBloc(settingsStore, appInfoBridge, logStore);
+        addTearDown(bloc.close);
+        expect(bloc.state.allowDirectLan, isFalse);
+        expect(bloc.state.runtimeSettings.allowDirectLan, isFalse);
+
+        bloc.add(const SettingsAllowDirectLanChanged(true));
+        await Future<void>.delayed(Duration.zero);
+        expect(bloc.state.allowDirectLan, isTrue);
+        expect(bloc.state.runtimeSettings.allowDirectLan, isTrue);
+        expect(await settingsStore.loadAllowDirectLan(), isTrue);
+      },
+    );
+
     blocTest<SettingsBloc, SettingsState>(
       'requests battery optimization exemption and refreshes status',
       build: () {

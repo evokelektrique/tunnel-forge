@@ -66,6 +66,7 @@ object VpnContract {
     const val ARG_PROXY_HTTP_PORT = "proxyHttpPort"
     const val ARG_PROXY_SOCKS_PORT = "proxySocksPort"
     const val ARG_PROXY_ALLOW_LAN = "proxyAllowLan"
+    const val ARG_ALLOW_DIRECT_LAN = "allowDirectLan"
     const val ARG_PROXY_AUTH_ENABLED = "proxyAuthEnabled"
     const val ARG_PROXY_AUTH_USERNAME = "proxyAuthUsername"
     const val ARG_PROXY_AUTH_PASSWORD = "proxyAuthPassword"

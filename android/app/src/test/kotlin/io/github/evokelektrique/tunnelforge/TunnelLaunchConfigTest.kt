@@ -49,11 +49,18 @@ class TunnelLaunchConfigTest {
                 proxyAuthEnabled = true,
                 proxyAuthUsername = "proxyuser",
                 proxyAuthPassword = "proxypass",
+                allowDirectLan = true,
             )
 
         val roundTripped = TunnelLaunchConfig.fromMap(original.toMap())
         assertEquals(original, roundTripped)
         assertNull(original.validationError())
+
+        val defaults =
+            TunnelLaunchConfig.fromMap(
+                mapOf(VpnContract.ARG_SERVER to "vpn.example.com"),
+            )!!
+        assertEquals(false, defaults.allowDirectLan)
     }
 
     @Test

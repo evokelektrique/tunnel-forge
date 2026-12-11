@@ -71,6 +71,7 @@ abstract final class VpnContract {
   static const String argProxyHttpPort = 'proxyHttpPort';
   static const String argProxySocksPort = 'proxySocksPort';
   static const String argProxyAllowLan = 'proxyAllowLan';
+  static const String argAllowDirectLan = 'allowDirectLan';
   static const String argProxyAuthEnabled = 'proxyAuthEnabled';
   static const String argProxyAuthUsername = 'proxyAuthUsername';
   static const String argProxyAuthPassword = 'proxyAuthPassword';

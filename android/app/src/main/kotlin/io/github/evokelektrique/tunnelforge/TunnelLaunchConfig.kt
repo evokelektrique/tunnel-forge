@@ -40,6 +40,7 @@ internal data class TunnelLaunchConfig(
     val proxyAuthEnabled: Boolean = false,
     val proxyAuthUsername: String = "",
     val proxyAuthPassword: String = "",
+    val allowDirectLan: Boolean = false,
 ) {
     val displayLabel: String
         get() = profileName.ifBlank { server }
@@ -174,6 +175,7 @@ internal data class TunnelLaunchConfig(
             VpnContract.ARG_PROXY_AUTH_ENABLED to proxyAuthEnabled,
             VpnContract.ARG_PROXY_AUTH_USERNAME to proxyAuthUsername,
             VpnContract.ARG_PROXY_AUTH_PASSWORD to proxyAuthPassword,
+            VpnContract.ARG_ALLOW_DIRECT_LAN to allowDirectLan,
         )
     }
 
@@ -308,6 +310,7 @@ internal data class TunnelLaunchConfig(
             val proxyAuthEnabled = args[VpnContract.ARG_PROXY_AUTH_ENABLED] as? Boolean ?: false
             val proxyAuthUsername = (args[VpnContract.ARG_PROXY_AUTH_USERNAME] as? String)?.trim().orEmpty()
             val proxyAuthPassword = args[VpnContract.ARG_PROXY_AUTH_PASSWORD] as? String ?: ""
+            val allowDirectLan = args[VpnContract.ARG_ALLOW_DIRECT_LAN] as? Boolean ?: false
             return TunnelLaunchConfig(
                 profileId = profileId,
                 profileName = profileName,
@@ -344,6 +347,7 @@ internal data class TunnelLaunchConfig(
                 proxyAuthEnabled = proxyAuthEnabled,
                 proxyAuthUsername = proxyAuthUsername,
                 proxyAuthPassword = proxyAuthPassword,
+                allowDirectLan = allowDirectLan,
             )
         }
 
