@@ -132,6 +132,58 @@ void tunnel_engine_log(int prio, const char *tag, const char *fmt, ...) {
   (void)tag;
   (void)fmt;
 }
+static size_t build_test_qm4_packet(uint8_t *out, size_t cap, const uint8_t icookie[8], const uint8_t rcookie[8],
+                                    uint32_t qm_mid, uint16_t notify_type, int p1_aes, int use_sha256,
+                                    const uint8_t *key, const uint8_t *iv_in, const uint8_t *skeyid_a,
+                                    int tamper_hash) {
+  size_t hlen = ike_hash_len(use_sha256);
+  size_t hash_plen = 4u + hlen;
+  size_t plain_len = hash_plen + 12u;
+  uint8_t plain[48];
+  memset(plain, 0, sizeof(plain));
+  plain[0] = IKE_PT_NOTIFY;
+  util_write_be16(plain + 2, (uint16_t)hash_plen);
+  plain[hash_plen] = IKE_PT_NONE;
+  util_write_be16(plain + hash_plen + 2u, 12u);
+  util_write_be32(plain + hash_plen + 4u, 1u);
+  plain[hash_plen + 8u] = 1u;
+  plain[hash_plen + 9u] = 0u;
+  util_write_be16(plain + hash_plen + 10u, notify_type);
+
+  uint8_t hash_in[4u + 12u];
+  util_write_be32(hash_in, qm_mid);
+  memcpy(hash_in + 4u, plain + hash_plen, 12u);
+  assert(ike_prf(use_sha256, skeyid_a, hlen, hash_in, sizeof(hash_in), plain + 4u) == 0);
+  if (tamper_hash)
+    plain[4] ^= 0xffu;
+
+  uint8_t ct[80];
+  size_t ct_len = 0u;
+  uint8_t iv_tmp[16];
+  int aes_bits = ike_effective_aes_bits(p1_aes);
+  if (aes_bits != 0) {
+    memcpy(iv_tmp, iv_in, 16u);
+    assert(isakmp_aes_encrypt(key, aes_bits, iv_tmp, plain, plain_len, ct, sizeof(ct), &ct_len) == 0);
+  } else {
+    memcpy(iv_tmp, iv_in, 8u);
+    assert(isakmp_3des_encrypt_cap(key, iv_tmp, plain, plain_len, ct, sizeof(ct), &ct_len) == 0);
+  }
+
+  size_t isakmp_len = 28u + ct_len;
+  assert(cap >= 4u + isakmp_len);
+  memset(out, 0, 4u);
+  uint8_t *hdr = out + 4u;
+  memcpy(hdr, icookie, 8u);
+  memcpy(hdr + 8u, rcookie, 8u);
+  hdr[16] = IKE_PT_HASH;
+  hdr[17] = 0x10u;
+  hdr[18] = IKE_EXCH_QUICK;
+  hdr[19] = (uint8_t)(IKE_FLAG_ENC | IKE_FLAG_COMMIT);
+  util_write_be32(hdr + 20u, qm_mid);
+  util_write_be32(hdr + 24u, (uint32_t)isakmp_len);
+  memcpy(hdr + 28u, ct, ct_len);
+  return 4u + isakmp_len;
+}
 int main(void) {
   uint8_t sa[512];
   size_t n = build_p1_sa_for_auth(sa, sizeof(sa), 0, IKE_AUTH_PSK);
@@ -539,10 +591,65 @@ int main(void) {
            (ssize_t)sizeof(fake_esp));
     const uint8_t qm3_dummy[32] = {0};
     assert(ike_qm3_finish_recv_loop(fd_tx, NULL, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy),
-                                    wire, sizeof(wire), 1, 1u, 1, aeskey, NULL, ike.iv_phase1) == 0);
+                                    wire, sizeof(wire), 1, 1u, 128, 0, aeskey, NULL, ike.iv_phase1, ike.skeyid_a,
+                                    ike.skeyid_a_len, ike.iv_phase1, ike.iv_phase1) == 0);
     uint8_t rx_after[64];
     ssize_t rn = recv(fd_tx, rx_after, sizeof(rx_after), MSG_DONTWAIT);
     assert(rn == (ssize_t)sizeof(fake_esp) && memcmp(rx_after, fake_esp, sizeof(fake_esp)) == 0);
+
+    /* Commit-bit QM4 NOTIFY(CONNECTED=16384) over AES-128 returns 0 immediately, while tampered HASH is rejected. */
+    uint8_t qm3_iv_out[16];
+    memset(qm3_iv_out, 0x77u, sizeof(qm3_iv_out));
+    uint32_t qm4_mid = 0x12345678u;
+    uint8_t qm4_wire[128];
+    size_t qm4_len = build_test_qm4_packet(qm4_wire, sizeof(qm4_wire), ike.icookie, ike.rcookie, qm4_mid,
+                                           IKE_N_CONNECTED, 128, 0, aeskey, qm3_iv_out, ike.skeyid_a, 0);
+    assert(qm4_len == 4u + 76u);
+    uint16_t parsed_ntype = 0u;
+    assert(ike_parse_qm4_notify(128, 0, aeskey, NULL, ike.skeyid_a, ike.skeyid_a_len, ike.iv_phase1, qm3_iv_out,
+                                qm4_wire + 4u, (int)(qm4_len - 4u), qm4_mid, &parsed_ntype) == 1);
+    assert(parsed_ntype == IKE_N_CONNECTED);
+    assert(sendto(fd_rx, qm4_wire, qm4_len, 0, (const struct sockaddr *)&tx_addr, tx_len) == (ssize_t)qm4_len);
+    assert(ike_qm3_finish_recv_loop(fd_tx, NULL, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy),
+                                    wire, sizeof(wire), 1, qm4_mid, 128, 0, aeskey, NULL, ike.iv_phase1, ike.skeyid_a,
+                                    ike.skeyid_a_len, ike.iv_phase1, qm3_iv_out) == 0);
+
+    /* Commit-bit QM4 NOTIFY(CONNECTED=16384) over AES-256 + SHA-256 authenticates and returns 1. */
+    uint8_t aes256_key[32], sk_a256[32];
+    memset(aes256_key, 0x5au, sizeof(aes256_key));
+    memset(sk_a256, 0x6bu, sizeof(sk_a256));
+    size_t qm4_256_len = build_test_qm4_packet(qm4_wire, sizeof(qm4_wire), ike.icookie, ike.rcookie, qm4_mid,
+                                               IKE_N_CONNECTED, 256, 1, aes256_key, qm3_iv_out, sk_a256, 0);
+    parsed_ntype = 0u;
+    assert(ike_parse_qm4_notify(256, 1, aes256_key, NULL, sk_a256, sizeof(sk_a256), ike.iv_phase1, qm3_iv_out,
+                                qm4_wire + 4u, (int)(qm4_256_len - 4u), qm4_mid, &parsed_ntype) == 1);
+    assert(parsed_ntype == IKE_N_CONNECTED);
+
+    /* Tampered QM4 HASH fails verification. */
+    size_t qm4_bad_len = build_test_qm4_packet(qm4_wire, sizeof(qm4_wire), ike.icookie, ike.rcookie, qm4_mid,
+                                               IKE_N_CONNECTED, 128, 0, aeskey, qm3_iv_out, ike.skeyid_a, 1);
+    assert(ike_parse_qm4_notify(128, 0, aeskey, NULL, ike.skeyid_a, ike.skeyid_a_len, ike.iv_phase1, qm3_iv_out,
+                                qm4_wire + 4u, (int)(qm4_bad_len - 4u), qm4_mid, &parsed_ntype) == 0);
+
+    /* Commit-bit QM4 NOTIFY(CONNECTED=16384) over 3DES (matching Windows RRAS) returns 0. */
+    uint8_t deskey24[24];
+    assert(derive_p1_key(0, ike.skeyid_e, 20u, deskey24, sizeof(deskey24)) == 0);
+    size_t qm4_3des_len = build_test_qm4_packet(qm4_wire, sizeof(qm4_wire), ike.icookie, ike.rcookie, qm4_mid,
+                                                IKE_N_CONNECTED, 0, 0, deskey24, qm3_iv_out, ike.skeyid_a, 0);
+    assert(sendto(fd_rx, qm4_wire, qm4_3des_len, 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+           (ssize_t)qm4_3des_len);
+    assert(ike_qm3_finish_recv_loop(fd_tx, NULL, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy),
+                                    wire, sizeof(wire), 1, qm4_mid, 0, 0, NULL, deskey24, ike.iv_phase1, ike.skeyid_a,
+                                    ike.skeyid_a_len, ike.iv_phase1, qm3_iv_out) == 0);
+
+    /* Commit-bit QM4 error notify (< 16384) fails fast with -1. */
+    size_t qm4_err_len = build_test_qm4_packet(qm4_wire, sizeof(qm4_wire), ike.icookie, ike.rcookie, qm4_mid, 14u, 128,
+                                               0, aeskey, qm3_iv_out, ike.skeyid_a, 0);
+    assert(sendto(fd_rx, qm4_wire, qm4_err_len, 0, (const struct sockaddr *)&tx_addr, tx_len) ==
+           (ssize_t)qm4_err_len);
+    assert(ike_qm3_finish_recv_loop(fd_tx, NULL, (struct sockaddr *)&peer_addr, peer_len, qm3_dummy, sizeof(qm3_dummy),
+                                    wire, sizeof(wire), 1, qm4_mid, 128, 0, aeskey, NULL, ike.iv_phase1, ike.skeyid_a,
+                                    ike.skeyid_a_len, ike.iv_phase1, qm3_iv_out) == -1);
 
     /* Phase 3 regressions: ike_send_recv_frag_ex skips NAT-T keepalives and ESP, ike_neg_recv_qm2 skips stale MM. */
     {
@@ -584,11 +691,92 @@ int main(void) {
       util_write_be32(neg.in + 24u, 28u);
       assert(sendto(fd_rx, valid_natt_ike, sizeof(valid_natt_ike), 0, (const struct sockaddr *)&tx_addr, tx_len) ==
              (ssize_t)sizeof(valid_natt_ike));
-      assert(ike_neg_recv_qm2(&neg, 28) == 28 && neg.in[18] == IKE_EXCH_QUICK);
+      assert(ike_neg_recv_qm2(&neg, 28, 0) == 28 && neg.in[18] == IKE_EXCH_QUICK);
     }
 
     close(fd_tx);
     close(fd_rx);
+  }
+
+  /* ike_build_qm1_plaintext: IPv4 + NAT-OA + port 1701, IPv6 + NAT-OA, legacy fallback, and SHA-256. */
+  {
+    uint8_t sk_a[20];
+    memset(sk_a, 0x66u, sizeof(sk_a));
+    uint8_t ni_qm[16];
+    memset(ni_qm, 0x88u, sizeof(ni_qm));
+    uint8_t esp_sa[128];
+    size_t esp_sa_len = build_p2_esp_sa(esp_sa, sizeof(esp_sa), 0x11223344u, 1);
+    assert(esp_sa_len > 0u);
+    uint8_t qm1[512];
+    size_t qm1_len = 0u;
+    uint32_t mid = 0xabcdef01u;
+
+    /* 1) IPv4 + NAT-OA + IDci port 1701. */
+    assert(ike_build_qm1_plaintext(0, sk_a, sizeof(sk_a), mid, esp_sa, esp_sa_len, ni_qm, sizeof(ni_qm), AF_INET, ip_us,
+                                   4u, ip_peer, 4u, 17u, L2TP_PORT, L2TP_PORT, 1, qm1, sizeof(qm1), &qm1_len) == 0);
+    size_t expected_v4 = 24u + (4u + esp_sa_len) + (4u + 16u) + 12u + 12u + 12u + 12u;
+    assert(qm1_len == expected_v4);
+    assert(qm1[0] == IKE_PT_SA && util_read_be16(qm1 + 2u) == 24u);
+    size_t off_ni = 24u + 4u + esp_sa_len;
+    assert(qm1[24] == IKE_PT_NONCE && qm1[off_ni] == IKE_PT_ID);
+    size_t off_idci = off_ni + 4u + 16u;
+    assert(qm1[off_idci] == IKE_PT_ID && util_read_be16(qm1 + off_idci + 2u) == 12u);
+    assert(qm1[off_idci + 4u] == 1u && qm1[off_idci + 5u] == 17u && util_read_be16(qm1 + off_idci + 6u) == 1701u);
+    assert(memcmp(qm1 + off_idci + 8u, ip_us, 4u) == 0);
+    size_t off_idcr = off_idci + 12u;
+    assert(qm1[off_idcr] == IKE_PT_NAT_OA && util_read_be16(qm1 + off_idcr + 2u) == 12u);
+    assert(qm1[off_idcr + 4u] == 1u && qm1[off_idcr + 5u] == 17u && util_read_be16(qm1 + off_idcr + 6u) == 1701u);
+    assert(memcmp(qm1 + off_idcr + 8u, ip_peer, 4u) == 0);
+    size_t off_noai = off_idcr + 12u;
+    assert(qm1[off_noai] == IKE_PT_NAT_OA && util_read_be16(qm1 + off_noai + 2u) == 12u);
+    assert(qm1[off_noai + 4u] == 1u && util_read_be16(qm1 + off_noai + 6u) == 0u &&
+           memcmp(qm1 + off_noai + 8u, ip_us, 4u) == 0);
+    size_t off_noar = off_noai + 12u;
+    assert(qm1[off_noar] == IKE_PT_NONE && util_read_be16(qm1 + off_noar + 2u) == 12u);
+    assert(qm1[off_noar + 4u] == 1u && util_read_be16(qm1 + off_noar + 6u) == 0u &&
+           memcmp(qm1 + off_noar + 8u, ip_peer, 4u) == 0);
+    uint8_t h1_in[516], h1_exp[32];
+    util_write_be32(h1_in, mid);
+    memcpy(h1_in + 4u, qm1 + 24u, qm1_len - 24u);
+    assert(prf_hmac_sha1(sk_a, sizeof(sk_a), h1_in, 4u + qm1_len - 24u, h1_exp) == 0);
+    assert(memcmp(qm1 + 4u, h1_exp, 20u) == 0);
+
+    /* 2) IPv6 + NAT-OA (24-byte NAT-OA payloads). */
+    assert(ike_build_qm1_plaintext(0, sk_a, sizeof(sk_a), mid, esp_sa, esp_sa_len, ni_qm, sizeof(ni_qm), AF_INET6,
+                                   ip6_us, 16u, ip6_peer, 16u, 17u, L2TP_PORT, L2TP_PORT, 1, qm1, sizeof(qm1),
+                                   &qm1_len) == 0);
+    assert(qm1_len == 24u + (4u + esp_sa_len) + (4u + 16u) + 24u + 24u + 24u + 24u);
+    size_t off_v6_noar = qm1_len - 24u;
+    assert(qm1[off_v6_noar] == IKE_PT_NONE && util_read_be16(qm1 + off_v6_noar + 2u) == 24u &&
+           qm1[off_v6_noar + 4u] == 5u && memcmp(qm1 + off_v6_noar + 8u, ip6_peer, 16u) == 0);
+    util_write_be32(h1_in, mid);
+    memcpy(h1_in + 4u, qm1 + 24u, qm1_len - 24u);
+    assert(prf_hmac_sha1(sk_a, sizeof(sk_a), h1_in, 4u + qm1_len - 24u, h1_exp) == 0);
+    assert(memcmp(qm1 + 4u, h1_exp, 20u) == 0);
+
+    /* 3) Legacy mode: IDci port 0, no NAT-OA, IDcr terminates chain. */
+    assert(ike_build_qm1_plaintext(0, sk_a, sizeof(sk_a), mid, esp_sa, esp_sa_len, ni_qm, sizeof(ni_qm), AF_INET, ip_us,
+                                   4u, ip_peer, 4u, 17u, 0u, L2TP_PORT, 0, qm1, sizeof(qm1), &qm1_len) == 0);
+    assert(qm1_len == 24u + (4u + esp_sa_len) + (4u + 16u) + 12u + 12u);
+    assert(util_read_be16(qm1 + off_idci + 6u) == 0u);
+    assert(qm1[off_idcr] == IKE_PT_NONE);
+    util_write_be32(h1_in, mid);
+    memcpy(h1_in + 4u, qm1 + 24u, qm1_len - 24u);
+    assert(prf_hmac_sha1(sk_a, sizeof(sk_a), h1_in, 4u + qm1_len - 24u, h1_exp) == 0);
+    assert(memcmp(qm1 + 4u, h1_exp, 20u) == 0);
+
+    /* 4) SHA-256 Phase 1 + IPv4 NAT-OA produces 36-byte HASH(1) payload. */
+    uint8_t sk_a256[32];
+    memset(sk_a256, 0x77u, sizeof(sk_a256));
+    assert(ike_build_qm1_plaintext(1, sk_a256, sizeof(sk_a256), mid, esp_sa, esp_sa_len, ni_qm, sizeof(ni_qm), AF_INET,
+                                   ip_us, 4u, ip_peer, 4u, 17u, L2TP_PORT, L2TP_PORT, 1, qm1, sizeof(qm1),
+                                   &qm1_len) == 0);
+    assert(qm1_len == 36u + (4u + esp_sa_len) + (4u + 16u) + 12u + 12u + 12u + 12u);
+    assert(qm1[0] == IKE_PT_SA && util_read_be16(qm1 + 2u) == 36u);
+    util_write_be32(h1_in, mid);
+    memcpy(h1_in + 4u, qm1 + 36u, qm1_len - 36u);
+    assert(ike_prf(1, sk_a256, sizeof(sk_a256), h1_in, 4u + qm1_len - 36u, h1_exp) == 0);
+    assert(memcmp(qm1 + 4u, h1_exp, 32u) == 0);
   }
   return 0;
 }

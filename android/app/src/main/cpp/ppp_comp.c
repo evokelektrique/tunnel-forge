@@ -249,9 +249,11 @@ int ppp_comp_mppc_compress_body(ppp_comp_state_t *s, const uint8_t *plain, size_
   *ccount_out = ccount;
 
   if (expanded) {
+    /* RFC 2118 §3 Data Expansion: flush TX history and set FLUSHED on the next outgoing packet. */
     mppc_reset_tx(m);
+    s->tx_reset_pending = 1;
     memcpy(out, plain, plain_len);
-    *flags_out = PPP_COMP_HDR_FLAG_FLUSHED;
+    *flags_out = (uint8_t)(flags & PPP_COMP_HDR_FLAG_FLUSHED);
     return (int)plain_len;
   }
 
@@ -296,15 +298,11 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
     }
   }
 
-  /* Raw bytes still fill the receive history for subsequent back-references. */
+  /* Uncompressed expansion frames bypass history insertion; sender flushes on the next packet. */
   if (!compressed) {
     if (in_len > cap)
       return PPP_COMP_ERR;
     memcpy(out, in, in_len);
-    for (size_t k = 0u; k < in_len; k++) {
-      m->rx_hist[m->rx_pos & (MPPC_HIST_SIZE - 1u)] = in[k];
-      m->rx_pos = (uint16_t)((m->rx_pos + 1u) & (MPPC_HIST_SIZE - 1u));
-    }
     s->rx_seq = (uint16_t)((pkt_ccount + 1u) & MPPC_CCOUNT_MASK);
     m->rx_packets_seen = 1;
     *out_len = in_len;
@@ -970,8 +968,8 @@ static int deflate_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t
         }
         /* Copy bytewise so self-overlapping matches read newly decoded bytes in out[]. */
         for (uint32_t k = 0u; k < mlen; k++) {
-          uint8_t byte =
-              (dist <= out_pos) ? out[out_pos - dist] : d->rx_hist[(save_rx_total - (dist - out_pos)) & (DEFLATE_WIN_MAX - 1u)];
+          uint8_t byte = (dist <= out_pos) ? out[out_pos - dist]
+                                           : d->rx_hist[(save_rx_total - (dist - out_pos)) & (DEFLATE_WIN_MAX - 1u)];
           out[out_pos++] = byte;
         }
       }
@@ -1155,8 +1153,8 @@ int ppp_comp_check_ooo_expired(ppp_comp_state_t *s, int64_t now_ms, int64_t time
   return 1;
 }
 
-int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms, uint8_t *out,
-                                     size_t cap, size_t *out_len) {
+int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms,
+                                     uint8_t *out, size_t cap, size_t *out_len) {
   if (s == NULL || !s->enabled || in == NULL || out == NULL || out_len == NULL || in_len < 3u)
     return PPP_COMP_ERR;
   if (!s->stateful || s->algo != PPP_COMP_ALGO_DEFLATE)

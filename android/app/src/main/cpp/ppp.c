@@ -895,8 +895,8 @@ static int ppp_lcp_negotiate_transport(ppp_transport_t *transport, ppp_auth_kind
       if (!lcp_peer_framing_seen) {
         lcp_peer_framing_seen = 1;
         int peer_ac = (in[0] == 0xff && in[1] == 0x03) ? 1 : 0;
-        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp peer raw addr_ctl=%d in0=%02x in1=%02x",
-                          peer_ac, in[0], in[1]);
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp lcp peer raw addr_ctl=%d in0=%02x in1=%02x", peer_ac, in[0],
+                          in[1]);
         if (peer_ac != cr_opts.include_address_control) {
           cr_opts.include_address_control = peer_ac;
           int new_plen = ppp_lcp_build_cr_ex(pkt, sizeof(pkt), id, &cr_opts);
@@ -1641,7 +1641,8 @@ static void ccp_init_neg(ppp_ccp_neg_t *c, const ppp_transport_t *transport, con
     c->in_cr_deflate = 1;
     c->our_deflate_wbits = 15u;
     c->in_cr_mppc = 1;
-    c->our_mppc_bits = MPPE_BIT_STATELESS | MPPE_BIT_MPPC;
+    /* RFC 2118 §2: standalone MPPC sets only bit 0 (0x00000001); stateless bit is MPPE-specific (RFC 3078). */
+    c->our_mppc_bits = MPPE_BIT_MPPC;
   }
 }
 
@@ -1873,8 +1874,9 @@ static int ccp_try_activate(ppp_ccp_neg_t *c, ppp_session_t *ppp) {
         ppp->ccp_rx_algo = c->rx_algo;
       }
     }
-    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "ppp ccp: SW compression active tx_algo=%d rx_algo=%d", ppp->ccp_algo,
-                      ppp->ccp_rx_algo);
+    tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG,
+                      "ppp ccp: SW compression active tx_algo=%d rx_algo=%d tx_stateful=%d rx_stateful=%d",
+                      ppp->ccp_algo, ppp->ccp_rx_algo, c->tx_stateful, c->rx_stateful);
   }
   ppp->ccp_rx_reset_pending = 0;
   ppp->ccp_rx_reset_id = 1u;
@@ -2631,8 +2633,19 @@ static int ppp_unwrap_mppe_or_comp(ppp_transport_t *transport, ppp_session_t *pp
       ppp_maybe_send_ccp_reset(transport, ppp, now_ms);
       return -1;
     }
-    if (crc != PPP_COMP_OK || ulen < 2u)
+    if (crc != PPP_COMP_OK || ulen < 2u) {
+      static time_t s_last_comp_err_log;
+      time_t now = time(NULL);
+      if (now - s_last_comp_err_log >= 3) {
+        s_last_comp_err_log = now;
+        uint16_t hdr = len >= 2u ? util_read_be16(p) : 0u;
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG,
+                          "ppp comp: decompress drop rc=%d algo=%d stateful=%d len=%zu ulen=%zu rx_seq=%u hdr=0x%04x",
+                          crc, (int)rx_comp->algo, rx_comp->stateful, len, ulen, (unsigned)rx_comp->rx_seq,
+                          (unsigned)hdr);
+      }
       return -1;
+    }
     ppp->ccp_rx_reset_pending = 0;
     *out_len = ulen;
     return 0;
@@ -2674,9 +2687,8 @@ static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_
       /* Receive timed out: flush expired MP fragments so a lost fragment cannot stall reassembly. */
       uint8_t reassembled[4200];
       size_t reasm_len = 0u;
-      int rrc =
-          ppp_mp_flush_expired(&ac->ppp->mp, (int64_t)ppp_now_ms(), PPP_MP_GAP_TIMEOUT_MS, reassembled, sizeof(reassembled),
-                               &reasm_len);
+      int rrc = ppp_mp_flush_expired(&ac->ppp->mp, (int64_t)ppp_now_ms(), PPP_MP_GAP_TIMEOUT_MS, reassembled,
+                                     sizeof(reassembled), &reasm_len);
       while (rrc == 1) {
         const uint8_t *rp = reassembled;
         size_t rlen = reasm_len;
@@ -2686,7 +2698,8 @@ static int ppp_v6_ac_recv_body(void *ctx, uint8_t *out, size_t cap, int timeout_
         if (ppp_read_protocol(rp, rlen, &rproto, &rproto_len) == 0 && rlen >= rproto_len) {
           if (rproto == PROTO_CCP) {
             ppp_handle_ccp_reset_frame(ac->transport, ac->ppp, rp + rproto_len, rlen - rproto_len);
-          } else if (rproto == PROTO_MPPE_DATA && (ac->ppp->mppe.enabled || ac->ppp->ccp_rx_algo != PPP_COMP_ALGO_NONE)) {
+          } else if (rproto == PROTO_MPPE_DATA &&
+                     (ac->ppp->mppe.enabled || ac->ppp->ccp_rx_algo != PPP_COMP_ALGO_NONE)) {
             size_t ulen = 0u;
             uint8_t inner_dec[4200];
             if (ppp_unwrap_mppe_or_comp(ac->transport, ac->ppp, rp + rproto_len, rlen - rproto_len, inner_dec,
@@ -3886,11 +3899,28 @@ static int ppp_dispatch_ppp_frame_internal(ppp_transport_t *transport, ppp_sessi
 
   /* 0x003d: RFC 1990 Multilink Protocol fragment -> reassemble then dispatch reconstructed bundle frame. */
   if (proto == PROTO_MP) {
-    if (!allow_mp || ppp == NULL || !ppp->mp.rx_enabled)
+    if (!allow_mp || ppp == NULL || !ppp->mp.rx_enabled) {
+      static time_t s_last_mp_disabled_log;
+      time_t now = time(NULL);
+      if (now - s_last_mp_disabled_log >= 3) {
+        s_last_mp_disabled_log = now;
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp mp: drop 0x003d allow_mp=%d rx_enabled=%d len=%zu", allow_mp,
+                          ppp != NULL ? ppp->mp.rx_enabled : -1, len);
+      }
       return 0;
+    }
     uint8_t reassembled[4200];
     size_t reasm_len = 0u;
     int rrc = ppp_mp_reassemble(&ppp->mp, p, len, reassembled, sizeof(reassembled), &reasm_len);
+    if (rrc < 0) {
+      static time_t s_last_mp_err_log;
+      time_t now = time(NULL);
+      if (now - s_last_mp_err_log >= 3) {
+        s_last_mp_err_log = now;
+        tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp mp: reassemble error rrc=%d short_seq=%d len=%zu", rrc,
+                          ppp->mp.rx_short_seq, len);
+      }
+    }
     return ppp_dispatch_reassembled_loop(transport, ppp, rrc, reassembled, reasm_len, sizeof(reassembled), endpoint,
                                          NULL);
   }

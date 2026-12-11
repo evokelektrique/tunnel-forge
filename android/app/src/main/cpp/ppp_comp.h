@@ -109,8 +109,8 @@ int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, siz
  * Decompress 0x00FD payload with small out-of-order buffering for stateful Deflate over UDP.
  * Returns PPP_COMP_OK, PPP_COMP_QUEUED, PPP_COMP_STALE, PPP_COMP_NEED_RESET, or PPP_COMP_ERR.
  */
-int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms, uint8_t *out,
-                                     size_t cap, size_t *out_len);
+int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms,
+                                     uint8_t *out, size_t cap, size_t *out_len);
 
 /**
  * Pop and decompress the next queued out-of-order frame matching rx_seq.

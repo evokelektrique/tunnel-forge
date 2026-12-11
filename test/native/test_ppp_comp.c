@@ -62,19 +62,28 @@ int main(void) {
       assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
     }
 
-    /* Random/incompressible data triggers anti-expansion FLUSHED uncompressed frame without breaking subsequent sync. */
+    /* Random/incompressible data triggers anti-expansion uncompressed frame and sets FLUSHED on the NEXT packet. */
     uint8_t rand_pkt[180];
     fill_incompressible_ip(rand_pkt, sizeof(rand_pkt), 0x12345678u);
     clen = ppp_comp_compress(&tx, rand_pkt, sizeof(rand_pkt), wire, sizeof(wire), &send_comp);
     assert(clen == (int)(2u + sizeof(rand_pkt)) && send_comp == 1);
     assert((wire[0] & PPP_COMP_HDR_FLAG_COMPRESSED) == 0u);
+    assert((wire[0] & PPP_COMP_HDR_FLAG_FLUSHED) == 0u);
     assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
     assert(out_len == sizeof(rand_pkt) && memcmp(out, rand_pkt, sizeof(rand_pkt)) == 0);
 
-    /* Stateful packet loss triggers PPP_COMP_NEED_RESET; TX+RX reset restores clean decompression. */
+    /* Next packet after expansion MUST carry FLUSHED per RFC 2118 §3 so stateful history stays synchronized. */
     fill_compressible_ip(plain, sizeof(plain), 0x33u);
     clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
-    assert(clen > 2);
+    assert(clen > 2 && send_comp == 1);
+    assert((wire[0] & PPP_COMP_HDR_FLAG_FLUSHED) != 0u);
+    assert((wire[0] & PPP_COMP_HDR_FLAG_COMPRESSED) != 0u);
+    assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_OK);
+    assert(out_len == sizeof(plain) && memcmp(out, plain, sizeof(plain)) == 0);
+
+    /* Stateful packet loss triggers PPP_COMP_NEED_RESET; TX+RX reset restores clean decompression. */
+    clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
+    assert(clen > 2 && (wire[0] & PPP_COMP_HDR_FLAG_FLUSHED) == 0u);
     clen = ppp_comp_compress(&tx, plain, sizeof(plain), wire, sizeof(wire), &send_comp);
     assert(clen > 2);
     assert(ppp_comp_decompress(&rx, wire, (size_t)clen, out, sizeof(out), &out_len) == PPP_COMP_NEED_RESET);
@@ -137,7 +146,10 @@ int main(void) {
 
       for (int k = 0; k < 270; k++) {
         uint8_t plain[200], cbody[256], enc[260], dec[260], out[256];
-        fill_compressible_ip(plain, sizeof(plain), (uint8_t)k);
+        if (k == 5)
+          fill_incompressible_ip(plain, sizeof(plain), 0x51525354u);
+        else
+          fill_compressible_ip(plain, sizeof(plain), (uint8_t)k);
 
         if (stateful && (tx_mppe.tx_ccount & 0xffu) == 0xffu)
           ppp_comp_note_tx_reset(&tx_comp);
