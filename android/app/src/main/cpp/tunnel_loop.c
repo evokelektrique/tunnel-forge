@@ -671,6 +671,7 @@ static int l2tp_carrier_poll_fds(void *ctx, struct pollfd out[2], int *has_buffe
   return 1;
 }
 
+/* Handle L2TP/ESP poll errors and drain up to 64 inbound ESP packets per wakeup. */
 static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int nfds, int has_buffered,
                                       packet_endpoint_t *endpoint, uint8_t *rx_buf, size_t rx_cap, int *exit_code_out,
                                       const char **close_reason_out, int *send_teardown_out) {
@@ -679,6 +680,7 @@ static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
   const int is_stream = l2tp_root_is_stream_active(s->ike.root);
 
   if ((fds[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0) {
+    /* Treat root-helper pipe hangup without pending data and fatal socket errors as network loss. */
     if (is_stream) {
       if ((fds[0].revents & POLLIN) == 0) {
         tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "l2tp root helper pipe closed revents=0x%x", fds[0].revents);
@@ -709,6 +711,7 @@ static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
     return TUNNEL_CARRIER_OK;
 
   int saw_inbound = 0;
+  /* Cap ingress burst at 64 packets so outbound TUN writes stay responsive under heavy RX. */
   for (int burst = 0; burst < 64; burst++) {
     int recv_err = 0;
     ssize_t n = tunnel_l2tp_read_next_dgram(s->ike.esp_fd, s->ike.root, is_stream, burst, rx_buf, rx_cap, &recv_err);
@@ -731,6 +734,7 @@ static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
     }
     if (n == 0)
       break;
+    /* Drop RFC 3948 1-byte NAT-T keepalives before ESP decryption to avoid false rx_esp_fail counts. */
     if (s->esp.udp_encap && esp_is_nat_keepalive_probe(rx_buf, (size_t)n))
       continue;
 
@@ -759,6 +763,7 @@ static int l2tp_carrier_handle_events(void *ctx, const struct pollfd *fds, int n
         return TUNNEL_CARRIER_STOP_LOOP;
       }
     } else {
+      /* Rate-limit decrypt failure logs to avoid logcat flooding on spoofed or stale-SPI traffic. */
       s->rx_esp_fail++;
       static time_t s_last_esp_plain_warn;
       time_t now = time(NULL);
