@@ -653,79 +653,33 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                     ? BlocBuilder<LogsBloc, LogsState>(
                         key: const ValueKey<bool>(true),
                         builder: (context, logsState) {
+                          final cs = Theme.of(context).colorScheme;
                           final hasDebugLogs = logsState.entries.isNotEmpty;
                           final compactActions =
                               MediaQuery.textScalerOf(context).scale(14) > 18;
+                          final tonalStyle = IconButton.styleFrom(
+                            backgroundColor: cs.surfaceContainerHigh,
+                            foregroundColor: cs.onSurface,
+                            disabledBackgroundColor: cs.surfaceContainerHigh
+                                .withValues(alpha: 0.45),
+                            disabledForegroundColor: cs.onSurfaceVariant
+                                .withValues(alpha: 0.45),
+                          );
+                          final activeWrapStyle = IconButton.styleFrom(
+                            backgroundColor: cs.primaryContainer,
+                            foregroundColor: cs.onPrimaryContainer,
+                          );
                           return Padding(
-                            padding: const EdgeInsetsDirectional.only(end: 4),
+                            padding: const EdgeInsetsDirectional.only(end: 8),
                             child: Row(
                               mainAxisSize: MainAxisSize.min,
                               children: [
-                                PopupMenuButton<LogDisplayLevel>(
-                                  tooltip: t.logLevel,
-                                  initialValue: logsState.level,
-                                  onSelected: (level) => context
-                                      .read<LogsBloc>()
-                                      .add(LogsLevelChangeRequested(level)),
-                                  itemBuilder: (context) => const [
-                                    PopupMenuItem<LogDisplayLevel>(
-                                      value: LogDisplayLevel.info,
-                                      child: Text('INFO'),
-                                    ),
-                                    PopupMenuItem<LogDisplayLevel>(
-                                      value: LogDisplayLevel.warning,
-                                      child: Text('WARNING'),
-                                    ),
-                                    PopupMenuItem<LogDisplayLevel>(
-                                      value: LogDisplayLevel.error,
-                                      child: Text('ERROR'),
-                                    ),
-                                    PopupMenuItem<LogDisplayLevel>(
-                                      value: LogDisplayLevel.debug,
-                                      child: Text('DEBUG'),
-                                    ),
-                                  ],
-                                  child: ConstrainedBox(
-                                    constraints: const BoxConstraints(
-                                      minWidth: 48,
-                                      minHeight: 48,
-                                    ),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 8,
-                                        vertical: 8,
-                                      ),
-                                      child: Row(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          const Icon(
-                                            Icons.filter_list_rounded,
-                                            size: 20,
-                                          ),
-                                          if (!compactActions) ...[
-                                            const SizedBox(width: 6),
-                                            Text(
-                                              logsState.levelLabel,
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .labelMedium
-                                                  ?.copyWith(
-                                                    color: Theme.of(context)
-                                                        .colorScheme
-                                                        .onSurfaceVariant,
-                                                  ),
-                                            ),
-                                          ],
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                ),
                                 if (compactActions)
                                   PopupMenuButton<String>(
                                     tooltip: MaterialLocalizations.of(
                                       context,
                                     ).moreButtonTooltip,
+                                    style: tonalStyle,
                                     onSelected: (action) {
                                       switch (action) {
                                         case 'wrap':
@@ -765,10 +719,13 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                                     icon: const Icon(Icons.more_vert),
                                   )
                                 else ...[
-                                  IconButton(
+                                  IconButton.filledTonal(
                                     tooltip: logsState.wordWrap
                                         ? t.wordWrapOff
                                         : t.wordWrapOn,
+                                    style: logsState.wordWrap
+                                        ? activeWrapStyle
+                                        : tonalStyle,
                                     onPressed: () => context
                                         .read<LogsBloc>()
                                         .add(const LogsWordWrapToggled()),
@@ -778,15 +735,19 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                                           : Icons.swap_horiz,
                                     ),
                                   ),
-                                  IconButton(
+                                  const SizedBox(width: 4),
+                                  IconButton.filledTonal(
                                     tooltip: t.shareDebugLogs,
+                                    style: tonalStyle,
                                     onPressed: hasDebugLogs
                                         ? () => _shareDebugLogs(logsState)
                                         : null,
                                     icon: const Icon(Icons.ios_share_rounded),
                                   ),
-                                  IconButton(
+                                  const SizedBox(width: 4),
+                                  IconButton.filledTonal(
                                     tooltip: t.clear,
+                                    style: tonalStyle,
                                     onPressed: logsState.entries.isEmpty
                                         ? null
                                         : _clearLogs,
@@ -902,6 +863,10 @@ class _VpnHomePageViewState extends State<_VpnHomePageView>
                           onJumpToLatest: _jumpLogsToBottom,
                           wordWrap: logsState.wordWrap,
                           hasAnyLogs: logsState.entries.isNotEmpty,
+                          selectedLevel: logsState.level,
+                          onLevelChanged: (level) => context
+                              .read<LogsBloc>()
+                              .add(LogsLevelChangeRequested(level)),
                         ),
                       ),
                       _ => SettingsPanel(

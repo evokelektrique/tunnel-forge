@@ -17,15 +17,15 @@ abstract final class AppPalette {
   static const Color lightError = Color(0xFFB71C1C);
   static const Color lightOnError = Colors.white;
   static const Color lightSurface = Color(0xFFF6F7F8);
-  static const Color lightSurfaceDim = Color(0xFFF0F2F4);
+  static const Color lightSurfaceDim = Color(0xFFEEF1F3);
   static const Color lightSurfaceBright = Colors.white;
   static const Color lightSurfaceContainerLowest = Colors.white;
   static const Color lightSurfaceContainerLow = Color(0xFFF8FAFB);
   static const Color lightSurfaceContainer = Color(0xFFFFFFFF);
-  static const Color lightSurfaceContainerHigh = Color(0xFFF1F3F4);
-  static const Color lightSurfaceContainerHighest = Color(0xFFE7EAEC);
+  static const Color lightSurfaceContainerHigh = Color(0xFFEDF0F2);
+  static const Color lightSurfaceContainerHighest = Color(0xFFE4E8EC);
   static const Color lightOnSurface = Color(0xFF12161B);
-  static const Color lightOnSurfaceVariant = Color(0xFF5D6976);
+  static const Color lightOnSurfaceVariant = Color(0xFF535E6B);
   static const Color lightOutline = Color(0xFF707A86);
   static const Color lightOutlineVariant = Color(0xFFD3D9E0);
   static const Color darkPrimary = Color(0xFFECEFF2);
@@ -47,11 +47,11 @@ abstract final class AppPalette {
   static const Color darkSurfaceBright = Color(0xFF191E24);
   static const Color darkSurfaceContainerLowest = Color(0xFF0A0D10);
   static const Color darkSurfaceContainerLow = Color(0xFF12161B);
-  static const Color darkSurfaceContainer = Color(0xFF151A1F);
-  static const Color darkSurfaceContainerHigh = Color(0xFF1B2127);
-  static const Color darkSurfaceContainerHighest = Color(0xFF222A32);
+  static const Color darkSurfaceContainer = Color(0xFF161B21);
+  static const Color darkSurfaceContainerHigh = Color(0xFF1D242C);
+  static const Color darkSurfaceContainerHighest = Color(0xFF252D37);
   static const Color darkOnSurface = Color(0xFFF3F5F7);
-  static const Color darkOnSurfaceVariant = Color(0xFFA6B0BA);
+  static const Color darkOnSurfaceVariant = Color(0xFFB0BAC4);
   static const Color darkOutline = Color(0xFF7A8694);
   static const Color darkOutlineVariant = Color(0xFF2A323A);
 }
@@ -338,12 +338,16 @@ ThemeData appTheme(
       : (brightness == Brightness.light
             ? const AppSemanticColors.light()
             : const AppSemanticColors.dark());
-  final inputBorderWidth = highContrast ? 1.5 : 1.0;
+  final errorBorderWidth = highContrast ? 1.5 : 1.2;
   final focusedBorderWidth = highContrast ? 2.2 : 1.6;
-  final inputBorder = OutlineInputBorder(
-    borderRadius: BorderRadius.circular(12),
-    borderSide: BorderSide(color: scheme.outline, width: inputBorderWidth),
+  final inputBorder = _FilledRoundedInputBorder(
+    borderSide: highContrast
+        ? BorderSide(color: scheme.outline, width: 1.5)
+        : BorderSide.none,
   );
+  final groupBorder = highContrast
+      ? BorderSide(color: scheme.outline, width: 1.2)
+      : BorderSide.none;
   return ThemeData(
     colorScheme: scheme,
     fontFamily: fontFamily,
@@ -379,20 +383,40 @@ ThemeData appTheme(
     ),
     bottomSheetTheme: BottomSheetThemeData(
       backgroundColor: brightness == Brightness.light
-          ? scheme.surfaceContainerLow
-          : scheme.surfaceContainer,
+          ? scheme.surfaceDim
+          : scheme.surface,
       surfaceTintColor: Colors.transparent,
+      dragHandleColor: scheme.onSurfaceVariant.withValues(alpha: 0.45),
+      dragHandleSize: const Size(36, 4),
       shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
+        borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+      ),
+    ),
+    dialogTheme: DialogThemeData(
+      backgroundColor: scheme.surfaceContainerHigh,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(28),
+        side: groupBorder,
+      ),
+    ),
+    popupMenuTheme: PopupMenuThemeData(
+      color: scheme.surfaceContainerHigh,
+      surfaceTintColor: Colors.transparent,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(18),
+        side: groupBorder,
       ),
     ),
     inputDecorationTheme: InputDecorationTheme(
       filled: true,
-      fillColor: scheme.surfaceContainer,
-      isDense: true,
-      constraints: const BoxConstraints(minHeight: 48),
+      fillColor: scheme.surfaceContainerHigh,
+      isDense: false,
+      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+      constraints: const BoxConstraints(minHeight: 56),
       border: inputBorder,
       enabledBorder: inputBorder,
+      disabledBorder: inputBorder,
       focusedBorder: inputBorder.copyWith(
         borderSide: BorderSide(
           color: scheme.primary,
@@ -400,7 +424,7 @@ ThemeData appTheme(
         ),
       ),
       errorBorder: inputBorder.copyWith(
-        borderSide: BorderSide(color: scheme.error, width: inputBorderWidth),
+        borderSide: BorderSide(color: scheme.error, width: errorBorderWidth),
       ),
       focusedErrorBorder: inputBorder.copyWith(
         borderSide: BorderSide(color: scheme.error, width: focusedBorderWidth),
@@ -410,7 +434,7 @@ ThemeData appTheme(
       style: FilledButton.styleFrom(
         minimumSize: const Size(48, 48),
         tapTargetSize: MaterialTapTargetSize.padded,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
+        shape: const StadiumBorder(),
         padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
       ),
     ),
@@ -418,12 +442,18 @@ ThemeData appTheme(
       style: OutlinedButton.styleFrom(
         minimumSize: const Size(48, 48),
         tapTargetSize: MaterialTapTargetSize.padded,
+        shape: const StadiumBorder(),
+        side: BorderSide(
+          color: highContrast ? scheme.outline : scheme.outlineVariant,
+        ),
+        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
       ),
     ),
     textButtonTheme: TextButtonThemeData(
       style: TextButton.styleFrom(
         minimumSize: const Size(48, 48),
         tapTargetSize: MaterialTapTargetSize.padded,
+        shape: const StadiumBorder(),
       ),
     ),
     iconButtonTheme: IconButtonThemeData(
@@ -432,14 +462,87 @@ ThemeData appTheme(
         tapTargetSize: MaterialTapTargetSize.padded,
       ),
     ),
+    switchTheme: SwitchThemeData(
+      thumbIcon: WidgetStateProperty.resolveWith<Icon?>((states) {
+        if (!states.contains(WidgetState.selected)) return null;
+        return Icon(Icons.check, size: 16, color: scheme.primary);
+      }),
+      thumbColor: WidgetStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return scheme.onSurface.withValues(alpha: 0.38);
+        }
+        return states.contains(WidgetState.selected)
+            ? scheme.onPrimary
+            : scheme.outline;
+      }),
+      trackColor: WidgetStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(WidgetState.disabled)) {
+          return scheme.surfaceContainerHighest;
+        }
+        return states.contains(WidgetState.selected)
+            ? scheme.primary
+            : scheme.surfaceContainerHighest;
+      }),
+      trackOutlineColor: WidgetStateProperty.resolveWith<Color?>((states) {
+        if (states.contains(WidgetState.selected)) return Colors.transparent;
+        return highContrast ? scheme.outline : scheme.outlineVariant;
+      }),
+    ),
+    chipTheme: ChipThemeData(
+      shape: const StadiumBorder(),
+      showCheckmark: false,
+      backgroundColor: scheme.surfaceContainerHigh,
+      selectedColor: scheme.primary,
+      secondarySelectedColor: scheme.primary,
+      side: BorderSide(
+        color: highContrast ? scheme.outline : scheme.outlineVariant,
+      ),
+      labelStyle: baseText.labelLarge?.copyWith(color: scheme.onSurface),
+      secondaryLabelStyle: baseText.labelLarge?.copyWith(
+        color: scheme.onPrimary,
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+    ),
+    segmentedButtonTheme: SegmentedButtonThemeData(
+      style: ButtonStyle(
+        shape: const WidgetStatePropertyAll(StadiumBorder()),
+        minimumSize: const WidgetStatePropertyAll(Size(48, 48)),
+        tapTargetSize: MaterialTapTargetSize.padded,
+        backgroundColor: WidgetStateProperty.resolveWith<Color?>((states) {
+          return states.contains(WidgetState.selected)
+              ? scheme.primaryContainer
+              : scheme.surfaceContainer;
+        }),
+        foregroundColor: WidgetStateProperty.resolveWith<Color?>((states) {
+          return states.contains(WidgetState.selected)
+              ? scheme.onPrimaryContainer
+              : scheme.onSurface;
+        }),
+        side: WidgetStatePropertyAll(
+          BorderSide(
+            color: highContrast ? scheme.outline : scheme.outlineVariant,
+          ),
+        ),
+      ),
+    ),
+    tabBarTheme: TabBarThemeData(
+      dividerColor: Colors.transparent,
+      indicatorSize: TabBarIndicatorSize.tab,
+      splashBorderRadius: BorderRadius.circular(999),
+      indicator: BoxDecoration(
+        color: scheme.primaryContainer,
+        borderRadius: BorderRadius.circular(999),
+        border: highContrast ? Border.all(color: scheme.outline) : null,
+      ),
+      labelColor: scheme.onPrimaryContainer,
+      unselectedLabelColor: scheme.onSurfaceVariant,
+    ),
     cardTheme: CardThemeData(
       color: scheme.surfaceContainer,
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
-        borderRadius: BorderRadius.circular(18),
-        side: highContrast
-            ? BorderSide(color: scheme.outline, width: 1.2)
-            : BorderSide.none,
+        borderRadius: BorderRadius.circular(20),
+        side: groupBorder,
       ),
       margin: EdgeInsets.zero,
     ),
@@ -448,16 +551,14 @@ ThemeData appTheme(
       elevation: 0,
       backgroundColor: scheme.surfaceContainerHigh,
       surfaceTintColor: Colors.transparent,
-      indicatorColor: scheme.secondaryContainer,
+      indicatorColor: scheme.primaryContainer,
       indicatorShape: const StadiumBorder(),
       labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
       iconTheme: WidgetStateProperty.resolveWith<IconThemeData?>((states) {
         final selected = states.contains(WidgetState.selected);
         return IconThemeData(
           size: 24,
-          color: selected
-              ? scheme.onSecondaryContainer
-              : scheme.onSurfaceVariant,
+          color: selected ? scheme.onPrimaryContainer : scheme.onSurfaceVariant,
         );
       }),
       labelTextStyle: WidgetStateProperty.resolveWith<TextStyle?>((states) {
@@ -470,4 +571,103 @@ ThemeData appTheme(
     ),
     snackBarTheme: const SnackBarThemeData(behavior: SnackBarBehavior.floating),
   );
+}
+
+/// Soft-filled rounded input border that seats floating labels inside the container.
+class _FilledRoundedInputBorder extends InputBorder {
+  const _FilledRoundedInputBorder({
+    super.borderSide = BorderSide.none,
+    this.borderRadius = const BorderRadius.all(Radius.circular(16)),
+  });
+
+  final BorderRadius borderRadius;
+
+  @override
+  bool get isOutline => false;
+
+  @override
+  EdgeInsetsGeometry get dimensions => EdgeInsets.zero;
+
+  @override
+  _FilledRoundedInputBorder copyWith({
+    BorderSide? borderSide,
+    BorderRadius? borderRadius,
+  }) {
+    return _FilledRoundedInputBorder(
+      borderSide: borderSide ?? this.borderSide,
+      borderRadius: borderRadius ?? this.borderRadius,
+    );
+  }
+
+  @override
+  ShapeBorder scale(double t) {
+    return _FilledRoundedInputBorder(
+      borderSide: borderSide.scale(t),
+      borderRadius: borderRadius * t,
+    );
+  }
+
+  @override
+  ShapeBorder? lerpFrom(ShapeBorder? a, double t) {
+    if (a is _FilledRoundedInputBorder) {
+      return _FilledRoundedInputBorder(
+        borderSide: BorderSide.lerp(a.borderSide, borderSide, t),
+        borderRadius: BorderRadius.lerp(a.borderRadius, borderRadius, t)!,
+      );
+    }
+    return super.lerpFrom(a, t);
+  }
+
+  @override
+  ShapeBorder? lerpTo(ShapeBorder? b, double t) {
+    if (b is _FilledRoundedInputBorder) {
+      return _FilledRoundedInputBorder(
+        borderSide: BorderSide.lerp(borderSide, b.borderSide, t),
+        borderRadius: BorderRadius.lerp(borderRadius, b.borderRadius, t)!,
+      );
+    }
+    return super.lerpTo(b, t);
+  }
+
+  @override
+  Path getInnerPath(Rect rect, {TextDirection? textDirection}) {
+    final rrect = borderRadius
+        .resolve(textDirection)
+        .toRRect(rect)
+        .deflate(borderSide.width);
+    return Path()..addRRect(rrect);
+  }
+
+  @override
+  Path getOuterPath(Rect rect, {TextDirection? textDirection}) {
+    return Path()..addRRect(borderRadius.resolve(textDirection).toRRect(rect));
+  }
+
+  @override
+  void paint(
+    Canvas canvas,
+    Rect rect, {
+    double? gapStart,
+    double gapExtent = 0.0,
+    double gapPercentage = 0.0,
+    TextDirection? textDirection,
+  }) {
+    if (borderSide.style == BorderStyle.none || borderSide.width == 0) return;
+    final rrect = borderRadius
+        .resolve(textDirection)
+        .toRRect(rect)
+        .deflate(borderSide.width / 2.0);
+    canvas.drawRRect(rrect, borderSide.toPaint());
+  }
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _FilledRoundedInputBorder &&
+        other.borderSide == borderSide &&
+        other.borderRadius == borderRadius;
+  }
+
+  @override
+  int get hashCode => Object.hash(borderSide, borderRadius);
 }

@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 /// Shared selectable card tile used by Onboarding and the language picker.
@@ -11,77 +11,80 @@ class LanguageChoiceTile extends StatelessWidget {
     required this.title,
     required this.selected,
     required this.onTap,
+    this.shape,
   });
 
   final Locale? locale;
   final String title;
   final bool selected;
   final VoidCallback onTap;
+  final ShapeBorder? shape;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final semanticColors =
-        Theme.of(context).extension<AppSemanticColors>() ??
-        AppSemanticColors.fallback(Theme.of(context).brightness);
-    final borderColor = selected
-        ? semanticColors.connected
-        : colorScheme.outlineVariant.withValues(alpha: 0.72);
+    final highContrast = MediaQuery.highContrastOf(context);
     final backgroundColor = selected
-        ? semanticColors.connected.withValues(alpha: 0.10)
-        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.42);
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainer;
+    final titleColor = selected
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurface;
+    final effectiveShape =
+        shape ??
+        RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(kM3GroupOuterRadius),
+          side: selected && highContrast
+              ? BorderSide(color: colorScheme.primary, width: 1.5)
+              : m3GroupBorderSide(context),
+        );
     final direction = locale == null
         ? Directionality.of(context)
         : AppLanguageController.textDirectionFor(locale!);
-    final disableAnimations = MediaQuery.disableAnimationsOf(context);
 
     return Semantics(
       button: true,
       selected: selected,
       inMutuallyExclusiveGroup: true,
       child: Material(
-        color: Colors.transparent,
+        color: backgroundColor,
+        surfaceTintColor: Colors.transparent,
+        shape: effectiveShape,
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(18),
-          child: AnimatedContainer(
-            duration: disableAnimations
-                ? Duration.zero
-                : const Duration(milliseconds: 180),
-            constraints: const BoxConstraints(minHeight: 48),
-            width: double.infinity,
-            alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-            decoration: BoxDecoration(
-              color: backgroundColor,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: borderColor, width: selected ? 2 : 1),
-            ),
-            child: Directionality(
-              textDirection: direction,
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                mainAxisAlignment: MainAxisAlignment.center,
-                children: [
-                  Flexible(
-                    child: Text(
-                      title,
-                      textAlign: TextAlign.center,
-                      style: textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w800,
+          customBorder: effectiveShape,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 54),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+              child: Directionality(
+                textDirection: direction,
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        title,
+                        textAlign: TextAlign.start,
+                        style: textTheme.titleMedium?.copyWith(
+                          color: titleColor,
+                          fontWeight: selected
+                              ? FontWeight.w700
+                              : FontWeight.w600,
+                        ),
                       ),
                     ),
-                  ),
-                  if (selected) ...[
-                    const SizedBox(width: 8),
-                    Icon(
-                      Icons.check_rounded,
-                      size: 20,
-                      color: semanticColors.connected,
-                    ),
+                    if (selected) ...[
+                      const SizedBox(width: 12),
+                      Icon(
+                        Icons.check_rounded,
+                        size: 20,
+                        color: colorScheme.onPrimaryContainer,
+                      ),
+                    ],
                   ],
-                ],
+                ),
               ),
             ),
           ),
@@ -174,6 +177,15 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
     final selectedTag = widget.selectedLocale == null
         ? null
         : AppLanguageController.localeTag(widget.selectedLocale!);
+    final highContrast = MediaQuery.highContrastOf(context);
+    final searchBorder = OutlineInputBorder(
+      borderRadius: BorderRadius.circular(999),
+      borderSide: highContrast
+          ? BorderSide(color: colorScheme.outline, width: 1.5)
+          : BorderSide.none,
+    );
+    final totalOptions = (showSystemDefault ? 1 : 0) + filteredLocales.length;
+    final side = m3GroupBorderSide(context);
 
     return SafeArea(
       child: ConstrainedBox(
@@ -209,6 +221,16 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                   decoration: InputDecoration(
                     hintText: t.searchLanguages,
                     prefixIcon: const Icon(Icons.search),
+                    filled: true,
+                    fillColor: colorScheme.surfaceContainerHigh,
+                    border: searchBorder,
+                    enabledBorder: searchBorder,
+                    focusedBorder: searchBorder.copyWith(
+                      borderSide: BorderSide(
+                        color: colorScheme.primary,
+                        width: 1.6,
+                      ),
+                    ),
                     suffixIcon: _query.isEmpty
                         ? null
                         : IconButton(
@@ -224,7 +246,7 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                 const SizedBox(height: 12),
               ],
               Flexible(
-                child: !showSystemDefault && filteredLocales.isEmpty
+                child: totalOptions == 0
                     ? Padding(
                         padding: const EdgeInsets.symmetric(vertical: 24),
                         child: Semantics(
@@ -247,12 +269,18 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                               locale: null,
                               title: t.systemDefaultLanguage,
                               selected: selectedTag == null,
+                              shape: m3GroupItemShape(
+                                0,
+                                totalOptions,
+                                side: side,
+                              ),
                               onTap: () {
                                 widget.onSelected(null);
                                 Navigator.of(context).pop();
                               },
                             ),
-                            const SizedBox(height: 10),
+                            if (filteredLocales.isNotEmpty)
+                              const SizedBox(height: kM3GroupGap),
                           ],
                           for (var i = 0; i < filteredLocales.length; i++) ...[
                             LanguageChoiceTile(
@@ -268,13 +296,18 @@ class _LanguagePickerSheetState extends State<_LanguagePickerSheet> {
                                   AppLanguageController.localeTag(
                                     filteredLocales[i],
                                   ),
+                              shape: m3GroupItemShape(
+                                (showSystemDefault ? 1 : 0) + i,
+                                totalOptions,
+                                side: side,
+                              ),
                               onTap: () {
                                 widget.onSelected(filteredLocales[i]);
                                 Navigator.of(context).pop();
                               },
                             ),
                             if (i < filteredLocales.length - 1)
-                              const SizedBox(height: 10),
+                              const SizedBox(height: kM3GroupGap),
                           ],
                         ],
                       ),

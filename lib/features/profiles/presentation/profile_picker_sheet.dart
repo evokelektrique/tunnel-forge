@@ -15,7 +15,9 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
@@ -699,6 +701,10 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
     final addButton = PopupMenuButton<_AddProfileAction>(
       tooltip: t.addProfile,
       icon: const Icon(Icons.add),
+      style: IconButton.styleFrom(
+        backgroundColor: cs.primaryContainer,
+        foregroundColor: cs.onPrimaryContainer,
+      ),
       onSelected: (action) async {
         _exitMultiSelect();
         switch (action) {
@@ -750,7 +756,7 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
 
     if (!isMultiSelect) {
       return Padding(
-        padding: const EdgeInsets.fromLTRB(16, 0, 8, 8),
+        padding: const EdgeInsets.fromLTRB(20, 0, 12, 8),
         child: Row(
           children: [
             Expanded(
@@ -765,8 +771,16 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
       );
     }
 
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(4, 0, 8, 8),
+    return Container(
+      margin: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+      decoration: BoxDecoration(
+        color: cs.surfaceContainerHigh,
+        borderRadius: BorderRadius.circular(20),
+        border: MediaQuery.highContrastOf(context)
+            ? Border.all(color: cs.outline, width: 1.2)
+            : null,
+      ),
       child: Row(
         children: [
           IconButton(
@@ -919,105 +933,127 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
           key: ValueKey<String>(profile.id),
           index: i,
           enabled: isMultiSelect && canReorder && !state.loading,
-          child: _HoldToSelectTile(
-            index: i,
-            canReorder: canReorder,
-            enabled: !state.loading,
-            multiSelect: isMultiSelect,
-            checked: isChecked,
-            active: isActive,
-            title: profile.displayName,
-            subtitle: profile.server,
-            protocol: profile.protocol,
-            onHoldTriggered: () => _enterMultiSelect(profile.id),
-            onTap: () {
-              if (isMultiSelect) {
-                _toggleSelection(profile.id, visibleProfiles);
-              } else {
-                _selectProfile(profile.id);
-              }
-            },
-            trailing: isMultiSelect
-                ? null
-                : Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      IconButton(
-                        key: ValueKey<String>('favorite_button_${profile.id}'),
-                        tooltip: profile.favorite
-                            ? t.removeFromFavorites
-                            : t.addToFavorites,
-                        constraints: _kCompactButtonConstraints,
-                        padding: _kCompactButtonPadding,
-                        icon: Icon(
-                          profile.favorite
-                              ? Icons.star_rounded
-                              : Icons.star_border_rounded,
-                          color: starColor,
-                        ),
-                        onPressed: state.loading
-                            ? null
-                            : () => _profilesBloc.add(
-                                ProfilesFavoriteToggled(profile.id),
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              i == 0 ? 4 : 0,
+              16,
+              i == section.length - 1 ? 6 : kM3GroupGap,
+            ),
+            child: Material(
+              color: (isMultiSelect ? isChecked : isActive)
+                  ? cs.primaryContainer
+                  : cs.surfaceContainer,
+              surfaceTintColor: Colors.transparent,
+              shape: m3GroupItemShape(
+                i,
+                section.length,
+                side: m3GroupBorderSide(context),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: _HoldToSelectTile(
+                index: i,
+                canReorder: canReorder,
+                enabled: !state.loading,
+                multiSelect: isMultiSelect,
+                checked: isChecked,
+                active: isActive,
+                title: profile.displayName,
+                subtitle: profile.server,
+                protocol: profile.protocol,
+                onHoldTriggered: () => _enterMultiSelect(profile.id),
+                onTap: () {
+                  if (isMultiSelect) {
+                    _toggleSelection(profile.id, visibleProfiles);
+                  } else {
+                    _selectProfile(profile.id);
+                  }
+                },
+                trailing: isMultiSelect
+                    ? null
+                    : Row(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          IconButton(
+                            key: ValueKey<String>(
+                              'favorite_button_${profile.id}',
+                            ),
+                            tooltip: profile.favorite
+                                ? t.removeFromFavorites
+                                : t.addToFavorites,
+                            constraints: _kCompactButtonConstraints,
+                            padding: _kCompactButtonPadding,
+                            icon: Icon(
+                              profile.favorite
+                                  ? Icons.star_rounded
+                                  : Icons.star_border_rounded,
+                              color: starColor,
+                            ),
+                            onPressed: state.loading
+                                ? null
+                                : () => _profilesBloc.add(
+                                    ProfilesFavoriteToggled(profile.id),
+                                  ),
+                          ),
+                          PopupMenuButton<_ProfileTileAction>(
+                            tooltip: t.profileActions,
+                            enabled: !state.loading,
+                            onSelected: (action) async {
+                              switch (action) {
+                                case _ProfileTileAction.edit:
+                                  _openEditor(profileId: profile.id);
+                                  break;
+                                case _ProfileTileAction.copyShareLink:
+                                  _profilesBloc.add(
+                                    ProfilesCopyShareLinkRequested(profile.id),
+                                  );
+                                  break;
+                                case _ProfileTileAction.exportFile:
+                                  _profilesBloc.add(
+                                    ProfilesExportFileRequested(profile.id),
+                                  );
+                                  break;
+                                case _ProfileTileAction.delete:
+                                  await _confirmDeleteProfiles([profile.id]);
+                                  break;
+                              }
+                            },
+                            itemBuilder: (context) => [
+                              PopupMenuItem<_ProfileTileAction>(
+                                value: _ProfileTileAction.edit,
+                                child: _PopupMenuIconLabel(
+                                  icon: Icons.edit_outlined,
+                                  label: t.editProfile,
+                                ),
                               ),
-                      ),
-                      PopupMenuButton<_ProfileTileAction>(
-                        tooltip: t.profileActions,
-                        enabled: !state.loading,
-                        onSelected: (action) async {
-                          switch (action) {
-                            case _ProfileTileAction.edit:
-                              _openEditor(profileId: profile.id);
-                              break;
-                            case _ProfileTileAction.copyShareLink:
-                              _profilesBloc.add(
-                                ProfilesCopyShareLinkRequested(profile.id),
-                              );
-                              break;
-                            case _ProfileTileAction.exportFile:
-                              _profilesBloc.add(
-                                ProfilesExportFileRequested(profile.id),
-                              );
-                              break;
-                            case _ProfileTileAction.delete:
-                              await _confirmDeleteProfiles([profile.id]);
-                              break;
-                          }
-                        },
-                        itemBuilder: (context) => [
-                          PopupMenuItem<_ProfileTileAction>(
-                            value: _ProfileTileAction.edit,
-                            child: _PopupMenuIconLabel(
-                              icon: Icons.edit_outlined,
-                              label: t.editProfile,
-                            ),
-                          ),
-                          PopupMenuItem<_ProfileTileAction>(
-                            value: _ProfileTileAction.copyShareLink,
-                            child: _PopupMenuIconLabel(
-                              icon: Icons.link_outlined,
-                              label: t.copyShareLink,
-                            ),
-                          ),
-                          PopupMenuItem<_ProfileTileAction>(
-                            value: _ProfileTileAction.exportFile,
-                            child: _PopupMenuIconLabel(
-                              icon: Icons.file_download_outlined,
-                              label: t.exportTfp,
-                            ),
-                          ),
-                          PopupMenuItem<_ProfileTileAction>(
-                            value: _ProfileTileAction.delete,
-                            child: _PopupMenuIconLabel(
-                              icon: Icons.delete_outline,
-                              label: t.deleteProfile,
-                              color: cs.error,
-                            ),
+                              PopupMenuItem<_ProfileTileAction>(
+                                value: _ProfileTileAction.copyShareLink,
+                                child: _PopupMenuIconLabel(
+                                  icon: Icons.link_outlined,
+                                  label: t.copyShareLink,
+                                ),
+                              ),
+                              PopupMenuItem<_ProfileTileAction>(
+                                value: _ProfileTileAction.exportFile,
+                                child: _PopupMenuIconLabel(
+                                  icon: Icons.file_download_outlined,
+                                  label: t.exportTfp,
+                                ),
+                              ),
+                              PopupMenuItem<_ProfileTileAction>(
+                                value: _ProfileTileAction.delete,
+                                child: _PopupMenuIconLabel(
+                                  icon: Icons.delete_outline,
+                                  label: t.deleteProfile,
+                                  color: cs.error,
+                                ),
+                              ),
+                            ],
                           ),
                         ],
                       ),
-                    ],
-                  ),
+              ),
+            ),
           ),
         );
       },
@@ -1091,11 +1127,14 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
 
     return Container(
       key: ValueKey<String>('subscription_header_${subscription.id}'),
-      margin: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-      padding: const EdgeInsets.fromLTRB(12, 8, 4, 8),
+      margin: const EdgeInsets.fromLTRB(16, 8, 16, 6),
+      padding: const EdgeInsets.fromLTRB(16, 10, 8, 10),
       decoration: BoxDecoration(
         color: cs.surfaceContainerHigh,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(20),
+        border: MediaQuery.highContrastOf(context)
+            ? Border.all(color: cs.outline, width: 1.2)
+            : null,
       ),
       child: Row(
         children: [
@@ -1220,19 +1259,26 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
       children: [
         _buildHeader(context, state, visibleProfiles, selectedIds),
         if (hasTabs)
-          TabBar(
-            key: const Key('profile_tabs'),
-            controller: _tabController,
-            isScrollable: true,
-            tabAlignment: TabAlignment.start,
-            tabs: [
-              Tab(key: const Key('profile_tab_local'), text: t.localTab),
-              for (final sub in state.subscriptions)
-                Tab(
-                  key: ValueKey<String>('profile_tab_${sub.id}'),
-                  text: sub.name,
-                ),
-            ],
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            child: TabBar(
+              key: const Key('profile_tabs'),
+              controller: _tabController,
+              isScrollable: true,
+              tabAlignment: TabAlignment.start,
+              indicatorPadding: const EdgeInsets.symmetric(
+                horizontal: 2,
+                vertical: 4,
+              ),
+              tabs: [
+                Tab(key: const Key('profile_tab_local'), text: t.localTab),
+                for (final sub in state.subscriptions)
+                  Tab(
+                    key: ValueKey<String>('profile_tab_${sub.id}'),
+                    text: sub.name,
+                  ),
+              ],
+            ),
           ),
         if (activeSubscription != null)
           _buildSubscriptionStrip(
@@ -1277,11 +1323,9 @@ class _ProfilePickerSheetState extends State<ProfilePickerSheet>
                       ),
                     if (favorites.isNotEmpty && others.isNotEmpty)
                       const SliverToBoxAdapter(
-                        child: Divider(
+                        child: SizedBox(
+                          height: 8,
                           key: Key('favorites_divider'),
-                          height: 1,
-                          indent: 16,
-                          endIndent: 16,
                         ),
                       ),
                     if (others.isNotEmpty)
@@ -1664,7 +1708,10 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile> {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
     final tt = theme.textTheme;
-    final highlightTitle = widget.multiSelect ? widget.checked : widget.active;
+    final semanticColors =
+        theme.extension<AppSemanticColors>() ??
+        AppSemanticColors.fallback(theme.brightness);
+    final isSelected = widget.multiSelect ? widget.checked : widget.active;
 
     return Listener(
       behavior: HitTestBehavior.translucent,
@@ -1678,8 +1725,15 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile> {
             ? widget.onHoldTriggered
             : null,
         child: ListTile(
-          contentPadding: const EdgeInsetsDirectional.only(start: 32, end: 16),
-          selected: widget.multiSelect ? widget.checked : widget.active,
+          contentPadding: const EdgeInsetsDirectional.only(
+            start: 16,
+            end: 8,
+            top: 4,
+            bottom: 4,
+          ),
+          tileColor: Colors.transparent,
+          selectedTileColor: Colors.transparent,
+          selected: isSelected,
           leading: widget.multiSelect
               ? ExcludeSemantics(
                   child: Checkbox(
@@ -1693,26 +1747,39 @@ class _HoldToSelectTileState extends State<_HoldToSelectTile> {
             spacing: 8,
             runSpacing: 4,
             children: [
+              if (!widget.multiSelect && widget.active)
+                ExcludeSemantics(
+                  child: Container(
+                    width: 8,
+                    height: 8,
+                    decoration: BoxDecoration(
+                      color: semanticColors.connected,
+                      shape: BoxShape.circle,
+                    ),
+                  ),
+                ),
               Text(
                 widget.title,
                 maxLines: 2,
                 overflow: TextOverflow.ellipsis,
                 style: tt.titleSmall?.copyWith(
-                  color: highlightTitle ? cs.primary : null,
-                  fontWeight: highlightTitle ? FontWeight.w600 : null,
+                  color: isSelected ? cs.onPrimaryContainer : cs.onSurface,
+                  fontWeight: isSelected ? FontWeight.w700 : FontWeight.w600,
                 ),
               ),
               Container(
-                padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
-                decoration: BoxDecoration(
-                  color: cs.secondaryContainer,
-                  borderRadius: BorderRadius.circular(6),
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
+                decoration: ShapeDecoration(
+                  color: isSelected
+                      ? cs.surface.withValues(alpha: 0.72)
+                      : cs.surfaceContainerHighest,
+                  shape: const StadiumBorder(),
                 ),
                 child: Text(
                   widget.protocol.shortLabel,
                   style: tt.labelSmall?.copyWith(
-                    color: cs.onSecondaryContainer,
-                    fontWeight: FontWeight.w600,
+                    color: isSelected ? cs.onSurface : cs.onSurfaceVariant,
+                    fontWeight: FontWeight.w700,
                   ),
                 ),
               ),

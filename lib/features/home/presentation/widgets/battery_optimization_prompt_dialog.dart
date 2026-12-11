@@ -23,10 +23,21 @@ class BatteryOptimizationPromptDialog extends StatelessWidget {
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
       actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       icon: ExcludeSemantics(
-        child: Icon(
-          Icons.shield_outlined,
-          size: 28,
-          color: colorScheme.primary,
+        child: Center(
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: colorScheme.primaryContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            alignment: Alignment.center,
+            child: Icon(
+              Icons.shield_outlined,
+              size: 26,
+              color: colorScheme.onPrimaryContainer,
+            ),
+          ),
         ),
       ),
       title: Semantics(

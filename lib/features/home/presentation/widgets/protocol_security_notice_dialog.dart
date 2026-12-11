@@ -31,7 +31,23 @@ class ProtocolSecurityNoticeDialog extends StatelessWidget {
       contentPadding: const EdgeInsets.fromLTRB(24, 0, 24, 20),
       actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
       constraints: const BoxConstraints(minWidth: 280, maxWidth: 400),
-      icon: Icon(Icons.gpp_maybe_outlined, color: colorScheme.primary),
+      icon: ExcludeSemantics(
+        child: Center(
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: colorScheme.primaryContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            alignment: Alignment.center,
+            child: Icon(
+              Icons.gpp_maybe_outlined,
+              color: colorScheme.onPrimaryContainer,
+            ),
+          ),
+        ),
+      ),
       title: Text(t.l2tpSecurityNotice, textAlign: TextAlign.center),
       content: SingleChildScrollView(
         child: Text(t.protocolSecurityNoticeBody, style: bodyStyle),

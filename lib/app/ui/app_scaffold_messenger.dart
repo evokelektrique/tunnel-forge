@@ -114,6 +114,7 @@ class _AppToastOverlay extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final safeTop = MediaQuery.paddingOf(context).top;
+    final highContrast = MediaQuery.highContrastOf(context);
     return Stack(
       children: [
         Positioned(
@@ -142,16 +143,20 @@ class _AppToastOverlay extends StatelessWidget {
                     child: Material(
                       key: const Key('app_toast'),
                       color: backgroundColor,
-                      elevation: 6,
-                      borderRadius: BorderRadius.circular(14),
+                      elevation: 4,
+                      shape: StadiumBorder(
+                        side: highContrast
+                            ? BorderSide(color: foregroundColor, width: 1.2)
+                            : BorderSide.none,
+                      ),
                       child: ConstrainedBox(
                         constraints: const BoxConstraints(minHeight: 48),
                         child: Center(
                           widthFactor: 1,
                           child: Padding(
                             padding: const EdgeInsets.symmetric(
-                              horizontal: 16,
-                              vertical: 14,
+                              horizontal: 20,
+                              vertical: 12,
                             ),
                             child: Text(
                               message,

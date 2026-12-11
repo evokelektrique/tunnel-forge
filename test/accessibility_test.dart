@@ -645,29 +645,40 @@ void main() {
           ),
         ];
 
-        await tester.pumpWidget(
-          _wrapScreen(
-            child: Scaffold(
-              body: Builder(
-                builder: (context) {
-                  final t = Theme.of(context);
-                  return LogsPanel(
-                    logs: logs,
-                    scrollController: controller,
-                    colorScheme: t.colorScheme,
-                    textTheme: t.textTheme,
-                    stickToBottom: false,
-                    onJumpToLatest: () {},
-                    wordWrap: true,
-                    hasAnyLogs: true,
-                  );
-                },
+        for (final variant in [
+          (theme: appTheme(Brightness.light), scale: 1.0),
+          (theme: appTheme(Brightness.dark), scale: 1.0),
+          (theme: appTheme(Brightness.light, highContrast: true), scale: 2.0),
+          (theme: appTheme(Brightness.dark, highContrast: true), scale: 2.0),
+        ]) {
+          await tester.pumpWidget(
+            _wrapScreen(
+              theme: variant.theme,
+              textScale: variant.scale,
+              child: Scaffold(
+                body: Builder(
+                  builder: (context) {
+                    final t = Theme.of(context);
+                    return LogsPanel(
+                      logs: logs,
+                      scrollController: controller,
+                      colorScheme: t.colorScheme,
+                      textTheme: t.textTheme,
+                      stickToBottom: false,
+                      onJumpToLatest: () {},
+                      wordWrap: true,
+                      hasAnyLogs: true,
+                      selectedLevel: LogDisplayLevel.info,
+                      onLevelChanged: (_) {},
+                    );
+                  },
+                ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await _expectGuidelines(tester);
+          );
+          await tester.pumpAndSettle();
+          await _expectGuidelines(tester);
+        }
       });
     });
 
@@ -920,6 +931,12 @@ void main() {
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
         await _expectGuidelines(tester);
+
+        await tester.tap(find.byKey(const Key('protocol_dropdown')));
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+        expect(tester.takeException(), isNull);
+        await _expectGuidelines(tester);
       });
     });
 
@@ -973,12 +990,28 @@ void main() {
             );
             await tester.pumpAndSettle();
             expect(tester.takeException(), isNull);
+            final securityScrollable = find.descendant(
+              of: find.byKey(const Key('profile_editor_tab_view')),
+              matching: find.byWidgetPredicate(
+                (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+              ),
+            );
+            await tester.scrollUntilVisible(
+              find.byKey(const Key('import_pkcs12_button')),
+              200,
+              scrollable: securityScrollable,
+            );
             expect(
               find.byKey(const Key('import_pkcs12_button')),
               findsOneWidget,
             );
             expect(find.byKey(const Key('client_cert_card')), findsOneWidget);
             expect(find.byKey(const Key('ca_cert_card')), findsOneWidget);
+            await tester.scrollUntilVisible(
+              find.byKey(const Key('verify_server_cert_switch')),
+              200,
+              scrollable: securityScrollable,
+            );
             expect(
               find.byKey(const Key('verify_server_cert_switch')),
               findsOneWidget,

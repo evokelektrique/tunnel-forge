@@ -10,10 +10,29 @@ class TunnelErrorDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = AppL10n.of(context);
+    final cs = Theme.of(context).colorScheme;
     return AlertDialog(
       insetPadding: const EdgeInsets.symmetric(horizontal: 24, vertical: 24),
       actionsPadding: const EdgeInsets.fromLTRB(24, 0, 24, 24),
-      title: Text(failure.localizedLabel(t)),
+      icon: ExcludeSemantics(
+        child: Center(
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: cs.errorContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            alignment: Alignment.center,
+            child: Icon(
+              Icons.error_outline_rounded,
+              size: 26,
+              color: cs.onErrorContainer,
+            ),
+          ),
+        ),
+      ),
+      title: Text(failure.localizedLabel(t), textAlign: TextAlign.center),
       content: SingleChildScrollView(
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -21,9 +40,9 @@ class TunnelErrorDialog extends StatelessWidget {
           children: [
             Text(
               failure.codeLabel,
-              style: Theme.of(context).textTheme.labelMedium?.copyWith(
-                color: Theme.of(context).colorScheme.onSurfaceVariant,
-              ),
+              style: Theme.of(
+                context,
+              ).textTheme.labelMedium?.copyWith(color: cs.onSurfaceVariant),
             ),
             const SizedBox(height: 12),
             Text(failure.localizedExplanation(t)),

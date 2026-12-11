@@ -1,9 +1,9 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
-import 'package:tunnel_forge/app/theme/app_theme.dart';
 import '../bloc/onboarding_bloc.dart';
 
 class OnboardingPage extends StatefulWidget {
@@ -255,27 +255,21 @@ class _HeroSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = AppL10n.of(context);
-    final textTheme = Theme.of(context).textTheme;
-    final brightness = Theme.of(context).brightness;
-    final isInvertedHero = brightness == Brightness.dark;
-    final heroBackgroundColor = isInvertedHero
-        ? Colors.white
-        : const Color(0xFF111315);
-    final heroPrimaryTextColor = isInvertedHero ? Colors.black : Colors.white;
-    final heroSecondaryTextColor = isInvertedHero
-        ? const Color(0xFF4A4F55)
-        : Colors.white.withValues(alpha: 0.84);
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final textTheme = theme.textTheme;
+    final highContrast = MediaQuery.highContrastOf(context);
     final paragraphs = _paragraphs(t);
     final brandLineStyle =
         (compact ? textTheme.headlineSmall : textTheme.headlineMedium)
             ?.copyWith(
-              color: heroPrimaryTextColor,
+              color: cs.onSurface,
               fontWeight: FontWeight.w700,
               letterSpacing: 0,
               height: 1.15,
             );
     final supportingTextStyle = textTheme.bodyMedium?.copyWith(
-      color: heroSecondaryTextColor,
+      color: cs.onSurfaceVariant,
       height: 1.45,
     );
     final isBrandHeadline = headline == t.appTitle;
@@ -284,8 +278,9 @@ class _HeroSection extends StatelessWidget {
       width: double.infinity,
       padding: EdgeInsets.all(compact ? 20 : 24),
       decoration: BoxDecoration(
-        color: heroBackgroundColor,
+        color: cs.surfaceContainerHigh,
         borderRadius: BorderRadius.circular(28),
+        border: highContrast ? Border.all(color: cs.outline, width: 1.2) : null,
       ),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
@@ -369,14 +364,23 @@ class _NoticePanel extends StatelessWidget {
             checked: state.checkboxChecked,
             label: checkboxLabel,
             child: Material(
-              color: Colors.transparent,
+              color: Theme.of(context).colorScheme.surfaceContainer,
+              surfaceTintColor: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(20),
+                side: m3GroupBorderSide(context),
+              ),
+              clipBehavior: Clip.antiAlias,
               child: InkWell(
-                borderRadius: BorderRadius.circular(14),
+                borderRadius: BorderRadius.circular(20),
                 onTap: () => onCheckboxChanged(!state.checkboxChecked),
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(minHeight: 48),
                   child: Padding(
-                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 14,
+                      vertical: 12,
+                    ),
                     child: Row(
                       crossAxisAlignment: CrossAxisAlignment.center,
                       children: [
@@ -389,7 +393,7 @@ class _NoticePanel extends StatelessWidget {
                               value: state.checkboxChecked,
                               onChanged: onCheckboxChanged,
                               shape: RoundedRectangleBorder(
-                                borderRadius: BorderRadius.circular(5),
+                                borderRadius: BorderRadius.circular(6),
                               ),
                               visualDensity: VisualDensity.compact,
                               materialTapTargetSize:
@@ -449,13 +453,16 @@ class _LanguageChoiceList extends StatelessWidget {
         ? null
         : AppLanguageController.localeTag(selectedLocale!);
 
-    Widget buildTile(Locale? locale) {
+    final side = m3GroupBorderSide(context);
+    Widget buildTile(Locale? locale, int index) {
+      final shape = m3GroupItemShape(index, locales.length, side: side);
       if (locale == null) {
         return LanguageChoiceTile(
           key: const Key('language_choice_system'),
           locale: null,
           title: t.systemDefaultLanguage,
           selected: selectedTag == null,
+          shape: shape,
           onTap: () => onLocaleChanged(null),
         );
       }
@@ -465,6 +472,7 @@ class _LanguageChoiceList extends StatelessWidget {
         locale: locale,
         title: AppLanguageController.nativeNameFor(locale),
         selected: selectedTag == tag,
+        shape: shape,
         onTap: () => onLocaleChanged(locale),
       );
     }
@@ -474,8 +482,8 @@ class _LanguageChoiceList extends StatelessWidget {
         mainAxisSize: MainAxisSize.min,
         children: [
           for (var i = 0; i < locales.length; i++) ...[
-            buildTile(locales[i]),
-            if (i < locales.length - 1) const SizedBox(height: 12),
+            buildTile(locales[i], i),
+            if (i < locales.length - 1) const SizedBox(height: kM3GroupGap),
           ],
         ],
       );
@@ -485,8 +493,8 @@ class _LanguageChoiceList extends StatelessWidget {
       height: compact ? 200 : 260,
       child: ListView.separated(
         itemCount: locales.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 12),
-        itemBuilder: (context, index) => buildTile(locales[index]),
+        separatorBuilder: (_, _) => const SizedBox(height: kM3GroupGap),
+        itemBuilder: (context, index) => buildTile(locales[index], index),
       ),
     );
   }
@@ -516,10 +524,8 @@ class _ActionSection extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = AppL10n.of(context);
+    final cs = Theme.of(context).colorScheme;
     final brightness = Theme.of(context).brightness;
-    final semanticColors =
-        Theme.of(context).extension<AppSemanticColors>() ??
-        AppSemanticColors.fallback(Theme.of(context).brightness);
     final disabledButtonColor = brightness == Brightness.light
         ? const Color(0xFFE1E6EB)
         : const Color(0xFF2B333B);
@@ -537,54 +543,32 @@ class _ActionSection extends StatelessWidget {
       }
     }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Semantics(
-          button: true,
-          enabled: isVisuallyEnabled,
-          child: Material(
-            color: Colors.transparent,
-            child: InkWell(
-              key: Key(
-                isLanguage || isIntro
-                    ? 'onboarding_continue_button'
-                    : 'onboarding_agree_button',
-              ),
-              onTap: isVisuallyEnabled ? primaryAction : null,
-              borderRadius: BorderRadius.circular(18),
-              child: Ink(
-                decoration: BoxDecoration(
-                  color: isVisuallyEnabled
-                      ? semanticColors.connected
-                      : disabledButtonColor,
-                  borderRadius: BorderRadius.circular(18),
-                ),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 56),
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 12,
-                    ),
-                    child: Center(
-                      child: Text(
-                        _primaryLabel(t),
-                        textAlign: TextAlign.center,
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: isVisuallyEnabled
-                              ? semanticColors.onConnected
-                              : disabledLabelColor,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
+    return SizedBox(
+      width: double.infinity,
+      child: FilledButton(
+        key: Key(
+          isLanguage || isIntro
+              ? 'onboarding_continue_button'
+              : 'onboarding_agree_button',
+        ),
+        onPressed: isVisuallyEnabled ? primaryAction : null,
+        style: FilledButton.styleFrom(
+          shape: const StadiumBorder(),
+          minimumSize: const Size.fromHeight(56),
+          backgroundColor: cs.primary,
+          foregroundColor: cs.onPrimary,
+          disabledBackgroundColor: disabledButtonColor,
+          disabledForegroundColor: disabledLabelColor,
+          padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 14),
+        ),
+        child: Text(
+          _primaryLabel(t),
+          textAlign: TextAlign.center,
+          style: Theme.of(context).textTheme.labelLarge?.copyWith(
+            color: isVisuallyEnabled ? cs.onPrimary : disabledLabelColor,
           ),
         ),
-      ],
+      ),
     );
   }
 }

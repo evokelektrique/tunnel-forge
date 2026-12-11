@@ -75,13 +75,28 @@ class _AppUpdateDialogState extends State<AppUpdateDialog> {
 
           return AlertDialog(
             key: const Key('app_update_dialog'),
-            icon: Icon(
-              phase == AppUpdateDialogPhase.readyToInstall
-                  ? Icons.verified_outlined
-                  : Icons.system_update_rounded,
-              color: phase == AppUpdateDialogPhase.failed
-                  ? colorScheme.error
-                  : colorScheme.primary,
+            icon: ExcludeSemantics(
+              child: Center(
+                child: Container(
+                  width: 48,
+                  height: 48,
+                  decoration: BoxDecoration(
+                    color: phase == AppUpdateDialogPhase.failed
+                        ? colorScheme.errorContainer
+                        : colorScheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(16),
+                  ),
+                  alignment: Alignment.center,
+                  child: Icon(
+                    phase == AppUpdateDialogPhase.readyToInstall
+                        ? Icons.verified_outlined
+                        : Icons.system_update_rounded,
+                    color: phase == AppUpdateDialogPhase.failed
+                        ? colorScheme.onErrorContainer
+                        : colorScheme.onPrimaryContainer,
+                  ),
+                ),
+              ),
             ),
             title: Text(
               downloadState.isDebugTest ? t.updateTestTitle : t.updateAvailable,
