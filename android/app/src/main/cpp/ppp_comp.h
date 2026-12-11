@@ -5,14 +5,12 @@
  * Pure C99 PPP Compression Control Protocol (RFC 1962) codecs:
  * - MPPC (RFC 2118, CCP Option 18 bit 0x00000001, standalone or paired with MPPE)
  * - Deflate (RFC 1979, CCP Option 26)
- * - BSD-Compress (RFC 1977, CCP Option 21)
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
 #define PPP_COMP_OPT_MPPE_MPPC 18u
-#define PPP_COMP_OPT_BSD 21u
 #define PPP_COMP_OPT_DEFLATE 26u
 
 #define PPP_COMP_OK 0
@@ -34,30 +32,27 @@ typedef enum {
   PPP_COMP_ALGO_NONE = 0,
   PPP_COMP_ALGO_MPPC = 1,
   PPP_COMP_ALGO_DEFLATE = 2,
-  PPP_COMP_ALGO_BSD = 3,
 } ppp_comp_algo_t;
 
 typedef struct ppp_comp_mppc_ctx ppp_comp_mppc_ctx_t;
 typedef struct ppp_comp_deflate_ctx ppp_comp_deflate_ctx_t;
-typedef struct ppp_comp_bsd_ctx ppp_comp_bsd_ctx_t;
 typedef struct ppp_comp_ooo ppp_comp_ooo_t;
 
 typedef struct {
   int enabled;
   ppp_comp_algo_t algo;
   int stateful;
-  uint8_t param; /* Deflate window bits (9..15) or BSD code bits (9..15). */
+  uint8_t param; /* Deflate window bits (9..15). */
   uint16_t tx_seq;
   uint16_t rx_seq;
   int tx_reset_pending;
   uint8_t ccp_reset_id;
   ppp_comp_mppc_ctx_t *mppc;
   ppp_comp_deflate_ctx_t *deflate;
-  ppp_comp_bsd_ctx_t *bsd;
   ppp_comp_ooo_t *ooo;
 } ppp_comp_state_t;
 
-/** Initialize compression state for @p algo. @p param is window/code bits (9..15) for Deflate/BSD. */
+/** Initialize compression state for @p algo. @p param is window bits (9..15) for Deflate. */
 int ppp_comp_init(ppp_comp_state_t *s, ppp_comp_algo_t algo, int stateful, uint8_t param);
 
 /** Free all heap buffers owned by @p s and zero the struct. */
@@ -72,9 +67,9 @@ void ppp_comp_note_rx_reset(ppp_comp_state_t *s);
 /**
  * Compress inner PPP payload (starting at 2-byte inner protocol, e.g. 0x00 0x21 + IPv4).
  *
- * For standalone CCP (Deflate/BSD/MPPC-only), sets @p *send_compressed_out = 1 and writes the 0x00FD
+ * For standalone CCP (Deflate/MPPC-only), sets @p *send_compressed_out = 1 and writes the 0x00FD
  * payload (header + compressed data) into @p out when compression reduces size or MPPC emits an
- * uncompressed-with-header frame; sets @p *send_compressed_out = 0 for Deflate/BSD anti-expansion
+ * uncompressed-with-header frame; sets @p *send_compressed_out = 0 for Deflate anti-expansion
  * fallback (history updated; caller sends raw inner PPP frame).
  *
  * Returns byte length written to @p out (>= 0), or -1 on error.
@@ -105,13 +100,13 @@ int ppp_comp_mppc_decompress_body(ppp_comp_state_t *s, uint8_t flags, uint16_t c
                                   uint8_t *out, size_t cap, size_t *out_len);
 
 /**
- * Feed an uncompressed inbound PPP packet (e.g. 0x0021 or 0x002D) into RX history for RFC 1979/1977
+ * Feed an uncompressed inbound PPP packet (e.g. 0x0021 or 0x002D) into RX history for RFC 1979
  * anti-expansion synchronization without advancing rx_seq.
  */
 int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_len);
 
 /**
- * Decompress 0x00FD payload with small out-of-order buffering for stateful Deflate/BSD over UDP.
+ * Decompress 0x00FD payload with small out-of-order buffering for stateful Deflate over UDP.
  * Returns PPP_COMP_OK, PPP_COMP_QUEUED, PPP_COMP_STALE, PPP_COMP_NEED_RESET, or PPP_COMP_ERR.
  */
 int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, int64_t now_ms, uint8_t *out,

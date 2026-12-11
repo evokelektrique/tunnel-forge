@@ -1688,10 +1688,8 @@ int main(void) {
     ccp.enabled = 1;
     ccp.sw_allowed = 1;
     ccp.in_cr_deflate = 1;
-    ccp.in_cr_bsd = 1;
     ccp.in_cr_mppc = 1;
     ccp.our_deflate_wbits = 15u;
-    ccp.our_bsd_bits = 12u;
     ccp.our_mppc_bits = MPPE_BIT_STATELESS | MPPE_BIT_MPPC;
     ccp.cr_id = 1u;
     /* Empty peer CR ACK must set we_acked_peer = 1. */
@@ -1701,7 +1699,29 @@ int main(void) {
     /* Configure-Nak picking Deflate(12) must narrow in_cr_* to Deflate only. */
     static const uint8_t nak_deflate[] = {3, 1, 0, 8, 26, 4, 0x48, 0};
     assert(ccp_handle_peer_nak_or_reject(&t, &ccp, 3u, nak_deflate, sizeof(nak_deflate), 1) == 0);
-    assert(ccp.in_cr_deflate == 1 && ccp.in_cr_bsd == 0 && ccp.in_cr_mppc == 0 && ccp.our_deflate_wbits == 12u);
+    assert(ccp.in_cr_deflate == 1 && ccp.in_cr_mppc == 0 && ccp.our_deflate_wbits == 12u);
+
+    /* Standalone CCP CR offers only Deflate (26) + MPPC (18), and rejects BSD-Compress (21). */
+    ppp_transport_t sw_t = {.ctx = &mock, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv,
+                            .sw_compression_mode = TUNNEL_PPP_POLICY_AUTO};
+    ppp_ccp_neg_t sw_ccp;
+    ccp_init_neg(&sw_ccp, &sw_t, NULL);
+    uint8_t cr_buf[64];
+    int cr_len = ccp_build_cr_from_state(&sw_ccp, cr_buf, sizeof(cr_buf));
+    assert(cr_len == 18 && util_read_be16(cr_buf + 6u) == 14u && cr_buf[8] == PPP_COMP_OPT_DEFLATE &&
+           cr_buf[12] == PPP_COMP_OPT_MPPE_MPPC);
+
+    mock.tx_count = 0u;
+    static const uint8_t bsd_only_cr[] = {0xff, 0x03, 0x80, 0xfd, 1, 10, 0, 7, 21, 3, 0x2f};
+    assert(ccp_handle_peer_cr(&sw_t, &sw_ccp, bsd_only_cr, sizeof(bsd_only_cr), 2u, bsd_only_cr + 4u, 7u) == 0);
+    assert(sw_ccp.we_acked_peer == 0 && mock.tx_count == 1u && mock.tx[0][4] == 4u && mock.tx[0][5] == 10u &&
+           mock.tx[0][8] == 21u);
+
+    mock.tx_count = 0u;
+    static const uint8_t deflate_bsd_cr[] = {0xff, 0x03, 0x80, 0xfd, 1, 11, 0, 11, 26, 4, 0x78, 0x00, 21, 3, 0x2f};
+    assert(ccp_handle_peer_cr(&sw_t, &sw_ccp, deflate_bsd_cr, sizeof(deflate_bsd_cr), 2u, deflate_bsd_cr + 4u, 11u) == 0);
+    assert(sw_ccp.we_acked_peer == 0 && mock.tx_count == 1u && mock.tx[0][4] == 4u && mock.tx[0][5] == 11u &&
+           util_read_be16(mock.tx[0] + 6u) == 7u && mock.tx[0][8] == 21u);
 
     /* Dataplane LCP Terminate-Request ACKs with Terminate-Ack and returns PPP_DISPATCH_PEER_CLOSED. */
     mock.tx_count = 0u;

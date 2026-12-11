@@ -1598,8 +1598,6 @@ typedef struct {
   uint8_t our_deflate_wbits;
   int in_cr_mppc;
   uint32_t our_mppc_bits;
-  int in_cr_bsd;
-  uint8_t our_bsd_bits;
   int peer_acked;
   int we_acked_peer;
   int peer_required_ccp;
@@ -1644,8 +1642,6 @@ static void ccp_init_neg(ppp_ccp_neg_t *c, const ppp_transport_t *transport, con
     c->our_deflate_wbits = 15u;
     c->in_cr_mppc = 1;
     c->our_mppc_bits = MPPE_BIT_STATELESS | MPPE_BIT_MPPC;
-    c->in_cr_bsd = 1;
-    c->our_bsd_bits = 15u;
   }
 }
 
@@ -1719,14 +1715,6 @@ static int ccp_build_cr_from_state(const ppp_ccp_neg_t *c, uint8_t *out, size_t 
       o += 4u;
       has_opt = 1;
     }
-    if (c->in_cr_bsd) {
-      if (o + 3u > cap)
-        return -1;
-      out[o++] = PPP_COMP_OPT_BSD;
-      out[o++] = 3u;
-      out[o++] = (uint8_t)((1u << 5u) | (c->our_bsd_bits & 0x1fu));
-      has_opt = 1;
-    }
   }
   if (!has_opt)
     return 0;
@@ -1762,29 +1750,6 @@ static int ccp_build_deflate_nak(uint8_t *out, size_t cap, uint8_t id, uint8_t w
   out[o++] = 4u;
   out[o++] = (uint8_t)(((wbits - 8u) << 4u) | 8u);
   out[o++] = 0u;
-  return (int)o;
-}
-
-static int ccp_build_bsd_nak(uint8_t *out, size_t cap, uint8_t id, uint8_t bits, int include_address_control) {
-  size_t o = 0u;
-  if (include_address_control) {
-    if (cap < 11u)
-      return -1;
-    out[o++] = 0xffu;
-    out[o++] = 0x03u;
-  } else {
-    if (cap < 9u)
-      return -1;
-  }
-  util_write_be16(out + o, PROTO_CCP);
-  o += 2u;
-  out[o++] = 3u;
-  out[o++] = id;
-  util_write_be16(out + o, 7u);
-  o += 2u;
-  out[o++] = PPP_COMP_OPT_BSD;
-  out[o++] = 3u;
-  out[o++] = (uint8_t)((1u << 5u) | (bits & 0x1fu));
   return (int)o;
 }
 
@@ -2042,7 +2007,7 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
     return 0;
   }
 
-  /* Standalone software compression (MPPE not active). Preference: Deflate (26) > MPPC (18) > BSD (21). */
+  /* Standalone software compression (MPPE not active). Preference: Deflate (26) > MPPC (18). */
   const uint8_t *opts = ccp_msg + 4u;
   size_t rem = (size_t)ccp_len - 4u;
   size_t i = 0u;
@@ -2057,8 +2022,6 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
       return 0;
     int ok = 0;
     if (t == PPP_COMP_OPT_DEFLATE && ol == 4u) {
-      ok = 1;
-    } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
       ok = 1;
     } else if (t == PPP_COMP_OPT_MPPE_MPPC && ol == 6u) {
       uint32_t bits = util_read_be32(opts + i + 2u);
@@ -2132,20 +2095,6 @@ static int ccp_handle_peer_cr(ppp_transport_t *transport, ppp_ccp_neg_t *c, cons
     c->tx_algo = PPP_COMP_ALGO_DEFLATE;
     c->tx_param = wbits;
     c->tx_stateful = 1;
-  } else if (best_type == PPP_COMP_OPT_BSD) {
-    uint8_t vers = (uint8_t)(opts[2] >> 5u);
-    uint8_t bits = (uint8_t)(opts[2] & 0x1fu);
-    if (vers != 1u || bits < 9u || bits > 15u) {
-      uint8_t clamped = bits < 9u ? 9u : (bits > 15u ? 15u : bits);
-      uint8_t nakbuf[32];
-      int nlen = ccp_build_bsd_nak(nakbuf, sizeof(nakbuf), ccp_rid, clamped, peer_ac);
-      if (nlen > 0 && ppp_transport_send(transport, nakbuf, (size_t)nlen) < 0)
-        return -1;
-      return 0;
-    }
-    c->tx_algo = PPP_COMP_ALGO_BSD;
-    c->tx_param = bits;
-    c->tx_stateful = 1;
   } else {
     uint32_t bits = util_read_be32(opts + 2u);
     /* Standalone MPPC uses the shared option without any encryption strength bits. */
@@ -2203,13 +2152,6 @@ static int ccp_handle_peer_ack(ppp_ccp_neg_t *c, const uint8_t *ccp_msg, uint16_
         c->rx_param = wbits;
         c->rx_stateful = 1;
       }
-    } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
-      uint8_t bits = (uint8_t)(opts[i + 2u] & 0x1fu);
-      if (bits >= 9u && bits <= 15u && (c->rx_algo == PPP_COMP_ALGO_NONE || c->tx_algo == PPP_COMP_ALGO_BSD)) {
-        c->rx_algo = PPP_COMP_ALGO_BSD;
-        c->rx_param = bits;
-        c->rx_stateful = 1;
-      }
     }
     i += (size_t)ol;
   }
@@ -2235,8 +2177,6 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
           c->in_cr_mppc = 0;
         } else if (t == PPP_COMP_OPT_DEFLATE) {
           c->in_cr_deflate = 0;
-        } else if (t == PPP_COMP_OPT_BSD) {
-          c->in_cr_bsd = 0;
         }
         i += (size_t)ol;
       }
@@ -2300,10 +2240,8 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
     size_t rem = (size_t)ccp_len - 4u;
     size_t i = 0u;
     int nak_deflate = 0;
-    int nak_bsd = 0;
     int nak_mppc = 0;
     uint8_t nak_deflate_wbits = c->our_deflate_wbits;
-    uint8_t nak_bsd_bits = c->our_bsd_bits;
     uint32_t nak_mppc_bits = c->our_mppc_bits;
     while (i + 2u <= rem) {
       uint8_t t = opts[i];
@@ -2314,10 +2252,6 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
         uint8_t wbits = (uint8_t)(((opts[i + 2u] >> 4u) & 0x0fu) + 8u);
         nak_deflate = 1;
         nak_deflate_wbits = wbits < 9u ? 9u : (wbits > 15u ? 15u : wbits);
-      } else if (t == PPP_COMP_OPT_BSD && ol == 3u) {
-        uint8_t bits = (uint8_t)(opts[i + 2u] & 0x1fu);
-        nak_bsd = 1;
-        nak_bsd_bits = bits < 9u ? 9u : (bits > 15u ? 15u : bits);
       } else if (t == PPP_COMP_OPT_MPPE_MPPC && ol == 6u) {
         uint32_t bits = util_read_be32(opts + i + 2u);
         nak_mppc = 1;
@@ -2325,12 +2259,10 @@ static int ccp_handle_peer_nak_or_reject(ppp_transport_t *transport, ppp_ccp_neg
       }
       i += (size_t)ol;
     }
-    if (nak_deflate || nak_bsd || nak_mppc) {
+    if (nak_deflate || nak_mppc) {
       c->in_cr_deflate = nak_deflate;
-      c->in_cr_bsd = nak_bsd;
       c->in_cr_mppc = nak_mppc;
       c->our_deflate_wbits = nak_deflate_wbits;
-      c->our_bsd_bits = nak_bsd_bits;
       c->our_mppc_bits = nak_mppc_bits;
     }
   }
@@ -2630,8 +2562,7 @@ static void ppp_note_rx_uncompressed_proto(ppp_session_t *ppp, uint16_t proto, c
   if (ppp == NULL || ppp->ccp_rx_reset_pending)
     return;
   ppp_comp_state_t *rx_comp = ppp_session_rx_comp(ppp);
-  if (rx_comp != NULL && rx_comp->enabled &&
-      (rx_comp->algo == PPP_COMP_ALGO_DEFLATE || rx_comp->algo == PPP_COMP_ALGO_BSD) && payload_len <= 4100u) {
+  if (rx_comp != NULL && rx_comp->enabled && rx_comp->algo == PPP_COMP_ALGO_DEFLATE && payload_len <= 4100u) {
     uint8_t raw_inner[4104];
     util_write_be16(raw_inner, proto);
     if (payload_len > 0u && payload != NULL)

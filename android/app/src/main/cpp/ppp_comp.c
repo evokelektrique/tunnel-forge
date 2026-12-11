@@ -1,5 +1,5 @@
 /*
- * Pure C99 PPP CCP codecs: MPPC (RFC 2118), Deflate (RFC 1979 / RFC 1951), and BSD-Compress (RFC 1977).
+ * Pure C99 PPP CCP codecs: MPPC (RFC 2118) and Deflate (RFC 1979 / RFC 1951).
  */
 #include "ppp_comp.h"
 
@@ -17,10 +17,6 @@
 #define DEFLATE_HASH_SIZE 4096u
 #define DEFLATE_MAX_CODES 320u
 #define DEFLATE_MAX_BITS 15u
-
-#define BSD_CLEAR_CODE 256u
-#define BSD_FIRST_CODE 257u
-#define BSD_HASH_SIZE 69001u
 
 struct ppp_comp_mppc_ctx {
   uint8_t tx_hist[MPPC_HIST_SIZE];
@@ -41,34 +37,6 @@ struct ppp_comp_deflate_ctx {
   uint32_t win_size;
 };
 
-struct ppp_comp_bsd_ctx {
-  uint32_t maxmaxcode;
-  uint32_t maxcode;
-  uint32_t free_ent;
-  uint8_t n_bits;
-  uint32_t rx_maxcode;
-  uint32_t rx_free_ent;
-  uint8_t rx_n_bits;
-  int rx_have_old;
-  uint32_t rx_oldcode;
-  uint8_t rx_finchar;
-  /* TX open-addressing hash table: key = (prefix << 8) | suffix, code = entry code. */
-  uint32_t tx_keys[BSD_HASH_SIZE];
-  uint16_t tx_codes[BSD_HASH_SIZE];
-  /* RX open-addressing hash table for O(N) uncompressed dictionary updates. */
-  uint32_t rx_keys[BSD_HASH_SIZE];
-  uint16_t rx_codes[BSD_HASH_SIZE];
-  uint16_t rx_prefix[32768];
-  uint8_t rx_suffix[32768];
-  uint8_t rx_stack[32768];
-  /* Snapshot buffer used only to defer mid-packet TX dictionary clears until compressed commit. */
-  uint32_t snap_keys[BSD_HASH_SIZE];
-  uint16_t snap_codes[BSD_HASH_SIZE];
-  uint32_t snap_maxcode;
-  uint32_t snap_free_ent;
-  uint8_t snap_n_bits;
-};
-
 typedef struct {
   int occupied;
   uint16_t seq;
@@ -84,7 +52,7 @@ struct ppp_comp_ooo {
   int64_t wait_since_ms;
 };
 
-/* --- MSB-first bit I/O (used by MPPC RFC 2118 & BSD-Compress RFC 1977) --- */
+/* --- MSB-first bit I/O (used by MPPC RFC 2118) --- */
 
 typedef struct {
   uint8_t *buf;
@@ -1023,265 +991,6 @@ fail:
   return PPP_COMP_NEED_RESET;
 }
 
-/* --- BSD-Compress (RFC 1977) --- */
-
-static void bsd_reset_tx(ppp_comp_bsd_ctx_t *b) {
-  b->n_bits = 9u;
-  b->maxcode = 511u;
-  b->free_ent = BSD_FIRST_CODE;
-  memset(b->tx_keys, 0xFF, sizeof(b->tx_keys));
-}
-
-static void bsd_reset_rx(ppp_comp_bsd_ctx_t *b) {
-  b->rx_n_bits = 9u;
-  b->rx_maxcode = 511u;
-  b->rx_free_ent = BSD_FIRST_CODE;
-  b->rx_have_old = 0;
-  memset(b->rx_keys, 0xFF, sizeof(b->rx_keys));
-}
-
-static int bsd_hash_lookup_or_insert(uint32_t *keys, uint16_t *codes, uint32_t *free_ent, uint32_t maxmaxcode,
-                                     uint32_t prefix, uint8_t c, int insert, uint32_t *found_code) {
-  uint32_t key = ((prefix & 0xFFFFu) << 8u) | c;
-  uint32_t idx = (uint32_t)((((uint32_t)c << 16u) ^ prefix) % BSD_HASH_SIZE);
-  uint32_t step = (idx == 0u) ? 1u : (BSD_HASH_SIZE - idx);
-  for (;;) {
-    uint32_t k = keys[idx];
-    if (k == key) {
-      *found_code = codes[idx];
-      return 1;
-    }
-    if (k == 0xFFFFFFFFu) {
-      if (insert && *free_ent < maxmaxcode) {
-        keys[idx] = key;
-        codes[idx] = (uint16_t)(*free_ent);
-        (*free_ent)++;
-      }
-      return 0;
-    }
-    idx = (idx + step) % BSD_HASH_SIZE;
-  }
-}
-
-static void bsd_save_tx_snapshot(ppp_comp_bsd_ctx_t *b) {
-  b->snap_n_bits = b->n_bits;
-  b->snap_maxcode = b->maxcode;
-  b->snap_free_ent = b->free_ent;
-  memcpy(b->snap_keys, b->tx_keys, sizeof(b->snap_keys));
-  memcpy(b->snap_codes, b->tx_codes, sizeof(b->snap_codes));
-}
-
-static void bsd_restore_tx_snapshot(ppp_comp_bsd_ctx_t *b) {
-  b->n_bits = b->snap_n_bits;
-  b->maxcode = b->snap_maxcode;
-  b->free_ent = b->snap_free_ent;
-  memcpy(b->tx_keys, b->snap_keys, sizeof(b->tx_keys));
-  memcpy(b->tx_codes, b->snap_codes, sizeof(b->snap_codes));
-}
-
-static void bsd_incomp_tx(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_len) {
-  ppp_comp_bsd_ctx_t *b = s->bsd;
-  uint32_t ent = plain[0];
-  for (size_t i = 1u; i < plain_len; i++) {
-    uint8_t c = plain[i];
-    uint32_t found = 0u;
-    if (bsd_hash_lookup_or_insert(b->tx_keys, b->tx_codes, &b->free_ent, b->maxmaxcode, ent, c, 1, &found)) {
-      ent = found;
-    } else {
-      if (b->free_ent - 1u > b->maxcode && b->n_bits < s->param) {
-        b->n_bits++;
-        b->maxcode = (1u << b->n_bits) - 1u;
-      }
-      ent = c;
-    }
-  }
-  if (b->free_ent > b->maxcode && b->n_bits < s->param) {
-    b->n_bits++;
-    b->maxcode = (1u << b->n_bits) - 1u;
-  }
-}
-
-static int bsd_compress_pkt(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_len, uint8_t *out, size_t cap,
-                            int *send_compressed_out) {
-  /* RFC 1977 strips the leading zero byte on compressible protocols (< 0x100). */
-  if (plain_len >= 2u && plain[0] == 0u && (plain[1] & 1u) != 0u) {
-    plain++;
-    plain_len--;
-  }
-  ppp_comp_bsd_ctx_t *b = s->bsd;
-  if (b == NULL || plain_len == 0u || cap < 2u + plain_len)
-    return -1;
-
-  msb_writer_t w;
-  msb_writer_init(&w, out + 2u, plain_len);
-
-  int expanded = 0;
-  int mid_reset = 0;
-  if (s->tx_reset_pending) {
-    bsd_reset_tx(b);
-    s->tx_seq = 0u;
-    s->tx_reset_pending = 0;
-    if (msb_writer_put(&w, BSD_CLEAR_CODE, b->n_bits) != 0)
-      expanded = 1;
-  }
-
-  uint32_t ent = plain[0];
-  size_t i = 1u;
-  while (!expanded && i < plain_len) {
-    uint8_t c = plain[i++];
-    uint32_t found = 0u;
-    int can_insert = (b->free_ent < b->maxmaxcode);
-    if (bsd_hash_lookup_or_insert(b->tx_keys, b->tx_codes, &b->free_ent, b->maxmaxcode, ent, c, can_insert, &found)) {
-      ent = found;
-    } else {
-      if (msb_writer_put(&w, ent, b->n_bits) != 0) {
-        expanded = 1;
-        break;
-      }
-      /* TX already inserted the next code before writing ent, so advance bit width one code later to stay aligned with
-       * RX. */
-      if (b->free_ent - 1u > b->maxcode && b->n_bits < s->param) {
-        b->n_bits++;
-        b->maxcode = (1u << b->n_bits) - 1u;
-      }
-      ent = c;
-      if (b->free_ent >= b->maxmaxcode) {
-        if (msb_writer_put(&w, BSD_CLEAR_CODE, b->n_bits) != 0) {
-          expanded = 1;
-          break;
-        }
-        /* Save pre-clear state once so if this packet expands later we do not wipe TX out of sync with RX. */
-        if (!mid_reset) {
-          bsd_save_tx_snapshot(b);
-          mid_reset = 1;
-        }
-        bsd_reset_tx(b);
-      }
-    }
-  }
-
-  if (!expanded && msb_writer_put(&w, ent, b->n_bits) != 0)
-    expanded = 1;
-  if (!expanded && b->free_ent > b->maxcode && b->n_bits < s->param) {
-    b->n_bits++;
-    b->maxcode = (1u << b->n_bits) - 1u;
-  }
-  if (!expanded && msb_writer_flush(&w) != 0)
-    expanded = 1;
-  if (!expanded && 2u + w.byte_pos >= plain_len)
-    expanded = 1;
-
-  uint16_t seq = s->tx_seq;
-  s->tx_seq = (uint16_t)(s->tx_seq + 1u);
-  if (expanded) {
-    if (mid_reset) {
-      bsd_restore_tx_snapshot(b);
-      bsd_incomp_tx(s, plain, plain_len);
-    } else {
-      /* Finish dictionary updates for trailing bytes identically to peer note_rx_uncompressed. */
-      while (i < plain_len) {
-        uint8_t c = plain[i++];
-        uint32_t found = 0u;
-        if (bsd_hash_lookup_or_insert(b->tx_keys, b->tx_codes, &b->free_ent, b->maxmaxcode, ent, c, 1, &found)) {
-          ent = found;
-        } else {
-          if (b->free_ent - 1u > b->maxcode && b->n_bits < s->param) {
-            b->n_bits++;
-            b->maxcode = (1u << b->n_bits) - 1u;
-          }
-          ent = c;
-        }
-      }
-      if (b->free_ent > b->maxcode && b->n_bits < s->param) {
-        b->n_bits++;
-        b->maxcode = (1u << b->n_bits) - 1u;
-      }
-    }
-    *send_compressed_out = 0;
-    return 0;
-  }
-
-  util_write_be16(out, seq);
-  *send_compressed_out = 1;
-  return (int)(2u + w.byte_pos);
-}
-
-static int bsd_decompress_pkt(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, uint8_t *out, size_t cap,
-                              size_t *out_len) {
-  ppp_comp_bsd_ctx_t *b = s->bsd;
-  if (b == NULL || in_len < 3u)
-    return PPP_COMP_ERR;
-  uint16_t seq = util_read_be16(in);
-  if (seq != s->rx_seq)
-    return PPP_COMP_NEED_RESET;
-
-  msb_reader_t r;
-  msb_reader_init(&r, in + 2u, in_len - 2u);
-  size_t out_pos = 0u;
-  b->rx_have_old = 0;
-
-  while (msb_reader_rem_bits(&r) >= b->rx_n_bits) {
-    uint32_t code = 0u;
-    if (msb_reader_get(&r, b->rx_n_bits, &code) != 0)
-      return PPP_COMP_NEED_RESET;
-
-    if (code == BSD_CLEAR_CODE) {
-      bsd_reset_rx(b);
-      continue;
-    }
-
-    uint32_t incode = code;
-    size_t sp = 0u;
-    if (code >= b->rx_free_ent) {
-      if (!b->rx_have_old || code != b->rx_free_ent)
-        return PPP_COMP_NEED_RESET;
-      b->rx_stack[sp++] = b->rx_finchar;
-      code = b->rx_oldcode;
-    }
-
-    while (code >= 256u) {
-      if (code >= b->rx_free_ent || sp >= sizeof(b->rx_stack))
-        return PPP_COMP_NEED_RESET;
-      b->rx_stack[sp++] = b->rx_suffix[code];
-      code = b->rx_prefix[code];
-    }
-    b->rx_finchar = (uint8_t)code;
-    if (sp >= sizeof(b->rx_stack) || out_pos + sp + 1u > cap)
-      return PPP_COMP_NEED_RESET;
-
-    out[out_pos++] = b->rx_finchar;
-    while (sp > 0u)
-      out[out_pos++] = b->rx_stack[--sp];
-
-    if (b->rx_have_old && b->rx_free_ent < b->maxmaxcode) {
-      uint32_t inserted_code = b->rx_free_ent;
-      uint32_t dummy = 0u;
-      b->rx_prefix[inserted_code] = (uint16_t)b->rx_oldcode;
-      b->rx_suffix[inserted_code] = b->rx_finchar;
-      (void)bsd_hash_lookup_or_insert(b->rx_keys, b->rx_codes, &b->rx_free_ent, b->maxmaxcode, b->rx_oldcode,
-                                      b->rx_finchar, 1, &dummy);
-      if (b->rx_free_ent > b->rx_maxcode && b->rx_n_bits < s->param) {
-        b->rx_n_bits++;
-        b->rx_maxcode = (1u << b->rx_n_bits) - 1u;
-      }
-    }
-    b->rx_have_old = 1;
-    b->rx_oldcode = incode;
-  }
-
-  /* Verify remaining pad bits are zero. */
-  size_t rem = msb_reader_rem_bits(&r);
-  if (rem > 0u) {
-    uint32_t pad = 0u;
-    if (msb_reader_get(&r, (uint8_t)rem, &pad) != 0 || pad != 0u)
-      return PPP_COMP_NEED_RESET;
-  }
-
-  s->rx_seq = (uint16_t)(seq + 1u);
-  *out_len = out_pos;
-  return PPP_COMP_OK;
-}
-
 /* --- Public API --- */
 
 int ppp_comp_init(ppp_comp_state_t *s, ppp_comp_algo_t algo, int stateful, uint8_t param) {
@@ -1318,19 +1027,6 @@ int ppp_comp_init(ppp_comp_state_t *s, ppp_comp_algo_t algo, int stateful, uint8
     return 0;
   }
 
-  if (algo == PPP_COMP_ALGO_BSD) {
-    uint8_t bits = (param >= 9u && param <= 15u) ? param : 15u;
-    s->param = bits;
-    s->bsd = (ppp_comp_bsd_ctx_t *)calloc(1u, sizeof(ppp_comp_bsd_ctx_t));
-    if (s->bsd == NULL)
-      return -1;
-    s->bsd->maxmaxcode = 1u << bits;
-    bsd_reset_tx(s->bsd);
-    bsd_reset_rx(s->bsd);
-    s->enabled = 1;
-    return 0;
-  }
-
   return -1;
 }
 
@@ -1339,7 +1035,6 @@ void ppp_comp_free(ppp_comp_state_t *s) {
     return;
   free(s->mppc);
   free(s->deflate);
-  free(s->bsd);
   free(s->ooo);
   memset(s, 0, sizeof(*s));
 }
@@ -1358,9 +1053,6 @@ void ppp_comp_note_rx_reset(ppp_comp_state_t *s) {
     mppc_reset_rx(s->mppc);
   } else if (s->algo == PPP_COMP_ALGO_DEFLATE && s->deflate != NULL) {
     s->deflate->rx_total = 0u;
-    s->rx_seq = 0u;
-  } else if (s->algo == PPP_COMP_ALGO_BSD && s->bsd != NULL) {
-    bsd_reset_rx(s->bsd);
     s->rx_seq = 0u;
   }
 }
@@ -1387,9 +1079,6 @@ int ppp_comp_compress(ppp_comp_state_t *s, const uint8_t *plain, size_t plain_le
   if (s->algo == PPP_COMP_ALGO_DEFLATE)
     return deflate_compress_pkt(s, plain, plain_len, out, cap, send_compressed_out);
 
-  if (s->algo == PPP_COMP_ALGO_BSD)
-    return bsd_compress_pkt(s, plain, plain_len, out, cap, send_compressed_out);
-
   return -1;
 }
 
@@ -1407,9 +1096,6 @@ int ppp_comp_decompress(ppp_comp_state_t *s, const uint8_t *in, size_t in_len, u
 
   if (s->algo == PPP_COMP_ALGO_DEFLATE)
     return deflate_decompress_pkt(s, in, in_len, out, cap, out_len);
-
-  if (s->algo == PPP_COMP_ALGO_BSD)
-    return bsd_decompress_pkt(s, in, in_len, out, cap, out_len);
 
   return PPP_COMP_ERR;
 }
@@ -1429,39 +1115,6 @@ int ppp_comp_note_rx_uncompressed(ppp_comp_state_t *s, const uint8_t *plain, siz
       d->rx_total++;
     }
     s->rx_seq++;
-    return 0;
-  }
-
-  if (s->algo == PPP_COMP_ALGO_BSD && s->bsd != NULL) {
-    ppp_comp_bsd_ctx_t *b = s->bsd;
-    if (plain_len >= 2u && plain[0] == 0u && (plain[1] & 1u) != 0u) {
-      plain++;
-      plain_len--;
-    }
-    uint32_t oldcode = plain[0];
-    b->rx_have_old = 1;
-    b->rx_finchar = plain[0];
-    for (size_t i = 1u; i < plain_len; i++) {
-      uint8_t c = plain[i];
-      uint32_t match = 0u;
-      uint32_t before_free = b->rx_free_ent;
-      if (bsd_hash_lookup_or_insert(b->rx_keys, b->rx_codes, &b->rx_free_ent, b->maxmaxcode, oldcode, c, 1, &match)) {
-        oldcode = match;
-      } else {
-        if (b->rx_free_ent > before_free) {
-          b->rx_prefix[before_free] = (uint16_t)oldcode;
-          b->rx_suffix[before_free] = c;
-          if (b->rx_free_ent > b->rx_maxcode && b->rx_n_bits < s->param) {
-            b->rx_n_bits++;
-            b->rx_maxcode = (1u << b->rx_n_bits) - 1u;
-          }
-        }
-        oldcode = c;
-      }
-      b->rx_oldcode = oldcode;
-      b->rx_finchar = c;
-    }
-    s->rx_seq = (uint16_t)(s->rx_seq + 1u);
     return 0;
   }
 
@@ -1506,7 +1159,7 @@ int ppp_comp_decompress_with_reorder(ppp_comp_state_t *s, const uint8_t *in, siz
                                      size_t cap, size_t *out_len) {
   if (s == NULL || !s->enabled || in == NULL || out == NULL || out_len == NULL || in_len < 3u)
     return PPP_COMP_ERR;
-  if (!s->stateful || (s->algo != PPP_COMP_ALGO_DEFLATE && s->algo != PPP_COMP_ALGO_BSD))
+  if (!s->stateful || s->algo != PPP_COMP_ALGO_DEFLATE)
     return ppp_comp_decompress(s, in, in_len, out, cap, out_len);
 
   uint16_t seq = util_read_be16(in);

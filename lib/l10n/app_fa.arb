@@ -568,7 +568,7 @@
   "lcpExtensionsAutoHelp": "پذیرش افزونه‌های LCP ارسالی از سرور (RFC 1570 / 1661) بدون اجبار آن‌ها.",
   "lcpExtensionsOffHelp": "غیرفعال کردن افزونه‌های LCP مانند Magic-Number، PFC، ACFC و کدهای RFC 1570.",
   "swCompressionTitle": "فعال‌سازی فشرده‌سازی نرم‌افزاری",
-  "swCompressionAutoHelp": "مذاکره برای MPPC، Deflate، BSD-Compress و فشرده‌سازی سرآیند Van Jacobson در صورت پشتیبانی سرور.",
+  "swCompressionAutoHelp": "مذاکره برای MPPC، Deflate و فشرده‌سازی سرآیند Van Jacobson در صورت پشتیبانی سرور.",
   "swCompressionOnHelp": "الزام فشرده‌سازی داده PPP (CCP) و قطع اتصال در صورت رد توسط سرور.",
   "swCompressionOffHelp": "رد کردن تمام پروتکل‌های فشرده‌سازی نرم‌افزاری و سرآیند.",
   "multilinkTitle": "مذاکره چندپیوندی برای اتصال‌های تک‌پیوندی",

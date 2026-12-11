@@ -1084,7 +1084,7 @@
   "lcpExtensionsAutoHelp": "Accept server-initiated LCP extensions (RFC 1570 / 1661) without forcing them.",
   "lcpExtensionsOffHelp": "Disable LCP extensions such as Magic-Number, PFC, ACFC, and RFC 1570 codes.",
   "swCompressionTitle": "Enable software compression",
-  "swCompressionAutoHelp": "Negotiate MPPC, Deflate, BSD-Compress, and Van Jacobson header compression if offered.",
+  "swCompressionAutoHelp": "Negotiate MPPC, Deflate, and Van Jacobson header compression if offered.",
   "swCompressionOnHelp": "Require PPP payload compression (CCP) and fail if the server rejects it.",
   "swCompressionOffHelp": "Reject all software compression and header compression protocols.",
   "multilinkTitle": "Negotiate multi-link for single-link connections",
