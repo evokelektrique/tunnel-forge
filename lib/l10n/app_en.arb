@@ -45,14 +45,14 @@
   "chooseLanguage": "Choose your language",
   "languageSubtitle": "Set the language for every screen before you continue.",
   "languageBody": "This choice updates the app immediately. You can change it later from Settings.",
-  "onboardingIntroSubtitle": "Legacy L2TP and PPTP support for modern Android, with setup and connection management in one place.",
-  "onboardingIntroP1": "Create and organize profiles, switch between connections, and keep the essentials close at hand.",
-  "onboardingIntroP2": "Designed for environments that still depend on L2TP or PPTP, without forcing an outdated setup experience.",
-  "onboardingIntroP3": "A focused way to manage legacy VPN access on current Android devices.",
+  "onboardingIntroSubtitle": "Legacy L2TP and PPTP support for Android, with setup and connection management in one place.",
+  "onboardingIntroP1": "Some networks still need L2TP or PPTP. TunnelForge makes them easy to use.",
+  "onboardingIntroP2": "Save your VPN profiles, connect with one tap, and switch between them any time.",
+  "onboardingIntroP3": "Reach older VPN setups from your Android phone.",
   "securityNoticeTitle": "Review security notice",
-  "securityNoticeSubtitle": "L2TP/IPsec and PPTP are provided for legacy compatibility, are not considered secure by modern standards, and should only be used when stronger protocols are not available.",
+  "securityNoticeSubtitle": "L2TP and PPTP are provided for legacy compatibility, are not considered secure by modern standards, and should only be used when stronger protocols are not available.",
   "securityP1": "These protocols remain available to support older infrastructure, not as recommended defaults for new deployments. PPTP also requires root access on Android and uses weaker encryption.",
-  "securityP2": "They should be treated as easier to decrypt than modern VPN protocols. If your network supports WireGuard, OpenVPN, or another modern alternative, that should be the preferred choice.",
+  "securityP2": "They should be treated as easier to decrypt than modern VPN protocols. If your network supports any other modern alternative, that should be the preferred choice.",
   "protocolSecurityNoticeBody": "PPTP and L2TP are legacy protocols, kept for compatibility. They don't meet modern security standards, so your traffic may be easier to intercept. Use them when your server requires it, and avoid them for sensitive activity.",
   "introCheckbox": "Keep VPN profiles organized.",
   "riskCheckbox": "I understand the legacy VPN risk.",
@@ -171,7 +171,7 @@
   "ipCheckTimeout": "IP check timeout (ms)",
   "ipCheckTimeoutHelp": "Maximum time to wait for each IPv4 and IPv6 lookup.",
   "l2tpSecurityNotice": "Protocol security notice",
-  "reviewL2tpNotice": "Review the L2TP/IPsec and PPTP compatibility notice.",
+  "reviewL2tpNotice": "Review the L2TP and PPTP compatibility notice.",
   "updates": "Updates",
   "refresh": "Refresh",
   "openReleasePage": "Open release page",
@@ -258,8 +258,8 @@
   "updateActionIgnore": "Ignore",
   "updateActionInstall": "Install",
   "updateActionRetry": "Retry",
-  "updateDownloadingAction": "Downloading...",
-  "updateVerifyingAction": "Verifying...",
+  "updateDownloadingAction": "Downloading…",
+  "updateVerifyingAction": "Verifying…",
   "updateDownloadingStatus": "Downloading {percent}% ({received} / {total})",
   "@updateDownloadingStatus": {
     "placeholders": {
@@ -274,7 +274,7 @@
       }
     }
   },
-  "updateDownloadingIndeterminate": "Downloading ({received})...",
+  "updateDownloadingIndeterminate": "Downloading ({received})…",
   "@updateDownloadingIndeterminate": {
     "placeholders": {
       "received": {
@@ -282,7 +282,7 @@
       }
     }
   },
-  "updateVerifyingSha256": "Verifying SHA-256 checksum...",
+  "updateVerifyingSha256": "Verifying SHA-256 checksum…",
   "updateVerifiedReady": "SHA-256 verified. Ready to install.",
   "updateDownloadFailed": "Update download failed.",
   "updateSha256Mismatch": "SHA-256 verification failed. The file was deleted.",
@@ -309,16 +309,16 @@
   "ready": "Ready",
   "connected": "Connected",
   "proxyReady": "Proxy ready",
-  "working": "Working...",
+  "working": "Working…",
   "waitingForNetwork": "Waiting for network",
-  "reconnecting": "Reconnecting...",
-  "disconnecting": "Disconnecting...",
-  "canceling": "Canceling...",
+  "reconnecting": "Reconnecting…",
+  "disconnecting": "Disconnecting…",
+  "canceling": "Canceling…",
   "tapToCheck": "Tap to check",
-  "checking": "Checking...",
+  "checking": "Checking…",
   "unreachable": "Unreachable",
   "tapToCheckIp": "Tap to check IP",
-  "checkingIp": "Checking IP...",
+  "checkingIp": "Checking IP…",
   "ipUnavailable": "Unavailable",
   "ipCopied": "IP address copied",
   "copyIpAddress": "Copy IP address",
@@ -492,12 +492,12 @@
   "selectAll": "Select all",
   "clearAll": "Clear all",
   "searchApps": "Search by name or package",
-  "noLaunchableApps": "No launchable apps found. If this is wrong, check that the app can query other packages on your Android version.",
+  "noLaunchableApps": "No launchable apps found. If this is wrong, check that the app can query other packages.",
   "noMatches": "No matches.",
   "appsUsingVpn": "Apps using VPN",
   "appsOutsideVpn": "Apps outside VPN",
   "onlySelectedAppsVpn": "Only the selected apps will use the VPN.",
-  "selectedAppsBypass": "Selected apps will bypass the VPN and use the normal network.",
+  "selectedAppsBypass": "Selected apps will bypass the VPN and use the non-tunneled network.",
   "errorDetails": "Error details",
   "releasePageUrlInvalid": "Release page URL is invalid.",
   "couldNotOpenReleasePage": "Could not open the release page.",
@@ -505,7 +505,7 @@
   "couldNotOpenTelegram": "Could not open Telegram.",
   "githubLinkInvalid": "GitHub link is invalid.",
   "couldNotOpenGithub": "Could not open GitHub.",
-  "createProfileBeforeConnecting": "Create a profile first. You will need a server, username, and tunnel settings before connecting.",
+  "createProfileBeforeConnecting": "Create a profile first.",
   "selectProfileBeforeConnecting": "Choose one of your saved profiles before connecting.",
   "savedSecretsUnreadableForProfile": "Saved password/PSK for \"{profileName}\" could not be read. Re-enter them.",
   "@savedSecretsUnreadableForProfile": {
@@ -516,7 +516,7 @@
     }
   },
   "includeNativeCrashDumpTitle": "Include native crash dump?",
-  "includeNativeCrashDumpBody": "Include native crash dump? It may contain memory contents from the crashed process.",
+  "includeNativeCrashDumpBody": "It may contain sensitive memory contents from the crashed process.",
   "noDebugLogsToShare": "No debug logs to share",
   "shareDebugLogsTitle": "Share TunnelForge debug logs",
   "preparedDebugLogArchive": "Prepared debug log archive for sharing",
@@ -526,7 +526,7 @@
   "selectSavedProfileForProxy": "Select a saved profile to start local proxy",
   "selectAppsForInclusiveSplitTunnel": "Open \"Select apps\" and choose at least one app for inclusive split tunneling.",
   "vpnPermissionRequired": "VPN permission is required",
-  "connecting": "Connecting...",
+  "connecting": "Connecting…",
   "vpnConnected": "VPN connected",
   "couldNotEstablishTunnel": "Couldn't establish the tunnel",
   "couldNotOpenIncomingProfile": "Couldn't open the incoming profile",
@@ -886,7 +886,7 @@
       }
     }
   },
-  "fetchingSubscription": "Fetching subscription...",
+  "fetchingSubscription": "Fetching subscription…",
   "lastUpdatedAt": "Updated {timestamp}",
   "@lastUpdatedAt": {
     "placeholders": {
@@ -977,7 +977,7 @@
   "proxyAuthSubtitle": "Require a username and password for HTTP and SOCKS5 connections.",
   "proxyAuthUsername": "Proxy username",
   "proxyAuthPassword": "Proxy password",
-  "proxyAuthCredentialsRequired": "Enter both username and password so authentication can succeed.",
+  "proxyAuthCredentialsRequired": "Enter both username and password.",
   "usernameTooLong": "Username exceeds {max} UTF-8 bytes (RFC 1334 / 1994 PPP limit). Currently {bytes} bytes.",
   "@usernameTooLong": {
     "placeholders": {
@@ -1086,7 +1086,7 @@
   "lcpExtensionsAutoHelp": "Accept server-initiated LCP extensions (RFC 1570 / 1661) without forcing them.",
   "lcpExtensionsOffHelp": "Disable LCP extensions such as Magic-Number, PFC, ACFC, and RFC 1570 codes.",
   "swCompressionTitle": "Enable software compression",
-  "swCompressionAutoHelp": "Negotiate MPPC, Deflate, and Van Jacobson header compression if offered.",
+  "swCompressionAutoHelp": "Negotiate MPPC and Deflate.",
   "swCompressionOnHelp": "Require PPP payload compression (CCP) and fail if the server rejects it.",
   "swCompressionOffHelp": "Reject all software compression and header compression protocols.",
   "multilinkTitle": "Negotiate multi-link for single-link connections",
