@@ -124,12 +124,7 @@ void main() {
     await tester.tap(find.byKey(const Key('vpn_connect_disabled_tap_target')));
     await tester.pump();
 
-    expect(
-      find.text(
-        'Create a profile first. You will need a server, username, and tunnel settings before connecting.',
-      ),
-      findsOneWidget,
-    );
+    expect(find.text('Create a profile first.'), findsOneWidget);
   });
 
   testWidgets('Connect runs prepare then connect; awaits TUN status', (
@@ -253,7 +248,7 @@ void main() {
       VpnContract.connect,
       VpnContract.disconnect,
     ]);
-    expect(statusText(tester), 'Canceling...');
+    expect(statusText(tester), 'Canceling…');
 
     await simulateHostTunnelState(tester, VpnTunnelState.stopped, 'Canceled');
     await tester.pump();
@@ -377,7 +372,7 @@ void main() {
 
       expect(
         find.text(
-          'Include native crash dump? It may contain memory contents from the crashed process.',
+          'It may contain sensitive memory contents from the crashed process.',
         ),
         findsOneWidget,
       );
