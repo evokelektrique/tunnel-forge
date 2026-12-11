@@ -1,4 +1,4 @@
-#define ppp_dispatch_ppp_frame fixture_ppp_dispatch_ppp_frame
+#define ppp_dispatch_ppp_frame_over_transport fixture_ppp_dispatch_ppp_frame_over_transport
 #include "../../android/app/src/main/cpp/l2tp.c"
 #include <assert.h>
 #include <sys/socket.h>
@@ -102,14 +102,11 @@ int esp_encrypt_send(int fd, esp_keys_t *k, const struct sockaddr *p, socklen_t 
 
 static const uint8_t expected_ppp[] = {0xff, 0x03, 0x00, 0x21};
 
-int ppp_dispatch_ppp_frame(int fd, esp_keys_t *esp, const struct sockaddr *peer, socklen_t plen, l2tp_session_t *s,
-                           ppp_session_t *ppp, const uint8_t *frame, size_t len, packet_endpoint_t *endpoint) {
-  (void)fd;
-  (void)esp;
-  (void)peer;
-  (void)plen;
+int ppp_dispatch_ppp_frame_over_transport(ppp_transport_t *transport, ppp_session_t *ppp, const uint8_t *frame,
+                                          size_t len, packet_endpoint_t *endpoint) {
+  (void)transport;
   (void)endpoint;
-  assert(s != NULL && ppp != NULL);
+  assert(ppp != NULL);
   assert(len == sizeof(expected_ppp) && memcmp(frame, expected_ppp, len) == 0);
   return 17;
 }
@@ -178,7 +175,7 @@ int main(void) {
   assert(l2tp_avp_append_u16(avps, sizeof(avps), &off, L2TP_AVP_MSG_TYPE, L2TP_MSG_CDN) == 0);
   assert(l2tp_avp_append_result(avps, sizeof(avps), &off, 1, 0) == 0);
   assert(l2tp_ctrl_build(incoming, sizeof(incoming), 0, 0, 2, 1, avps, off, &length) == 0);
-  assert(l2tp_dispatch_incoming(sockets[1], NULL, NULL, 0, &session, incoming, length, NULL, NULL) ==
+  assert(l2tp_dispatch_incoming(sockets[1], NULL, NULL, 0, &session, incoming, length, NULL, NULL, NULL) ==
          L2TP_DISPATCH_REMOTE_CLOSED);
   assert(failure[0] == 3 && failure[1] == 1 && failure[2] == 0);
 
@@ -187,7 +184,7 @@ int main(void) {
   const uint8_t data[] = {0x40, 0x02, 0, 12, 0, 0x12, 0, 0x34, 0xff, 0x03, 0, 0x21};
   ppp_session_t ppp = {0};
   packet_endpoint_t endpoint = {0};
-  assert(l2tp_dispatch_incoming(sockets[1], NULL, NULL, 0, &session, data, sizeof(data), &endpoint, &ppp) == 17);
+  assert(l2tp_dispatch_incoming(sockets[1], NULL, NULL, 0, &session, data, sizeof(data), &endpoint, NULL, &ppp) == 17);
 
   /* Handshake control receiver must skip orphaned data packets (flags=0x0002) and wrong-TID control frames. */
   {
@@ -260,7 +257,7 @@ int main(void) {
     util_write_be32(v3_data + 16u, 0x40000001u); /* Default L2SS S=1 seq=1 */
     memcpy(v3_data + 20u, expected_ppp, sizeof(expected_ppp));
     assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_data, 20u + sizeof(expected_ppp), &endpoint,
-                                 &ppp) == 17);
+                                  NULL, &ppp) == 17);
 
     /* Corrupt cookie must be rejected cleanly (extract returns -1; dispatch drops silently with 0). */
     v3_data[9] ^= 0x01u;
@@ -268,7 +265,7 @@ int main(void) {
     size_t ppp_out_len = 0u;
     assert(l2tp_data_extract_ppp(v3_data, 20u + sizeof(expected_ppp), &v3s, &ppp_out, &ppp_out_len, 0) == -1);
     assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_data, 20u + sizeof(expected_ppp), &endpoint,
-                                 &ppp) == 0);
+                                  NULL, &ppp) == 0);
 
     /* Outbound v3 send_ppp, HELLO, and teardown succeed. */
     struct sockaddr_storage dummy_peer;
@@ -284,7 +281,7 @@ int main(void) {
     off = 0u;
     assert(l2tp_avp_append_u16(avps, sizeof(avps), &off, L2TP_AVP_MSG_TYPE, L2TP_MSG_SLI) == 0);
     assert(l2tpv3_ctrl_build(v3_ctrl, sizeof(v3_ctrl), v3s.v3_local_ccid, 0u, 1u, avps, off, &v3_ctrl_len) == 0);
-    assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_ctrl, v3_ctrl_len, NULL, NULL) ==
+    assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_ctrl, v3_ctrl_len, NULL, NULL, NULL) ==
            L2TP_DISPATCH_OK);
 
     off = 0u;
@@ -292,7 +289,7 @@ int main(void) {
     assert(l2tp_avp_append_result(avps, sizeof(avps), &off, 1, 0) == 0);
     assert(l2tp_avp_append_u32(avps, sizeof(avps), &off, L2TP_AVP_REMOTE_SESSION_ID, v3s.v3_local_sid) == 0);
     assert(l2tpv3_ctrl_build(v3_ctrl, sizeof(v3_ctrl), v3s.v3_local_ccid, 1u, 1u, avps, off, &v3_ctrl_len) == 0);
-    assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_ctrl, v3_ctrl_len, NULL, NULL) ==
+    assert(l2tp_dispatch_incoming(v3_socks[1], NULL, NULL, 0, &v3s, v3_ctrl, v3_ctrl_len, NULL, NULL, NULL) ==
            L2TP_DISPATCH_REMOTE_CLOSED);
 
     close(v3_socks[0]);
@@ -326,7 +323,7 @@ int main(void) {
     util_write_be32(ip115_ctrl, 0u);
     assert(l2tpv3_ctrl_build(ip115_ctrl + 4u, sizeof(ip115_ctrl) - 4u, v3ip.v3_local_ccid, 0u, 1u, avps, off,
                              &inner_len) == 0);
-    assert(l2tp_dispatch_incoming(ip115_socks[1], NULL, NULL, 0, &v3ip, ip115_ctrl, 4u + inner_len, NULL, NULL) ==
+    assert(l2tp_dispatch_incoming(ip115_socks[1], NULL, NULL, 0, &v3ip, ip115_ctrl, 4u + inner_len, NULL, NULL, NULL) ==
            L2TP_DISPATCH_OK);
 
     uint8_t ip115_data[64];
@@ -335,7 +332,7 @@ int main(void) {
     util_write_be32(ip115_data + 8u, 0u);
     memcpy(ip115_data + 12u, expected_ppp, sizeof(expected_ppp));
     assert(l2tp_dispatch_incoming(ip115_socks[1], NULL, NULL, 0, &v3ip, ip115_data, 12u + sizeof(expected_ppp),
-                                  &endpoint, &ppp) == 17);
+                                  &endpoint, NULL, &ppp) == 17);
 
     struct sockaddr_storage dummy_peer;
     memset(&dummy_peer, 0, sizeof(dummy_peer));
@@ -359,7 +356,7 @@ int main(void) {
     unsigned tx_before = esp_tx_count;
     last_esp_tx_len = 0u;
     assert(l2tp_dispatch_incoming(ip115_socks[1], &esp, (const struct sockaddr *)&dummy_peer, sizeof(dummy_peer),
-                                  &v3ip, ip115_ctrl, 4u + inner_len, NULL, NULL) == L2TP_DISPATCH_OK);
+                                  &v3ip, ip115_ctrl, 4u + inner_len, NULL, NULL, NULL) == L2TP_DISPATCH_OK);
     assert(esp_tx_count == tx_before + 1u);
     assert(last_esp_tx_len == 4u + L2TP_CTRL_HDR);
     assert(util_read_be32(last_esp_tx) == 0u);
@@ -397,10 +394,64 @@ int main(void) {
     assert(v3_hs.v3_rx_cookie_len == 8u && v3_hs.v3_tx_cookie_len == 4u);
     assert(v3_hs.v3_rx_l2ss == L2TP_L2SS_DEFAULT && v3_hs.v3_tx_l2ss == L2TP_L2SS_DEFAULT);
 
+    /* Handshake must leave transport attached so PPP transport send works immediately. */
+    assert(v3_hs.esp_fd == hs_socks[1]);
+    assert(v3_hs.esp == &cleartext_esp);
+    assert(v3_hs.peer == (const struct sockaddr *)&dummy_peer);
+    assert(v3_hs.peer_len == sizeof(dummy_peer));
+    ppp_transport_t hs_ppp_transport;
+    l2tp_init_ppp_transport(&v3_hs, &hs_ppp_transport, 0, 0, 0, 0, 0);
+    const uint8_t lcp_probe[] = {0xffu, 0x03u, 0xc0u, 0x21u, 0x01u, 0x01u, 0x00u, 0x04u};
+    unsigned hs_tx_before = esp_tx_count;
+    last_esp_tx_len = 0u;
+    assert(hs_ppp_transport.send_frame(hs_ppp_transport.ctx, lcp_probe, sizeof(lcp_probe)) > 0);
+    assert(esp_tx_count == hs_tx_before + 1u);
+    assert(last_esp_tx_len > sizeof(lcp_probe));
+
     v3_hs_client_fd = -1;
     v3_hs_peer_fd = -1;
     close(hs_socks[0]);
     close(hs_socks[1]);
+  }
+
+  /* Phase 3 regressions: L=1 payload trim, duplicate Hello preserves recv_nr_expected, null l2tp_send_ppp. */
+  {
+    l2tp_session_t s_trim;
+    memset(&s_trim, 0, sizeof(s_trim));
+    s_trim.version = 2;
+    s_trim.peer_tunnel_id = 0x1111u;
+    s_trim.peer_session_id = 0x2222u;
+    const uint8_t l1_padded[] = {
+        0x40u, 0x02u, 0x00u, 0x0cu, /* flags L=1, declared len = 12 (8 hdr + 4 PPP) */
+        0x11u, 0x11u, 0x22u, 0x22u, 0xffu, 0x03u, 0xc0u, 0x21u, 0xaau, 0xbbu, 0xccu, 0xddu, /* 4B trailing padding */
+    };
+    const uint8_t *ppp_out = NULL;
+    size_t ppp_len = 0u;
+    assert(l2tp_data_extract_ppp(l1_padded, sizeof(l1_padded), &s_trim, &ppp_out, &ppp_len, 0) == 0);
+    assert(ppp_len == 4u && ppp_out == l1_padded + 8u);
+
+    esp_keys_t dummy_esp = {0};
+    struct sockaddr_storage dpeer;
+    memset(&dpeer, 0, sizeof(dpeer));
+    assert(l2tp_send_ppp(-1, &dummy_esp, (const struct sockaddr *)&dpeer, sizeof(dpeer), NULL, l1_padded, 4u) == -1);
+
+    /* Duplicate HELLO (Ns != recv_nr_expected) must send ZLB ACK without rewinding recv_nr_expected. */
+    l2tp_session_t s_dup = {0};
+    s_dup.version = 2;
+    s_dup.tunnel_id = 10u;
+    s_dup.session_id = 0u;
+    s_dup.peer_tunnel_id = 20u;
+    s_dup.recv_nr_expected = 5u;
+    uint8_t dup_hello[32];
+    size_t dh_len = 0u;
+    uint8_t havps[16];
+    size_t hao = 0u;
+    assert(l2tp_avp_append_u16(havps, sizeof(havps), &hao, L2TP_AVP_MSG_TYPE, L2TP_MSG_HELLO) == 0);
+    assert(l2tp_ctrl_build(dup_hello, sizeof(dup_hello), 20u, 0u, 2u, 1u, havps, hao, &dh_len) == 0);
+    unsigned zlb_before = esp_tx_count;
+    assert(l2tp_dispatch_incoming(sockets[1], &dummy_esp, (const struct sockaddr *)&dpeer, sizeof(dpeer), &s_dup,
+                                  dup_hello, dh_len, NULL, NULL, NULL) == L2TP_DISPATCH_OK);
+    assert(s_dup.recv_nr_expected == 5u && esp_tx_count == zlb_before + 1u);
   }
 
   close(sockets[0]);

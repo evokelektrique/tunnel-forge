@@ -110,6 +110,9 @@ key.properties
 **/key.properties
 google-services.json
 
+# Server backups (contains private keys and secrets)
+/server-backups/
+
 # Android keystores & signing keys
 *.jks
 *.jks.base64
@@ -138,7 +141,6 @@ render.experimental.xml
 .codex/
 .opencode/
 .codegraph/
-.codeql/
 /AGENTS.md
 *.swp
 *.swo
@@ -161,3 +163,4 @@ $RECYCLE.BIN/
 # Version control & migration scratch
 .svn/
 migrate_working_dir/
+skills-lock.json

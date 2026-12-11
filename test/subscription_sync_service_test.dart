@@ -3,10 +3,12 @@ import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_sync_service.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 
@@ -78,15 +80,23 @@ void main() {
       'defers without hitting network when TunnelForge VPN is recovering',
       () async {
         SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final secrets = MemorySecretStore();
         final store = ProfileStore(
-          prefsOverride: await SharedPreferences.getInstance(),
-          secretsOverride: MemorySecretStore(),
+          prefsOverride: prefs,
+          secretsOverride: secrets,
+        );
+        final subStore = SubscriptionStore(profileStore: store);
+        final settingsStore = AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: secrets,
         );
         final bridge = _FakeBridge()
           ..route = const SubscriptionFetchRoute.defer(reason: 'reconnecting');
         final http = _FakeHttpClient((_, _) async => 'tf://a.example.com');
         final svc = SubscriptionSyncService(
-          profileStore: store,
+          subscriptionStore: subStore,
+          settingsStore: settingsStore,
           bridge: bridge,
           httpClient: http,
         );
@@ -115,9 +125,16 @@ void main() {
       'passes localHttpProxy route and suppresses notification/dialog on zero-change background sync',
       () async {
         SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final secrets = MemorySecretStore();
         final store = ProfileStore(
-          prefsOverride: await SharedPreferences.getInstance(),
-          secretsOverride: MemorySecretStore(),
+          prefsOverride: prefs,
+          secretsOverride: secrets,
+        );
+        final subStore = SubscriptionStore(profileStore: store);
+        final settingsStore = AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: secrets,
         );
         final bridge = _FakeBridge()
           ..route = const SubscriptionFetchRoute.localHttpProxy(port: 8080);
@@ -125,7 +142,8 @@ void main() {
             'tf://vpn1.example.com?displayName=Node1&user=u&password=p&psk=k';
         final http = _FakeHttpClient((_, _) async => payload);
         final svc = SubscriptionSyncService(
-          profileStore: store,
+          subscriptionStore: subStore,
+          settingsStore: settingsStore,
           bridge: bridge,
           httpClient: http,
         );
@@ -152,7 +170,7 @@ void main() {
         expect(bridge.progressStages, contains('fetching'));
         expect(bridge.progressCancels, 1);
         expect(bridge.results, isEmpty);
-        expect(await store.consumePendingSubscriptionSummaries(), isEmpty);
+        expect(await subStore.consumePendingSubscriptionSummaries(), isEmpty);
 
         // Background auto-update WITH changes: shows result notif AND enqueues pending summary.
         payload =
@@ -166,7 +184,7 @@ void main() {
         expect(bridge.progressCancels, 2);
         expect(bridge.results, hasLength(1));
         expect(bridge.results.single.imported, 1);
-        final queued = await store.consumePendingSubscriptionSummaries();
+        final queued = await subStore.consumePendingSubscriptionSummaries();
         expect(queued, hasLength(1));
         expect(queued.single.importedCount, 1);
       },
@@ -176,9 +194,16 @@ void main() {
       'coerces L2TPv3 ip115 to udp1701 when unrooted (initial and update) and preserves ip115 when rooted',
       () async {
         SharedPreferences.setMockInitialValues({});
+        final prefs = await SharedPreferences.getInstance();
+        final secrets = MemorySecretStore();
         final store = ProfileStore(
-          prefsOverride: await SharedPreferences.getInstance(),
-          secretsOverride: MemorySecretStore(),
+          prefsOverride: prefs,
+          secretsOverride: secrets,
+        );
+        final subStore = SubscriptionStore(profileStore: store);
+        final settingsStore = AppSettingsStore(
+          prefsOverride: prefs,
+          secretsOverride: secrets,
         );
         final bridge = _FakeBridge();
         const payload =
@@ -187,7 +212,8 @@ void main() {
         final logs = <(LogLevel, String)>[];
 
         final unrootedSvc = SubscriptionSyncService(
-          profileStore: store,
+          subscriptionStore: subStore,
+          settingsStore: settingsStore,
           bridge: bridge,
           httpClient: http,
           onLog: (level, message) => logs.add((level, message)),
@@ -219,7 +245,8 @@ void main() {
 
         // Rooted sync updates the same profile back to ip115.
         final rootedSvc = SubscriptionSyncService(
-          profileStore: store,
+          subscriptionStore: subStore,
+          settingsStore: settingsStore,
           bridge: bridge,
           httpClient: http,
           onLog: (level, message) => logs.add((level, message)),

@@ -36,7 +36,7 @@ InternetAddress? parseIpv6Literal(String raw) {
   return parsed;
 }
 
-/// Parses an IPv4 literal strictly (4 dotted decimal octets 0..255).
+/// Parses an IPv4 literal strictly (4 dotted decimal octets 0..255, no leading zeros).
 InternetAddress? parseIpv4Literal(String raw) {
   final trimmed = raw.trim();
   if (trimmed.isEmpty || trimmed.contains(':')) return null;
@@ -45,6 +45,7 @@ InternetAddress? parseIpv4Literal(String raw) {
   final bytes = <int>[];
   for (final part in parts) {
     if (part.isEmpty || !RegExp(r'^\d{1,3}$').hasMatch(part)) return null;
+    if (part.length > 1 && part.startsWith('0')) return null;
     final v = int.tryParse(part);
     if (v == null || v < 0 || v > 255) return null;
     bytes.add(v);
@@ -265,3 +266,36 @@ SsrfAddressClass _classifyIpv4Bytes(List<int> raw) {
 
 bool isDisallowedPublicFetchAddress(InternetAddress address) =>
     classifySsrfAddress(address) != SsrfAddressClass.publicUnicast;
+
+/// Returns true if [address] is a usable DNS server IP (allows public and private VPN ranges,
+/// while rejecting unspecified, loopback, link-local, multicast, reserved, and IPv4-embedded IPv6).
+bool isUsableDnsIpAddress(InternetAddress address) {
+  final bytes = address.rawAddress;
+  if (address.type == InternetAddressType.IPv4) {
+    if (bytes.length != 4) return false;
+    final a = bytes[0];
+    final b = bytes[1];
+    return !(a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224);
+  }
+  if (address.type == InternetAddressType.IPv6) {
+    if (bytes.length != 16) return false;
+    var top80Zero = true;
+    for (var i = 0; i < 10; i++) {
+      if (bytes[i] != 0) {
+        top80Zero = false;
+        break;
+      }
+    }
+    // Reject ::, ::1, ::0.0.0.0/96 (IPv4-compatible), and ::ffff:0:0/96 (IPv4-mapped).
+    if (top80Zero &&
+        ((bytes[10] == 0 && bytes[11] == 0) ||
+            (bytes[10] == 0xff && bytes[11] == 0xff))) {
+      return false;
+    }
+    // Reject link-local fe80::/10 and multicast ff00::/8.
+    if (bytes[0] == 0xfe && (bytes[1] & 0xc0) == 0x80) return false;
+    if (bytes[0] == 0xff) return false;
+    return true;
+  }
+  return false;
+}

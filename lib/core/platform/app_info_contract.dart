@@ -9,6 +9,16 @@ abstract final class AppInfoContract {
   static const String isRootDetected = 'isRootDetected';
   static const String getRecommendedTimeoutMillis =
       'getRecommendedTimeoutMillis';
+  static const String getBatteryOptimizationStatus =
+      'getBatteryOptimizationStatus';
+  static const String requestIgnoreBatteryOptimizations =
+      'requestIgnoreBatteryOptimizations';
+  static const String openBatteryOptimizationSettings =
+      'openBatteryOptimizationSettings';
+  static const String openManufacturerBackgroundSettings =
+      'openManufacturerBackgroundSettings';
+  static const String onBatteryOptimizationStatusChanged =
+      'onBatteryOptimizationStatusChanged';
 
   static const String argVersionName = 'versionName';
   static const String argBuildNumber = 'buildNumber';

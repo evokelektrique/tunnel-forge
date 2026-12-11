@@ -92,6 +92,7 @@ type gvisorState struct {
 
 	outboundPackets atomic.Uint64
 	inboundPackets  atomic.Uint64
+	pendingOpenCount atomic.Int32
 	openAttempts    atomic.Uint64
 	openOK          atomic.Uint64
 	openFailed      atomic.Uint64
@@ -160,12 +161,16 @@ func tf_gvisor_start(clientIPv4 unsafe.Pointer, hasIPv4 C.int, clientIPv6 unsafe
 		}
 	}
 
-	state.mu.Lock()
-	defer state.mu.Unlock()
-
-	if state.running {
-		stopLocked()
+	for {
+		state.mu.Lock()
+		if !state.running {
+			break
+		}
+		prevStack, prevLinkEP, prevSessions, prevCancels := detachStateLocked()
+		state.mu.Unlock()
+		closeDetachedStack(prevStack, prevLinkEP, prevSessions, prevCancels)
 	}
+	defer state.mu.Unlock()
 
 	var netProtos []stack.NetworkProtocolFactory
 	if v4Enabled {
@@ -229,6 +234,7 @@ func startStackLocked(s *stack.Stack, linkEP *channel.Endpoint, v4Enabled bool, 
 	state.completedOpenOrder = nil
 	state.nextID = 1
 	state.running = true
+	state.pendingOpenCount.Store(0)
 	state.outboundPackets.Store(0)
 	state.inboundPackets.Store(0)
 	state.openAttempts.Store(0)
@@ -246,17 +252,11 @@ func startStackLocked(s *stack.Stack, linkEP *channel.Endpoint, v4Enabled bool, 
 	return 0
 }
 
-func stopLocked() {
+func detachStateLocked() (*stack.Stack, *channel.Endpoint, map[int]*tcpSession, map[int]context.CancelFunc) {
 	s := state.stack
 	linkEP := state.linkEP
-	for id, session := range state.sessions {
-		_ = session.conn.Close()
-		delete(state.sessions, id)
-	}
-	for id, cancel := range state.pendingOpenCancels {
-		cancel()
-		delete(state.pendingOpenCancels, id)
-	}
+	sessions := state.sessions
+	cancels := state.pendingOpenCancels
 	state.stack = nil
 	state.linkEP = nil
 	state.hasIPv4 = false
@@ -268,6 +268,17 @@ func stopLocked() {
 	state.completedOpenDiags = nil
 	state.completedOpenOrder = nil
 	state.running = false
+	state.pendingOpenCount.Store(0)
+	return s, linkEP, sessions, cancels
+}
+
+func closeDetachedStack(s *stack.Stack, linkEP *channel.Endpoint, sessions map[int]*tcpSession, cancels map[int]context.CancelFunc) {
+	for _, session := range sessions {
+		_ = session.conn.Close()
+	}
+	for _, cancel := range cancels {
+		cancel()
+	}
 	if linkEP != nil {
 		linkEP.Close()
 	}
@@ -280,8 +291,9 @@ func stopLocked() {
 //export tf_gvisor_stop
 func tf_gvisor_stop() {
 	state.mu.Lock()
-	defer state.mu.Unlock()
-	stopLocked()
+	s, linkEP, sessions, cancels := detachStateLocked()
+	state.mu.Unlock()
+	closeDetachedStack(s, linkEP, sessions, cancels)
 }
 
 //export tf_gvisor_inject_inbound
@@ -411,7 +423,9 @@ func tf_gvisor_tcp_open_cancelable(openID C.int, af C.int, remoteIP unsafe.Point
 	defer func() {
 		cancel()
 		state.mu.Lock()
-		delete(state.pendingOpenCancels, open)
+		if state.stack == s && state.pendingOpenCancels != nil {
+			delete(state.pendingOpenCancels, open)
+		}
 		state.mu.Unlock()
 	}()
 	netProto := ipv4.ProtocolNumber
@@ -430,7 +444,7 @@ func tf_gvisor_tcp_open_cancelable(openID C.int, af C.int, remoteIP unsafe.Point
 		netProto,
 	)
 	if err != nil {
-		return C.int(recordDialFailure(open, ctx.Err(), err))
+		return C.int(recordDialFailureForStack(s, open, ctx.Err(), err))
 	}
 
 	return C.int(commitOpenSession(open, s, conn))
@@ -438,9 +452,13 @@ func tf_gvisor_tcp_open_cancelable(openID C.int, af C.int, remoteIP unsafe.Point
 
 func commitOpenSession(open int, s *stack.Stack, conn net.Conn) int {
 	state.mu.Lock()
-	delete(state.pendingOpenCancels, open)
+	if state.stack == s && state.pendingOpenCancels != nil {
+		delete(state.pendingOpenCancels, open)
+	}
 	if !state.running || state.stack != s || state.sessions == nil {
-		finishOpenFailureLocked(open, -2, "stack-stopped")
+		if state.stack == s {
+			finishOpenFailureLocked(open, -2, "stack-stopped")
+		}
 		state.mu.Unlock()
 		_ = conn.Close()
 		return -2
@@ -464,28 +482,40 @@ func takeNextID(next *int) int {
 }
 
 func recordDialFailure(open int, contextErr, err error) int {
-	state.openFailed.Add(1)
+	return recordDialFailureForStack(nil, open, contextErr, err)
+}
+
+func recordDialFailureForStack(expectedStack *stack.Stack, open int, contextErr, err error) int {
 	var code int
 	var reason string
 	switch contextErr {
 	case context.DeadlineExceeded:
 		code, reason = -4, "timeout"
-		state.openTimeouts.Add(1)
 	case context.Canceled:
 		code, reason = -7, "client-aborted"
-		state.openCanceled.Add(1)
 	default:
 		code, reason = classifyOpenError(err)
-		switch code {
-		case -5:
-			state.openResets.Add(1)
-		case -6:
-			state.openImmediate.Add(1)
-		default:
-			state.openInternal.Add(1)
-		}
 	}
-	finishOpenFailure(open, code, reason)
+	state.mu.Lock()
+	if expectedStack != nil && state.stack != expectedStack {
+		state.mu.Unlock()
+		return code
+	}
+	finishOpenFailureLocked(open, code, reason)
+	state.mu.Unlock()
+	state.openFailed.Add(1)
+	switch code {
+	case -4:
+		state.openTimeouts.Add(1)
+	case -7:
+		state.openCanceled.Add(1)
+	case -5:
+		state.openResets.Add(1)
+	case -6:
+		state.openImmediate.Add(1)
+	default:
+		state.openInternal.Add(1)
+	}
 	return code
 }
 
@@ -517,6 +547,7 @@ func beginOpenLocked(openID int, af uint8, remoteIP []byte, remotePort uint16) i
 		remotePort: remotePort,
 		startedAt:  time.Now(),
 	}
+	state.pendingOpenCount.Store(int32(len(state.pendingOpens)))
 	return openID
 }
 
@@ -531,6 +562,7 @@ func finishOpenSuccessLocked(openID int, sessionID int) {
 	removeOpenMappingsLocked(openID, diag)
 	delete(state.pendingOpens, openID)
 	delete(state.pendingOpenCancels, openID)
+	state.pendingOpenCount.Store(int32(len(state.pendingOpens)))
 }
 
 func finishOpenFailure(openID int, code int, reason string) {
@@ -551,6 +583,7 @@ func finishOpenFailureLocked(openID int, code int, reason string) {
 	removeOpenMappingsLocked(openID, diag)
 	delete(state.pendingOpens, openID)
 	delete(state.pendingOpenCancels, openID)
+	state.pendingOpenCount.Store(int32(len(state.pendingOpens)))
 }
 
 func storeCompletedOpenDiagLocked(openID int, summary string) {
@@ -648,13 +681,16 @@ func tf_gvisor_tcp_read(id C.int, out unsafe.Pointer, maxLen C.int, timeoutMs C.
 	// Read directly into the C-owned buffer to avoid an extra allocation on the hot path.
 	buf := unsafe.Slice((*byte)(out), int(maxLen))
 	n, err := session.conn.Read(buf)
+	if n > 0 {
+		return C.int(n)
+	}
 	if err != nil {
 		if errors.Is(err, io.EOF) {
 			return 0
 		}
 		return classifyIOError(err)
 	}
-	return C.int(n)
+	return 0
 }
 
 //export tf_gvisor_tcp_write
@@ -823,6 +859,9 @@ func parseTCPPacket(data []byte) (ipTCPPacket, bool) {
 }
 
 func noteOutboundPacket(data []byte) {
+	if state.pendingOpenCount.Load() == 0 {
+		return
+	}
 	pkt, ok := parseTCPPacket(data)
 	if !ok || pkt.flags&tcpFlagSyn == 0 || pkt.flags&tcpFlagAck != 0 {
 		return
@@ -864,6 +903,9 @@ func findPendingOpenForOutboundSynLocked(pkt ipTCPPacket) *tcpOpenDiag {
 }
 
 func noteInboundPacket(data []byte) {
+	if state.pendingOpenCount.Load() == 0 {
+		return
+	}
 	pkt, ok := parseTCPPacket(data)
 	if !ok {
 		return

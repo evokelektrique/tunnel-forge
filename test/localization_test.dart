@@ -1,165 +1,31 @@
 import 'dart:convert';
 import 'dart:io';
-import 'dart:typed_data';
-
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
+import 'package:tunnel_forge/features/app_update/presentation/bloc/app_update_bloc.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_contract.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
-import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_session_config.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
-class _InMemoryLogsRepository implements LogsRepository {
-  final List<LogEntry> _entries = <LogEntry>[];
-
-  @override
-  List<LogEntry> get entries => List<LogEntry>.unmodifiable(_entries);
-
-  @override
-  Stream<List<LogEntry>> get entriesStream => const Stream.empty();
-
-  @override
-  void append(LogEntry entry) => _entries.add(entry);
-
-  @override
-  void clear() => _entries.clear();
-
-  @override
-  Future<void> loadPersisted() async {}
-}
-
-class _StubTransferRepo implements ProfileTransferRepository {
-  @override
-  Stream<IncomingProfileTransfer> get incomingTransfers => const Stream.empty();
-
-  @override
-  Future<void> dispose() async {}
-
-  @override
-  Future<List<IncomingProfileTransfer>> start() async => const [];
-}
-
-class _StubTunnelRepo implements TunnelRepository {
-  @override
-  Stream<TunnelHostUpdate> get tunnelStates => const Stream.empty();
-
-  @override
-  Stream<EngineLogMessage> get engineLogs => const Stream.empty();
-
-  @override
-  Stream<ProxyExposure> get proxyExposures => const Stream.empty();
-
-  @override
-  Stream<BatteryOptimizationStatus> get batteryOptimizationStatuses =>
-      const Stream.empty();
-
-  @override
-  Stream<void> get quickSettingsConnectRequests => const Stream.empty();
-
-  @override
-  Future<bool> prepareVpn() async => true;
-
-  @override
-  Future<TunnelRuntimeState> getRuntimeState() async =>
-      const TunnelRuntimeState(
-        state: VpnTunnelState.stopped,
-        connectionMode: ConnectionMode.vpnTunnel,
-        detail: '',
-        attemptId: '',
-      );
-
-  @override
-  Future<void> syncQuickSettingsProfile(
-    QuickSettingsProfileConfig? config,
-  ) async {}
-
-  @override
-  Future<bool> consumePendingQuickSettingsConnect() async => false;
-
-  @override
-  Future<void> connect(TunnelConnectRequest request) async {}
-
-  @override
-  Future<void> disconnect({
-    required ConnectionMode connectionMode,
-    String attemptId = '',
-  }) async {}
-
-  @override
-  Future<void> setLogLevel(LogDisplayLevel level) async {}
-
-  @override
-  Future<BatteryOptimizationStatus> getBatteryOptimizationStatus() async =>
-      const BatteryOptimizationStatus(state: BatteryOptimizationState.allowed);
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  requestIgnoreBatteryOptimizations() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.alreadyAllowed,
-      );
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  openBatteryOptimizationSettings() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      );
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  openManufacturerBackgroundSettings() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      );
-
-  @override
-  Future<List<CandidateApp>> listVpnCandidateApps() async => const [];
-
-  @override
-  Future<Uint8List?> getAppIcon(String packageName) async => null;
-
-  @override
-  Future<bool?> checkProxyPortAvailable(
-    int port, {
-    required bool allowLanConnections,
-  }) async => true;
-
-  @override
-  void dispose() {}
-}
-
-class _StubVersionRepo implements AppVersionRepository {
-  @override
-  Future<AppVersionInfo> loadInstalledVersion() async => const AppVersionInfo(
-    displayVersion: '0.8.0+213',
-    semanticVersion: SemanticVersion(major: 0, minor: 8, patch: 0),
-  );
-}
-
-class _FailingUpdateRepo extends AppUpdateRepository {
-  @override
-  Future<AppReleaseInfo> fetchLatestRelease() async {
-    throw const AppUpdateException(
-      kind: AppUpdateErrorKind.http,
-      statusCode: 503,
-      userMessage: 'GitHub Releases returned HTTP 503.',
-    );
-  }
-}
+import 'support/fake_app_info_bridge.dart';
+import 'support/fake_app_update_service.dart';
+import 'support/fake_diagnostics_bridge.dart';
+import 'support/fake_profile_transfer_bridge.dart';
+import 'support/fake_vpn_client.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -258,34 +124,48 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(AppL10n.current.localeName, 'fa');
 
-    final logs = _InMemoryLogsRepository();
-    final store = ProfileStore(
+    final logs = DiagnosticsLogStore(
       prefsOverride: prefs,
-      secretsOverride: MemorySecretStore(),
+      bridgeOverride: FakeDiagnosticsBridge(),
     );
-    final profilesRepo = ProfilesRepositoryImpl(store);
-    final settingsRepo = SettingsRepositoryImpl(store);
-    final tunnelRepo = _StubTunnelRepo();
+    final secrets = MemorySecretStore();
+    final store = ProfileStore(prefsOverride: prefs, secretsOverride: secrets);
+    final appInfoBridge = FakeAppInfoBridge();
+    final settingsStore = AppSettingsStore(
+      prefsOverride: prefs,
+      secretsOverride: secrets,
+      appInfoBridge: appInfoBridge,
+    );
+    final vpnClient = FakeVpnClient();
+    final transferBridge = FakeProfileTransferBridge();
+    final failingUpdates = FakeAppUpdateService(
+      latestReleaseError: const AppUpdateException(
+        kind: AppUpdateErrorKind.http,
+        statusCode: 503,
+        userMessage: 'GitHub Releases returned HTTP 503.',
+      ),
+    );
 
     final profilesBloc = ProfilesBloc(
-      profilesRepo,
-      _StubTransferRepo(),
-      logsRepository: logs,
+      store,
+      transferBridge,
+      logStore: logs,
       isRootDetected: () async => false,
     );
-    final tunnelBloc = TunnelBloc(tunnelRepo, logs);
-    final settingsBloc = SettingsBloc(
-      settingsRepo,
-      _StubVersionRepo(),
-      _FailingUpdateRepo(),
-      logs,
-      tunnelRepo,
+    final tunnelBloc = TunnelBloc(vpnClient, logs);
+    final settingsBloc = SettingsBloc(settingsStore, appInfoBridge, logs);
+    final updateBloc = AppUpdateBloc(
+      settingsStore: settingsStore,
+      appInfoBridge: appInfoBridge,
+      updateService: failingUpdates,
+      logStore: logs,
     );
-    final formBloc = ProfileFormBloc(profilesRepo, logsRepository: logs);
+    final formBloc = ProfileFormBloc(store, logStore: logs);
 
     profilesBloc.add(const ProfilesStarted());
     tunnelBloc.add(const TunnelStarted());
     settingsBloc.add(const SettingsStarted());
+    updateBloc.add(const AppUpdateStarted());
     formBloc.add(const ProfileFormStarted(null));
     await Future<void>.delayed(const Duration(milliseconds: 20));
 
@@ -303,19 +183,20 @@ void main() {
     );
     tunnelBloc.add(
       const TunnelConnectRequested(
-        TunnelConnectRequest(
-          activeProfileId: 'p1',
+        TunnelSessionConfig(
+          profileId: 'p1',
           profileName: 'Work',
           server: '',
           user: 'u',
-          password: 'p',
-          psk: 'k',
           dnsAutomatic: true,
           dnsServers: [],
           mtu: 1400,
-          connectionMode: ConnectionMode.vpnTunnel,
-          splitTunnelSettings: SplitTunnelSettings(),
-          proxySettings: ProxySettings(),
+          secrets: ProfileSecrets(password: 'p', psk: 'k'),
+          runtime: TunnelRuntimeSettings(
+            connectionMode: ConnectionMode.vpnTunnel,
+            splitTunnelSettings: SplitTunnelSettings(),
+            proxySettings: ProxySettings(),
+          ),
         ),
       ),
     );
@@ -332,13 +213,13 @@ void main() {
         ),
       ),
     );
-    settingsBloc.add(const SettingsVersionCheckConsentGranted());
+    updateBloc.add(const AppUpdateConsentGranted());
     settingsBloc.add(
       const SettingsConnectivityCheckSettingsChanged(
         ConnectivityCheckSettings(url: 'ftp://invalid.local', timeoutMs: 1000),
       ),
     );
-    formBloc.add(const ProfileFormServerChanged(''));
+    formBloc.add(const ProfileFormDraftUpdated(server: ''));
     formBloc.add(const ProfileFormSaveRequested());
 
     // Import L2TPv3 ip115 while unrooted and Persian locale active: localized toast, English logs.
@@ -388,7 +269,13 @@ void main() {
     await profilesBloc.close();
     await tunnelBloc.close();
     await settingsBloc.close();
+    await updateBloc.close();
     await formBloc.close();
+    await transferBridge.dispose();
+    vpnClient.dispose();
+    appInfoBridge.dispose();
+    failingUpdates.dispose();
+    await logs.dispose();
     controller.dispose();
   });
 

@@ -24,9 +24,9 @@
 #define IKE_PT_NOTIFY 11
 #define IKE_PT_DELETE 12
 #define IKE_PT_VID 13
-#define IKE_PT_NAT_D 20 /* RFC 3947 */
+#define IKE_PT_NAT_D 20  /* RFC 3947 */
 #define IKE_PT_NAT_OA 21 /* RFC 3947 */
-#define IKE_PT_FRAG 132 /* Cisco/Microsoft IKEv1 Fragmentation */
+#define IKE_PT_FRAG 132  /* Cisco/Microsoft IKEv1 Fragmentation */
 
 #define IKE_CERT_ENC_X509_SIG 4
 

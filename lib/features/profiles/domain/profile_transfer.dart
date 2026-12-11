@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
@@ -161,6 +162,7 @@ class ProfileTransferEnvelope {
   static const String fileExtension = 'tfp';
   static const String mimeType = 'application/vnd.tunnelforge.profile+json';
   static const String uriScheme = 'tf';
+  static const int maxFileBytes = 256 * 1024;
   static const int maxDnsServers = 2;
   static final RegExp _malformedPercentEscapePattern = RegExp(
     r'%(?![0-9A-Fa-f]{2})',
@@ -1232,35 +1234,35 @@ class ProfileTransferEnvelope {
         code: ProfileTransferErrorCode.ipv6ServerDisabledConflict,
       );
     }
-    final invalidDns1 = Profile.invalidDnsServer(dns1Host, dns1Protocol);
-    if (invalidDns1 != null) {
-      throw ProfileTransferFormatException(
-        Profile.englishValidationMessageForDnsServer(
-          'DNS 1',
-          dns1Host,
-          dns1Protocol,
-        ),
-        code: ProfileTransferErrorCode.invalidDns,
-        field: 'DNS 1',
-        dnsHost: dns1Host,
-        dnsProtocol: dns1Protocol,
-      );
-    }
-    final invalidDns2 = Profile.invalidDnsServer(dns2Host, dns2Protocol);
-    if (invalidDns2 != null) {
-      throw ProfileTransferFormatException(
-        Profile.englishValidationMessageForDnsServer(
-          'DNS 2',
-          dns2Host,
-          dns2Protocol,
-        ),
-        code: ProfileTransferErrorCode.invalidDns,
-        field: 'DNS 2',
-        dnsHost: dns2Host,
-        dnsProtocol: dns2Protocol,
-      );
-    }
     if (!dnsAutomatic) {
+      final invalidDns1 = Profile.invalidDnsServer(dns1Host, dns1Protocol);
+      if (invalidDns1 != null) {
+        throw ProfileTransferFormatException(
+          Profile.englishValidationMessageForDnsServer(
+            'DNS 1',
+            dns1Host,
+            dns1Protocol,
+          ),
+          code: ProfileTransferErrorCode.invalidDns,
+          field: 'DNS 1',
+          dnsHost: dns1Host,
+          dnsProtocol: dns1Protocol,
+        );
+      }
+      final invalidDns2 = Profile.invalidDnsServer(dns2Host, dns2Protocol);
+      if (invalidDns2 != null) {
+        throw ProfileTransferFormatException(
+          Profile.englishValidationMessageForDnsServer(
+            'DNS 2',
+            dns2Host,
+            dns2Protocol,
+          ),
+          code: ProfileTransferErrorCode.invalidDns,
+          field: 'DNS 2',
+          dnsHost: dns2Host,
+          dnsProtocol: dns2Protocol,
+        );
+      }
       if (Profile.isIpv6DnsDisabledConflict(
         disableIpv6,
         dns1Host,
@@ -1502,20 +1504,88 @@ class IncomingProfileTransfer {
     this.data,
     this.message,
     this.source,
+    this.items = const <IncomingProfileTransfer>[],
   });
 
   final String type;
   final String? data;
   final String? message;
   final String? source;
+  final List<IncomingProfileTransfer> items;
 
   bool get isError => type == ProfileTransferContract.typeError;
+  bool get isBatch => type == ProfileTransferContract.typeTfpBatch;
+
+  static IncomingProfileTransfer fromPickedTfpBytes({
+    required String fileName,
+    required Uint8List? bytes,
+    int? knownSize,
+    required AppLocalizations l10n,
+    void Function(String reason)? onRejected,
+  }) {
+    if (knownSize != null && knownSize > ProfileTransferEnvelope.maxFileBytes) {
+      onRejected?.call('file_too_large');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.selectedTfpFileTooLarge,
+        source: fileName,
+      );
+    }
+    if (bytes == null || bytes.isEmpty) {
+      onRejected?.call('empty_file');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.couldNotReadSelectedFile,
+        source: fileName,
+      );
+    }
+    if (bytes.length > ProfileTransferEnvelope.maxFileBytes) {
+      onRejected?.call('file_too_large');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.selectedTfpFileTooLarge,
+        source: fileName,
+      );
+    }
+    try {
+      final contents = utf8.decode(bytes);
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeTfpJson,
+        data: contents,
+        source: fileName,
+      );
+    } catch (error) {
+      onRejected?.call('${error.runtimeType}');
+      return IncomingProfileTransfer(
+        type: ProfileTransferContract.typeError,
+        message: l10n.couldNotImportTfp,
+        source: fileName,
+      );
+    }
+  }
 
   static IncomingProfileTransfer? tryFromMap(Object? raw) {
     if (raw is! Map) return null;
     final map = Map<String, Object?>.from(raw);
     final type = map[ProfileTransferContract.argType];
     if (type is! String || type.isEmpty) return null;
+    if (type == ProfileTransferContract.typeTfpBatch) {
+      final rawItems = map[ProfileTransferContract.argItems];
+      if (rawItems is! List) return null;
+      final items = <IncomingProfileTransfer>[];
+      for (final entry in rawItems) {
+        final parsed = tryFromMap(entry);
+        if (parsed != null && !parsed.isBatch) {
+          items.add(parsed);
+        }
+      }
+      if (items.isEmpty) return null;
+      return IncomingProfileTransfer(
+        type: type,
+        source: map[ProfileTransferContract.argSource] as String?,
+        items: List<IncomingProfileTransfer>.unmodifiable(items),
+      );
+    }
     return IncomingProfileTransfer(
       type: type,
       data: map[ProfileTransferContract.argData] as String?,

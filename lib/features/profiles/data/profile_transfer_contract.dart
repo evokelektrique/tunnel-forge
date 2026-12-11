@@ -13,8 +13,10 @@ abstract final class ProfileTransferContract {
   static const String argData = 'data';
   static const String argMessage = 'message';
   static const String argSource = 'source';
+  static const String argItems = 'items';
 
   static const String typeTfpJson = 'tfpJson';
+  static const String typeTfpBatch = 'tfpBatch';
   static const String typeTfUri = 'tfUri';
   static const String typeError = 'error';
 }

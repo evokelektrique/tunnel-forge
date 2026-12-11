@@ -46,6 +46,16 @@ class AppUpdateInstallerTest {
                 "https://user:pass@github.com/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
             ),
         )
+        assertTrue(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://github.com:443/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
+        assertFalse(
+            AppUpdateInstaller.isAllowedDownloadUrl(
+                "https://github.com:8443/evokelektrique/tunnel-forge/releases/download/v1.0.0/app.apk",
+            ),
+        )
     }
 
     @Test
@@ -83,5 +93,46 @@ class AppUpdateInstallerTest {
         assertFalse(AppUpdateInstaller.isPendingInstallFresh(0L, now))
         assertFalse(AppUpdateInstaller.isPendingInstallFresh(now - 11L * 60L * 1000L, now))
         assertFalse(AppUpdateInstaller.isPendingInstallFresh(now + 1_000L, now))
+    }
+
+    @Test
+    fun `resolves confirm intent target from component, package manager, or explicit package`() {
+        val fromIntentComponent =
+            AppUpdateInstaller.resolveConfirmIntentTarget(
+                intentComponent = "com.android.packageinstaller" to "com.android.packageinstaller.InstallStaging",
+                resolvedComponent = "other.pkg" to "other.Cls",
+                intentPackage = "fallback.pkg",
+            )
+        assertNotNull(fromIntentComponent)
+        assertTrue(fromIntentComponent?.packageName == "com.android.packageinstaller")
+        assertTrue(fromIntentComponent?.className == "com.android.packageinstaller.InstallStaging")
+
+        val fromResolvedComponent =
+            AppUpdateInstaller.resolveConfirmIntentTarget(
+                intentComponent = null,
+                resolvedComponent = "com.google.android.packageinstaller" to "com.android.packageinstaller.InstallStart",
+                intentPackage = "com.google.android.packageinstaller",
+            )
+        assertNotNull(fromResolvedComponent)
+        assertTrue(fromResolvedComponent?.packageName == "com.google.android.packageinstaller")
+        assertTrue(fromResolvedComponent?.className == "com.android.packageinstaller.InstallStart")
+
+        val fromExplicitPackage =
+            AppUpdateInstaller.resolveConfirmIntentTarget(
+                intentComponent = null,
+                resolvedComponent = null,
+                intentPackage = "com.google.android.packageinstaller",
+            )
+        assertNotNull(fromExplicitPackage)
+        assertTrue(fromExplicitPackage?.packageName == "com.google.android.packageinstaller")
+        assertNull(fromExplicitPackage?.className)
+
+        assertNull(
+            AppUpdateInstaller.resolveConfirmIntentTarget(
+                intentComponent = null,
+                resolvedComponent = null,
+                intentPackage = "   ",
+            ),
+        )
     }
 }

@@ -142,76 +142,6 @@ class TunnelVpnServiceTest {
     }
 
     @Test
-    fun actionStopDoesNotEmitStoppedWhenTunnelServiceIsIdle() {
-        assertFalse(
-            TunnelVpnServiceStopPolicy.shouldEmitStoppedOnActionStop(
-                running = false,
-                hasSetupThread = false,
-                hasEngineThread = false,
-                hasTunInterface = false,
-                hasDnsServer = false,
-                hasLocalProxyRuntime = false,
-            ),
-        )
-    }
-
-    @Test
-    fun actionStopEmitsStoppedWhenTunnelServiceHasActiveState() {
-        assertTrue(
-            TunnelVpnServiceStopPolicy.shouldEmitStoppedOnActionStop(
-                running = false,
-                hasSetupThread = false,
-                hasEngineThread = true,
-                hasTunInterface = false,
-                hasDnsServer = false,
-                hasLocalProxyRuntime = false,
-            ),
-        )
-        assertTrue(
-            TunnelVpnServiceStopPolicy.shouldEmitStoppedOnActionStop(
-                running = false,
-                hasSetupThread = false,
-                hasEngineThread = false,
-                hasTunInterface = true,
-                hasDnsServer = false,
-                hasLocalProxyRuntime = false,
-            ),
-        )
-        assertTrue(
-            TunnelVpnServiceStopPolicy.shouldEmitStoppedOnActionStop(
-                running = false,
-                hasSetupThread = true,
-                hasEngineThread = false,
-                hasTunInterface = false,
-                hasDnsServer = false,
-                hasLocalProxyRuntime = false,
-            ),
-        )
-    }
-
-    @Test
-    fun staleStopRequestIsIgnoredWhenAttemptDoesNotMatchActiveAttempt() {
-        assertTrue(
-            VpnStopAttemptPolicy.shouldIgnoreStopRequest(
-                requestedAttemptId = "attempt-old",
-                activeAttemptId = "attempt-new",
-            ),
-        )
-        assertFalse(
-            VpnStopAttemptPolicy.shouldIgnoreStopRequest(
-                requestedAttemptId = "attempt-current",
-                activeAttemptId = "attempt-current",
-            ),
-        )
-        assertFalse(
-            VpnStopAttemptPolicy.shouldIgnoreStopRequest(
-                requestedAttemptId = "",
-                activeAttemptId = "attempt-current",
-            ),
-        )
-    }
-
-    @Test
     fun batteryOptimizationLogPolicySuppressesRepeatedUnrestrictedUntilReset() {
         val policy = BatteryOptimizationLogPolicy()
 
@@ -221,40 +151,6 @@ class TunnelVpnServiceTest {
 
         policy.resetSession()
         assertTrue(policy.shouldLog(BatteryOptimizationDiagnostics.STATE_ALLOWED))
-    }
-
-    @Test
-    fun vpnDisconnectReasonPolicyDistinguishesTaskRemovalSystemDestroy() {
-        assertEquals(
-            "destroyed_by_android_system" to "Disconnected: stopped by Android system",
-            VpnDisconnectReasonPolicy.systemDestroyReason(taskRemoved = false),
-        )
-        assertEquals(
-            "destroyed_by_system_after_task_removed" to "Disconnected: service stopped after app removed from recents",
-            VpnDisconnectReasonPolicy.systemDestroyReason(taskRemoved = true),
-        )
-    }
-
-    @Test
-    fun vpnDisconnectReasonPolicySuppressesSystemDestroyAfterAppStop() {
-        assertFalse(
-            VpnDisconnectReasonPolicy.shouldReportSystemDestroy(
-                hasActiveSession = true,
-                stopRequested = true,
-            ),
-        )
-        assertFalse(
-            VpnDisconnectReasonPolicy.shouldReportSystemDestroy(
-                hasActiveSession = false,
-                stopRequested = false,
-            ),
-        )
-        assertTrue(
-            VpnDisconnectReasonPolicy.shouldReportSystemDestroy(
-                hasActiveSession = true,
-                stopRequested = false,
-            ),
-        )
     }
 
     @Test
@@ -343,22 +239,16 @@ class TunnelVpnServiceTest {
     }
 
     @Test
-    fun decodePackedPeerIpDecodesIpv4AndIpv6() {
-        val v4Packed = ByteArray(17)
-        v4Packed[0] = 4
-        v4Packed[1] = 203.toByte()
-        v4Packed[2] = 0
-        v4Packed[3] = 113
-        v4Packed[4] = 9
-        assertEquals("203.0.113.9", TunnelVpnService.decodePackedPeerIp(v4Packed)?.hostAddress)
+    fun decodePeerIpDecodesIpv4AndIpv6() {
+        val v4 = byteArrayOf(203.toByte(), 0, 113, 9)
+        assertEquals("203.0.113.9", TunnelSessionSupervisor.decodePeerIp(4, v4)?.hostAddress)
 
-        val v6Packed = ByteArray(17)
-        v6Packed[0] = 6
-        v6Packed[1] = 0x20
-        v6Packed[2] = 0x01
-        v6Packed[3] = 0x0d
-        v6Packed[4] = 0xb8.toByte()
-        v6Packed[16] = 0x01
-        assertEquals("2001:db8::1", TunnelVpnService.decodePackedPeerIp(v6Packed)?.hostAddress?.toIpv6LiteralOrNull())
+        val v6 = ByteArray(16)
+        v6[0] = 0x20
+        v6[1] = 0x01
+        v6[2] = 0x0d
+        v6[3] = 0xb8.toByte()
+        v6[15] = 0x01
+        assertEquals("2001:db8::1", TunnelSessionSupervisor.decodePeerIp(6, v6)?.hostAddress?.toIpv6LiteralOrNull())
     }
 }

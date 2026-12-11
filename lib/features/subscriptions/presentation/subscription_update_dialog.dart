@@ -73,6 +73,7 @@ class SubscriptionUpdateDialog extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final t = AppL10n.of(context);
+    final cs = Theme.of(context).colorScheme;
     final single = summaries.length == 1 ? summaries.single : null;
     final titleText = single != null
         ? (single.subscriptionName.trim().isNotEmpty
@@ -82,7 +83,21 @@ class SubscriptionUpdateDialog extends StatelessWidget {
 
     return AlertDialog(
       key: const Key('subscription_update_dialog'),
-      title: Text(titleText),
+      icon: ExcludeSemantics(
+        child: Center(
+          child: Container(
+            width: 48,
+            height: 48,
+            decoration: BoxDecoration(
+              color: cs.primaryContainer,
+              borderRadius: BorderRadius.circular(16),
+            ),
+            alignment: Alignment.center,
+            child: Icon(Icons.sync_rounded, color: cs.onPrimaryContainer),
+          ),
+        ),
+      ),
+      title: Text(titleText, textAlign: TextAlign.center),
       content: single != null
           ? SingleChildScrollView(
               child: _buildSummaryBody(context, single, showNameHeading: false),
@@ -90,24 +105,34 @@ class SubscriptionUpdateDialog extends StatelessWidget {
           : SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   for (var i = 0; i < summaries.length; i++) ...[
-                    if (i > 0) const Divider(height: 20),
-                    _buildSummaryBody(
-                      context,
-                      summaries[i],
-                      showNameHeading: true,
+                    if (i > 0) const SizedBox(height: 8),
+                    Container(
+                      padding: const EdgeInsets.all(12),
+                      decoration: BoxDecoration(
+                        color: cs.surfaceContainer,
+                        borderRadius: BorderRadius.circular(16),
+                      ),
+                      child: _buildSummaryBody(
+                        context,
+                        summaries[i],
+                        showNameHeading: true,
+                      ),
                     ),
                   ],
                 ],
               ),
             ),
       actions: [
-        TextButton(
-          key: const Key('subscription_update_dialog_close'),
-          onPressed: () => Navigator.of(context).pop(),
-          child: Text(t.close),
+        SizedBox(
+          width: double.maxFinite,
+          child: FilledButton(
+            key: const Key('subscription_update_dialog_close'),
+            onPressed: () => Navigator.of(context).pop(),
+            child: Text(t.close),
+          ),
         ),
       ],
     );

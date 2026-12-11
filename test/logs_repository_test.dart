@@ -3,8 +3,8 @@ import 'dart:convert';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
 
 import 'support/fake_diagnostics_bridge.dart';
 
@@ -18,7 +18,7 @@ void main() {
         '\tsecond line',
         'unmatched raw crash note',
       ].join('\n');
-    final repository = LogsRepositoryImpl(
+    final repository = DiagnosticsLogStore(
       prefsOverride: prefs,
       bridgeOverride: bridge,
     );
@@ -38,7 +38,7 @@ void main() {
 
   test('migrates valid legacy JSON entries and deletes legacy key', () async {
     SharedPreferences.setMockInitialValues({
-      LogsRepositoryImpl.prefsKeyLogsJson: jsonEncode([
+      DiagnosticsLogStore.prefsKeyLogsJson: jsonEncode([
         {
           'timestamp': '2026-01-02T03:04:05.000Z',
           'level': 'warning',
@@ -50,7 +50,7 @@ void main() {
     });
     final prefs = await SharedPreferences.getInstance();
     final bridge = FakeDiagnosticsBridge();
-    final repository = LogsRepositoryImpl(
+    final repository = DiagnosticsLogStore(
       prefsOverride: prefs,
       bridgeOverride: bridge,
     );
@@ -66,7 +66,7 @@ void main() {
       bridge.appendedEntries.single[DiagnosticsContract.argMessage],
       'persisted entry',
     );
-    expect(prefs.getString(LogsRepositoryImpl.prefsKeyLogsJson), isNull);
+    expect(prefs.getString(DiagnosticsLogStore.prefsKeyLogsJson), isNull);
   });
 
   test(
@@ -74,21 +74,21 @@ void main() {
     () async {
       final oversized = '{corrupt-${'x' * (260 * 1024)}';
       SharedPreferences.setMockInitialValues({
-        LogsRepositoryImpl.prefsKeyLogsJson: oversized,
+        DiagnosticsLogStore.prefsKeyLogsJson: oversized,
       });
       final prefs = await SharedPreferences.getInstance();
       final failingBridge = FakeDiagnosticsBridge()
         ..appendError = StateError('disk full');
-      final failingRepo = LogsRepositoryImpl(
+      final failingRepo = DiagnosticsLogStore(
         prefsOverride: prefs,
         bridgeOverride: failingBridge,
       );
 
       await failingRepo.loadPersisted();
-      expect(prefs.getString(LogsRepositoryImpl.prefsKeyLogsJson), oversized);
+      expect(prefs.getString(DiagnosticsLogStore.prefsKeyLogsJson), oversized);
 
       final workingBridge = FakeDiagnosticsBridge();
-      final workingRepo = LogsRepositoryImpl(
+      final workingRepo = DiagnosticsLogStore(
         prefsOverride: prefs,
         bridgeOverride: workingBridge,
       );
@@ -98,9 +98,10 @@ void main() {
       final msg =
           workingBridge.appendedEntries.single[DiagnosticsContract.argMessage]
               as String;
-      expect(msg, startsWith('legacy log blob (unparsed): {corrupt-'));
-      expect(utf8.encode(msg).length, lessThanOrEqualTo(256 * 1024 + 64));
-      expect(prefs.getString(LogsRepositoryImpl.prefsKeyLogsJson), isNull);
+      expect(msg, startsWith('legacy log blob skipped (corrupt JSON,'));
+      expect(msg, contains('bytes)'));
+      expect(msg, isNot(contains('corrupt-')));
+      expect(prefs.getString(DiagnosticsLogStore.prefsKeyLogsJson), isNull);
     },
   );
 
@@ -110,7 +111,7 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
       final bridge = FakeDiagnosticsBridge();
-      final repository = LogsRepositoryImpl(
+      final repository = DiagnosticsLogStore(
         prefsOverride: prefs,
         bridgeOverride: bridge,
       );
@@ -161,7 +162,7 @@ void main() {
       SharedPreferences.setMockInitialValues({});
       final prefs = await SharedPreferences.getInstance();
       final bridge = FakeDiagnosticsBridge();
-      final repository = LogsRepositoryImpl(
+      final repository = DiagnosticsLogStore(
         prefsOverride: prefs,
         bridgeOverride: bridge,
       );

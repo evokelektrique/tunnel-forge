@@ -1,24 +1,37 @@
 import 'dart:async';
-import 'dart:typed_data';
 
 import 'package:bloc_test/bloc_test.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
 import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
-import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
-import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
 import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_session_config.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
+import 'support/fake_diagnostics_bridge.dart';
+import 'support/fake_vpn_client.dart';
+
 void main() {
-  final failureLogs = _FakeLogsRepository();
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  DiagnosticsLogStore makeLogs() =>
+      DiagnosticsLogStore(bridgeOverride: FakeDiagnosticsBridge());
+
+  late DiagnosticsLogStore failureLogs;
   const authFailure = TunnelFailure(namespace: 'mschap', code: '691');
   blocTest<TunnelBloc, TunnelState>(
     'reports a structured failure once and logs its code and label',
-    build: () => TunnelBloc(_FakeTunnelRepository(), failureLogs),
+    build: () {
+      failureLogs = makeLogs();
+      return TunnelBloc(FakeVpnClient(), failureLogs);
+    },
     seed: () => const TunnelState(
       activeAttemptId: 'attempt-auth',
       awaitingTunnel: true,
@@ -59,7 +72,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'ignores stale failure from an older attempt while a newer tunnel is up',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () =>
         const TunnelState(tunnelUp: true, activeAttemptId: 'attempt-new'),
     act: (bloc) {
@@ -78,7 +91,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'current failure clears active attempt and disconnects the tunnel',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () =>
         const TunnelState(tunnelUp: true, activeAttemptId: 'attempt-current'),
     act: (bloc) {
@@ -113,7 +126,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'shutdown-induced proxy failure during stop is treated as stopped',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       tunnelUp: true,
       stopRequested: true,
@@ -137,10 +150,10 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'connect request is ignored while disconnect is pending',
     build: () {
-      return TunnelBloc(_countingTunnelRepository, _FakeLogsRepository());
+      return TunnelBloc(_vpnClient, makeLogs());
     },
     setUp: () {
-      _countingTunnelRepository = _CountingTunnelRepository();
+      _vpnClient = FakeVpnClient();
     },
     seed: () => const TunnelState(stopRequested: true),
     act: (bloc) {
@@ -148,14 +161,14 @@ void main() {
     },
     expect: () => const <TunnelState>[],
     verify: (_) {
-      expect(_countingTunnelRepository.connectCalls, 0);
+      expect(_vpnClient.connectCalls, isEmpty);
     },
   );
 
   blocTest<TunnelBloc, TunnelState>(
     'startup bootstraps connected vpn runtime state',
     build: () => TunnelBloc(
-      _FakeTunnelRepository(
+      FakeVpnClient(
         runtimeState: const TunnelRuntimeState(
           state: VpnTunnelState.connected,
           detail: 'VPN connected',
@@ -163,7 +176,7 @@ void main() {
           attemptId: 'attempt-vpn',
         ),
       ),
-      _FakeLogsRepository(),
+      makeLogs(),
     ),
     act: (bloc) => bloc.add(const TunnelStarted()),
     expect: () => const [
@@ -178,7 +191,7 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'startup bootstraps connected proxy runtime state with exposure',
     build: () => TunnelBloc(
-      _FakeTunnelRepository(
+      FakeVpnClient(
         runtimeState: const TunnelRuntimeState(
           state: VpnTunnelState.connected,
           detail: 'Local proxy listeners are active.',
@@ -195,7 +208,7 @@ void main() {
           ),
         ),
       ),
-      _FakeLogsRepository(),
+      makeLogs(),
     ),
     act: (bloc) => bloc.add(const TunnelStarted()),
     expect: () => const [
@@ -219,7 +232,7 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'connect request is ignored when runtime bootstrap has tunnel up',
     build: () {
-      _countingTunnelRepository = _CountingTunnelRepository(
+      _vpnClient = FakeVpnClient(
         runtimeState: const TunnelRuntimeState(
           state: VpnTunnelState.connected,
           detail: 'Local proxy listeners are active.',
@@ -227,7 +240,7 @@ void main() {
           attemptId: 'attempt-proxy',
         ),
       );
-      return TunnelBloc(_countingTunnelRepository, _FakeLogsRepository());
+      return TunnelBloc(_vpnClient, makeLogs());
     },
     act: (bloc) async {
       bloc.add(const TunnelStarted());
@@ -242,23 +255,25 @@ void main() {
       ),
     ],
     verify: (_) {
-      expect(_countingTunnelRepository.connectCalls, 0);
+      expect(_vpnClient.connectCalls, isEmpty);
     },
   );
 
   blocTest<TunnelBloc, TunnelState>(
     'connect request waits for pending runtime bootstrap before guard',
     build: () {
-      _deferredTunnelRepository = _DeferredTunnelRepository();
-      return TunnelBloc(_deferredTunnelRepository, _FakeLogsRepository());
+      _runtimeCompleter = Completer<TunnelRuntimeState>();
+      _vpnClient = FakeVpnClient()
+        ..onGetRuntimeState = () => _runtimeCompleter.future;
+      return TunnelBloc(_vpnClient, makeLogs());
     },
     act: (bloc) async {
       bloc.add(const TunnelStarted());
       await Future<void>.delayed(Duration.zero);
       bloc.add(TunnelConnectRequested(_connectRequest()));
       await Future<void>.delayed(Duration.zero);
-      expect(_deferredTunnelRepository.connectCalls, 0);
-      _deferredTunnelRepository.completeRuntimeState(
+      expect(_vpnClient.connectCalls, isEmpty);
+      _runtimeCompleter.complete(
         const TunnelRuntimeState(
           state: VpnTunnelState.connected,
           detail: 'Local proxy listeners are active.',
@@ -275,13 +290,13 @@ void main() {
       ),
     ],
     verify: (_) {
-      expect(_deferredTunnelRepository.connectCalls, 0);
+      expect(_vpnClient.connectCalls, isEmpty);
     },
   );
 
   blocTest<TunnelBloc, TunnelState>(
     'untagged terminal event is ignored while an attempt is active',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       tunnelUp: true,
       stopRequested: true,
@@ -304,7 +319,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'await timeout stays non-terminal while Android is still connecting',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       awaitingTunnel: true,
       activeAttemptId: 'attempt-current',
@@ -325,8 +340,8 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'disconnect timeout clears stop-pending state when runtime is idle',
     build: () => TunnelBloc(
-      _MutableRuntimeTunnelRepository(const TunnelRuntimeState.idle()),
-      _FakeLogsRepository(),
+      FakeVpnClient(runtimeState: const TunnelRuntimeState.idle()),
+      makeLogs(),
     ),
     seed: () => const TunnelState(
       tunnelUp: true,
@@ -342,15 +357,15 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'disconnect timeout keeps waiting when runtime is still active',
     build: () => TunnelBloc(
-      _MutableRuntimeTunnelRepository(
-        const TunnelRuntimeState(
+      FakeVpnClient(
+        runtimeState: const TunnelRuntimeState(
           state: VpnTunnelState.connected,
           detail: 'Still active',
           connectionMode: ConnectionMode.proxyOnly,
           attemptId: 'attempt-current',
         ),
       ),
-      _FakeLogsRepository(),
+      makeLogs(),
     ),
     seed: () => const TunnelState(
       tunnelUp: true,
@@ -366,7 +381,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'proxy connected event surfaces changed port notice',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       awaitingTunnel: true,
       connectionMode: ConnectionMode.proxyOnly,
@@ -405,7 +420,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'vpn connected event does not surface proxy changed port notice',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       awaitingTunnel: true,
       connectionMode: ConnectionMode.vpnTunnel,
@@ -442,9 +457,9 @@ void main() {
     'reports failed lastTerminal from idle getRuntimeState on startup',
     build: () {
       const failure = TunnelFailure(namespace: 'mschap', code: '691');
-      final logs = _FakeLogsRepository();
+      final logs = makeLogs();
       return TunnelBloc(
-        _FakeTunnelRepository(
+        FakeVpnClient(
           runtimeState: const TunnelRuntimeState(
             state: VpnTunnelState.stopped,
             detail: 'Idle',
@@ -477,9 +492,9 @@ void main() {
     'reports revoked android lastTerminal on startup so return to app shows error',
     build: () {
       const failure = TunnelFailure(namespace: 'android', code: '1');
-      final logs = _FakeLogsRepository();
+      final logs = makeLogs();
       return TunnelBloc(
-        _FakeTunnelRepository(
+        FakeVpnClient(
           runtimeState: const TunnelRuntimeState(
             state: VpnTunnelState.stopped,
             detail: 'Idle',
@@ -510,7 +525,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'reports live android system-kill failure while connected',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       tunnelUp: true,
       activeAttemptId: 'attempt-kill',
@@ -559,9 +574,9 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'logs stopped lastTerminal without error toast on startup',
     build: () {
-      final logs = _FakeLogsRepository();
+      final logs = makeLogs();
       return TunnelBloc(
-        _FakeTunnelRepository(
+        FakeVpnClient(
           runtimeState: const TunnelRuntimeState(
             state: VpnTunnelState.stopped,
             detail: 'Idle',
@@ -582,7 +597,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'transitions connected through waitingForNetwork and reconnecting back to connected',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () =>
         const TunnelState(tunnelUp: true, activeAttemptId: 'attempt-recover'),
     act: (bloc) {
@@ -646,21 +661,20 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'syncs waitingForNetwork and clears stale active state when runtime reports stopped',
     build: () {
-      _mutableRuntimeRepository = _MutableRuntimeTunnelRepository(
-        const TunnelRuntimeState(
+      _vpnClient = FakeVpnClient(
+        runtimeState: const TunnelRuntimeState(
           state: VpnTunnelState.waitingForNetwork,
           detail: 'Waiting for network (blocking internet)',
           attemptId: 'attempt-bg-wait',
           connectionMode: ConnectionMode.vpnTunnel,
         ),
       );
-      return TunnelBloc(_mutableRuntimeRepository, _FakeLogsRepository());
+      return TunnelBloc(_vpnClient, makeLogs());
     },
     act: (bloc) async {
       bloc.add(const TunnelRuntimeSyncRequested());
       await Future<void>.delayed(Duration.zero);
-      _mutableRuntimeRepository.currentRuntimeState =
-          const TunnelRuntimeState.idle();
+      _vpnClient.runtimeState = const TunnelRuntimeState.idle();
       bloc.add(const TunnelRuntimeSyncRequested());
     },
     expect: () => [
@@ -683,7 +697,7 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'emits failure popup message when connected tunnel is closed by server',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     seed: () => const TunnelState(
       tunnelUp: true,
       connectionMode: ConnectionMode.vpnTunnel,
@@ -736,9 +750,12 @@ void main() {
   test(
     'TunnelReconnectRequested replaces an active tunnel with a new attemptId',
     () async {
-      final repo = _CountingTunnelRepository();
-      final bloc = TunnelBloc(repo, _FakeLogsRepository());
-      addTearDown(bloc.close);
+      final client = FakeVpnClient();
+      final bloc = TunnelBloc(client, makeLogs());
+      addTearDown(() async {
+        await bloc.close();
+        client.dispose();
+      });
 
       bloc.add(TunnelConnectRequested(_connectRequest()));
       await Future<void>.delayed(Duration.zero);
@@ -758,26 +775,27 @@ void main() {
       expect(bloc.state.tunnelUp, isTrue);
 
       bloc.add(
-        TunnelReconnectRequested(
-          const TunnelConnectRequest(
-            activeProfileId: 'p2',
+        const TunnelReconnectRequested(
+          TunnelSessionConfig(
+            profileId: 'p2',
             profileName: 'Second',
             server: 'vpn2.example',
             user: 'u2',
-            password: 'pw2',
-            psk: 'psk2',
             dnsAutomatic: true,
             dnsServers: [],
             mtu: Profile.defaultVpnMtu,
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(),
+            secrets: ProfileSecrets(password: 'pw2', psk: 'psk2'),
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.vpnTunnel,
+              splitTunnelSettings: SplitTunnelSettings(),
+              proxySettings: ProxySettings(),
+            ),
           ),
         ),
       );
       await Future<void>.delayed(Duration.zero);
 
-      expect(repo.connectCalls, 2);
+      expect(client.connectCalls, hasLength(2));
       expect(bloc.state.tunnelUp, isFalse);
       expect(bloc.state.awaitingTunnel, isTrue);
       expect(bloc.state.activeAttemptId, isNotNull);
@@ -799,17 +817,18 @@ void main() {
   );
 
   test('Quick Settings attempt while idle triggers runtime sync', () async {
-    final repo = _MutableRuntimeTunnelRepository(
-      const TunnelRuntimeState.idle(),
-    );
-    final bloc = TunnelBloc(repo, _FakeLogsRepository());
-    addTearDown(bloc.close);
+    final client = FakeVpnClient(runtimeState: const TunnelRuntimeState.idle());
+    final bloc = TunnelBloc(client, makeLogs());
+    addTearDown(() async {
+      await bloc.close();
+      client.dispose();
+    });
 
     bloc.add(const TunnelStarted());
     await Future<void>.delayed(Duration.zero);
     expect(bloc.state.tunnelUp, isFalse);
 
-    repo.currentRuntimeState = const TunnelRuntimeState(
+    client.runtimeState = const TunnelRuntimeState(
       state: VpnTunnelState.connected,
       detail: 'Connected',
       connectionMode: ConnectionMode.vpnTunnel,
@@ -834,9 +853,12 @@ void main() {
     'runtime sync while prepareVpn is pending preserves activeAttemptId and connected transition',
     () async {
       final prepCompleter = Completer<bool>();
-      final repo = _RaceTunnelRepository(prepareFuture: prepCompleter.future);
-      final bloc = TunnelBloc(repo, _FakeLogsRepository());
-      addTearDown(bloc.close);
+      final client = FakeVpnClient()..onPrepareVpn = () => prepCompleter.future;
+      final bloc = TunnelBloc(client, makeLogs());
+      addTearDown(() async {
+        await bloc.close();
+        client.dispose();
+      });
 
       bloc.add(const TunnelStarted());
       await Future<void>.delayed(Duration.zero);
@@ -855,7 +877,7 @@ void main() {
       prepCompleter.complete(true);
       await Future<void>.delayed(Duration.zero);
 
-      repo.emitState(
+      client.emitTunnelState(
         TunnelHostUpdate(
           state: VpnTunnelState.connected,
           detail: 'Connected',
@@ -871,21 +893,23 @@ void main() {
     'fast native connected event during connect() is not overwritten when connect returns',
     () async {
       final connectCompleter = Completer<void>();
-      final repo = _RaceTunnelRepository(
-        connectFuture: connectCompleter.future,
-      );
-      final bloc = TunnelBloc(repo, _FakeLogsRepository());
-      addTearDown(bloc.close);
+      final client = FakeVpnClient()
+        ..onConnect = (_, _) => connectCompleter.future;
+      final bloc = TunnelBloc(client, makeLogs());
+      addTearDown(() async {
+        await bloc.close();
+        client.dispose();
+      });
 
       bloc.add(const TunnelStarted());
       await Future<void>.delayed(Duration.zero);
 
       bloc.add(TunnelConnectRequested(_connectRequest()));
       await Future<void>.delayed(Duration.zero);
-      final attemptId = repo.lastAttemptId;
+      final attemptId = client.connectCalls.single.attemptId;
       expect(attemptId, isNotNull);
 
-      repo.emitState(
+      client.emitTunnelState(
         TunnelHostUpdate(
           state: VpnTunnelState.connected,
           detail: 'Connected fast',
@@ -905,26 +929,26 @@ void main() {
 
   blocTest<TunnelBloc, TunnelState>(
     'inclusive split tunneling with no apps emits error toast without TunnelFailure',
-    build: () => TunnelBloc(_FakeTunnelRepository(), _FakeLogsRepository()),
+    build: () => TunnelBloc(FakeVpnClient(), makeLogs()),
     act: (bloc) {
       bloc.add(
         const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: null,
+          TunnelSessionConfig(
+            profileId: null,
             profileName: null,
             server: 'vpn.example',
             user: '',
-            password: '',
-            psk: '',
             dnsAutomatic: true,
             dnsServers: [],
             mtu: Profile.defaultVpnMtu,
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(
-              enabled: true,
-              mode: SplitTunnelMode.inclusive,
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.vpnTunnel,
+              splitTunnelSettings: SplitTunnelSettings(
+                enabled: true,
+                mode: SplitTunnelMode.inclusive,
+              ),
+              proxySettings: ProxySettings(),
             ),
-            proxySettings: ProxySettings(),
           ),
         ),
       );
@@ -966,25 +990,25 @@ void main() {
     blocTest<TunnelBloc, TunnelState>(
       'proxy auth enabled with ${caseEntry.label} emits error toast without connecting',
       build: () {
-        _countingTunnelRepository = _CountingTunnelRepository();
-        return TunnelBloc(_countingTunnelRepository, _FakeLogsRepository());
+        _vpnClient = FakeVpnClient();
+        return TunnelBloc(_vpnClient, makeLogs());
       },
       act: (bloc) {
         bloc.add(
           TunnelConnectRequested(
-            TunnelConnectRequest(
-              activeProfileId: 'p1',
+            TunnelSessionConfig(
+              profileId: 'p1',
               profileName: 'Office',
               server: 'vpn.example',
               user: '',
-              password: '',
-              psk: '',
               dnsAutomatic: true,
               dnsServers: const [],
               mtu: Profile.defaultVpnMtu,
-              connectionMode: ConnectionMode.proxyOnly,
-              splitTunnelSettings: const SplitTunnelSettings(),
-              proxySettings: caseEntry.settings,
+              runtime: TunnelRuntimeSettings(
+                connectionMode: ConnectionMode.proxyOnly,
+                splitTunnelSettings: const SplitTunnelSettings(),
+                proxySettings: caseEntry.settings,
+              ),
             ),
           ),
         );
@@ -999,7 +1023,7 @@ void main() {
         ),
       ],
       verify: (_) {
-        expect(_countingTunnelRepository.connectCalls, 0);
+        expect(_vpnClient.connectCalls, isEmpty);
       },
     );
   }
@@ -1007,37 +1031,37 @@ void main() {
   blocTest<TunnelBloc, TunnelState>(
     'proxy auth enabled without LAN connects when credentials are complete',
     build: () {
-      _countingTunnelRepository = _CountingTunnelRepository();
-      return TunnelBloc(_countingTunnelRepository, _FakeLogsRepository());
+      _vpnClient = FakeVpnClient();
+      return TunnelBloc(_vpnClient, makeLogs());
     },
     act: (bloc) async {
       bloc.add(
         const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: 'p1',
+          TunnelSessionConfig(
+            profileId: 'p1',
             profileName: 'Office',
             server: 'vpn.example',
             user: '',
-            password: '',
-            psk: '',
             dnsAutomatic: true,
             dnsServers: [],
             mtu: Profile.defaultVpnMtu,
-            connectionMode: ConnectionMode.proxyOnly,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(
-              allowLanConnections: false,
-              authEnabled: true,
-              authUsername: 'alice',
-              authPassword: 'secret',
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.proxyOnly,
+              splitTunnelSettings: SplitTunnelSettings(),
+              proxySettings: ProxySettings(
+                allowLanConnections: false,
+                authEnabled: true,
+                authUsername: 'alice',
+                authPassword: 'secret',
+              ),
             ),
           ),
         ),
       );
     },
     verify: (bloc) {
-      expect(_countingTunnelRepository.connectCalls, 1);
-      final req = _countingTunnelRepository.lastRequest!;
+      expect(_vpnClient.connectCalls, hasLength(1));
+      final req = _vpnClient.connectCalls.single.config;
       expect(req.proxySettings.allowLanConnections, isFalse);
       expect(req.proxySettings.authEnabled, isTrue);
       expect(req.proxySettings.authUsername, 'alice');
@@ -1048,31 +1072,36 @@ void main() {
   test(
     'blocks connect when PSK or certificate credentials are missing and forwards valid cert config',
     () async {
-      final repo = _CountingTunnelRepository();
-      final logs = _FakeLogsRepository();
-      final bloc = TunnelBloc(repo, logs);
-      addTearDown(bloc.close);
+      final client = FakeVpnClient();
+      final logs = makeLogs();
+      final bloc = TunnelBloc(client, logs);
+      addTearDown(() async {
+        await bloc.close();
+        client.dispose();
+        await logs.dispose();
+      });
 
       bloc.add(
         const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: 'p-psk',
+          TunnelSessionConfig(
+            profileId: 'p-psk',
             profileName: 'Missing PSK',
             server: 'vpn.example',
             user: 'alice',
-            password: 'pw',
-            psk: '',
             ipsecAuth: IpsecAuthMethod.psk,
             dnsAutomatic: true,
             dnsServers: [],
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(),
+            secrets: ProfileSecrets(password: 'pw', psk: ''),
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.vpnTunnel,
+              splitTunnelSettings: SplitTunnelSettings(),
+              proxySettings: ProxySettings(),
+            ),
           ),
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(repo.connectCalls, 0);
+      expect(client.connectCalls, isEmpty);
       expect(
         bloc.state.message?.text,
         AppL10n.current.connectBlockedMissingPsk,
@@ -1080,24 +1109,25 @@ void main() {
 
       bloc.add(
         const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: 'p-cert-missing',
+          TunnelSessionConfig(
+            profileId: 'p-cert-missing',
             profileName: 'Missing Cert',
             server: 'vpn.example',
             user: 'alice',
-            password: 'pw',
-            psk: '',
             ipsecAuth: IpsecAuthMethod.certificate,
             dnsAutomatic: true,
             dnsServers: [],
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(),
+            secrets: ProfileSecrets(password: 'pw', psk: ''),
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.vpnTunnel,
+              splitTunnelSettings: SplitTunnelSettings(),
+              proxySettings: ProxySettings(),
+            ),
           ),
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(repo.connectCalls, 0);
+      expect(client.connectCalls, isEmpty);
       expect(
         bloc.state.message?.text,
         AppL10n.current.connectBlockedMissingCert,
@@ -1105,35 +1135,39 @@ void main() {
 
       bloc.add(
         const TunnelConnectRequested(
-          TunnelConnectRequest(
-            activeProfileId: 'p-cert-ok',
+          TunnelSessionConfig(
+            profileId: 'p-cert-ok',
             profileName: 'Cert OK',
             server: 'vpn.example',
             user: 'alice',
-            password: 'pw',
-            psk: 'ignored-psk',
             ipsecAuth: IpsecAuthMethod.certificate,
             verifyServerCert: false,
-            clientCert:
-                '-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----',
-            clientKey:
-                '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
-            caCert:
-                '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
             dnsAutomatic: true,
             dnsServers: [],
-            connectionMode: ConnectionMode.vpnTunnel,
-            splitTunnelSettings: SplitTunnelSettings(),
-            proxySettings: ProxySettings(),
+            secrets: ProfileSecrets(
+              password: 'pw',
+              psk: 'ignored-psk',
+              clientCert:
+                  '-----BEGIN CERTIFICATE-----\nC\n-----END CERTIFICATE-----',
+              clientKey:
+                  '-----BEGIN PRIVATE KEY-----\nK\n-----END PRIVATE KEY-----',
+              caCert:
+                  '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+            ),
+            runtime: TunnelRuntimeSettings(
+              connectionMode: ConnectionMode.vpnTunnel,
+              splitTunnelSettings: SplitTunnelSettings(),
+              proxySettings: ProxySettings(),
+            ),
           ),
         ),
       );
       await Future<void>.delayed(Duration.zero);
-      expect(repo.connectCalls, 1);
-      final req = repo.lastRequest!;
+      expect(client.connectCalls, hasLength(1));
+      final req = client.connectCalls.single.config;
       expect(req.effectiveIpsecAuth, IpsecAuthMethod.certificate);
       expect(req.verifyServerCert, isFalse);
-      expect(req.psk, isEmpty);
+      expect(req.toPlatformPayload()[VpnContract.argPsk], isEmpty);
       expect(req.clientCert, contains('BEGIN CERTIFICATE'));
       expect(req.clientKey, contains('BEGIN PRIVATE KEY'));
       expect(req.caCert, contains('CA'));
@@ -1141,203 +1175,22 @@ void main() {
   );
 }
 
-class _RaceTunnelRepository extends _FakeTunnelRepository {
-  _RaceTunnelRepository({this.prepareFuture, this.connectFuture});
+late FakeVpnClient _vpnClient;
+late Completer<TunnelRuntimeState> _runtimeCompleter;
 
-  final Future<bool>? prepareFuture;
-  final Future<void>? connectFuture;
-  final StreamController<TunnelHostUpdate> _states =
-      StreamController<TunnelHostUpdate>.broadcast();
-  String? lastAttemptId;
-
-  @override
-  Stream<TunnelHostUpdate> get tunnelStates => _states.stream;
-
-  void emitState(TunnelHostUpdate update) => _states.add(update);
-
-  @override
-  Future<bool> prepareVpn() => prepareFuture ?? Future.value(true);
-
-  @override
-  Future<void> connect(TunnelConnectRequest request) {
-    lastAttemptId = request.attemptId;
-    return connectFuture ?? Future.value();
-  }
-
-  @override
-  void dispose() {
-    _states.close();
-  }
-}
-
-late _MutableRuntimeTunnelRepository _mutableRuntimeRepository;
-late _CountingTunnelRepository _countingTunnelRepository;
-late _DeferredTunnelRepository _deferredTunnelRepository;
-
-TunnelConnectRequest _connectRequest() {
-  return const TunnelConnectRequest(
-    activeProfileId: null,
+TunnelSessionConfig _connectRequest() {
+  return const TunnelSessionConfig(
+    profileId: null,
     profileName: null,
     server: 'vpn.example',
     user: '',
-    password: '',
-    psk: '',
     dnsAutomatic: true,
     dnsServers: [],
     mtu: Profile.defaultVpnMtu,
-    connectionMode: ConnectionMode.vpnTunnel,
-    splitTunnelSettings: SplitTunnelSettings(),
-    proxySettings: ProxySettings(),
+    runtime: TunnelRuntimeSettings(
+      connectionMode: ConnectionMode.vpnTunnel,
+      splitTunnelSettings: SplitTunnelSettings(),
+      proxySettings: ProxySettings(),
+    ),
   );
-}
-
-class _FakeTunnelRepository implements TunnelRepository {
-  _FakeTunnelRepository({this.runtimeState = const TunnelRuntimeState.idle()});
-
-  final TunnelRuntimeState runtimeState;
-
-  @override
-  Stream<EngineLogMessage> get engineLogs => const Stream.empty();
-
-  @override
-  Stream<ProxyExposure> get proxyExposures => const Stream.empty();
-
-  @override
-  Stream<BatteryOptimizationStatus> get batteryOptimizationStatuses =>
-      const Stream.empty();
-
-  @override
-  Stream<void> get quickSettingsConnectRequests => const Stream.empty();
-
-  @override
-  Stream<TunnelHostUpdate> get tunnelStates => const Stream.empty();
-
-  @override
-  Future<bool> prepareVpn() async => true;
-
-  @override
-  Future<TunnelRuntimeState> getRuntimeState() async => runtimeState;
-
-  @override
-  Future<void> syncQuickSettingsProfile(
-    QuickSettingsProfileConfig? config,
-  ) async {}
-
-  @override
-  Future<bool> consumePendingQuickSettingsConnect() async => false;
-
-  @override
-  Future<BatteryOptimizationStatus> getBatteryOptimizationStatus() async {
-    return const BatteryOptimizationStatus.unknown();
-  }
-
-  @override
-  Future<void> connect(TunnelConnectRequest request) async {}
-
-  @override
-  Future<void> disconnect({
-    required ConnectionMode connectionMode,
-    String attemptId = '',
-  }) async {}
-
-  @override
-  Future<Uint8List?> getAppIcon(String packageName) async => null;
-
-  @override
-  Future<List<CandidateApp>> listVpnCandidateApps() async => const [];
-
-  @override
-  Future<bool?> checkProxyPortAvailable(
-    int port, {
-    required bool allowLanConnections,
-  }) async => true;
-
-  @override
-  Future<BatteryOptimizationRequestResult> openBatteryOptimizationSettings() {
-    return Future.value(
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      ),
-    );
-  }
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  openManufacturerBackgroundSettings() {
-    return Future.value(
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      ),
-    );
-  }
-
-  @override
-  Future<BatteryOptimizationRequestResult> requestIgnoreBatteryOptimizations() {
-    return Future.value(
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.requested,
-      ),
-    );
-  }
-
-  @override
-  Future<void> setLogLevel(LogDisplayLevel level) async {}
-
-  @override
-  void dispose() {}
-}
-
-class _CountingTunnelRepository extends _FakeTunnelRepository {
-  _CountingTunnelRepository({super.runtimeState});
-
-  int connectCalls = 0;
-  TunnelConnectRequest? lastRequest;
-
-  @override
-  Future<void> connect(TunnelConnectRequest request) async {
-    connectCalls += 1;
-    lastRequest = request;
-  }
-}
-
-class _MutableRuntimeTunnelRepository extends _FakeTunnelRepository {
-  _MutableRuntimeTunnelRepository(this.currentRuntimeState);
-
-  TunnelRuntimeState currentRuntimeState;
-
-  @override
-  Future<TunnelRuntimeState> getRuntimeState() async => currentRuntimeState;
-}
-
-class _DeferredTunnelRepository extends _CountingTunnelRepository {
-  final Completer<TunnelRuntimeState> _runtimeState =
-      Completer<TunnelRuntimeState>();
-
-  @override
-  Future<TunnelRuntimeState> getRuntimeState() => _runtimeState.future;
-
-  void completeRuntimeState(TunnelRuntimeState state) {
-    _runtimeState.complete(state);
-  }
-}
-
-class _FakeLogsRepository implements LogsRepository {
-  @override
-  final List<LogEntry> entries = <LogEntry>[];
-
-  @override
-  Stream<List<LogEntry>> get entriesStream => const Stream.empty();
-
-  @override
-  Future<void> loadPersisted() async {}
-
-  @override
-  void append(LogEntry entry) {
-    entries.add(entry);
-  }
-
-  @override
-  void clear() {
-    entries.clear();
-  }
 }

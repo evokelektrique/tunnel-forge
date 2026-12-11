@@ -1,8 +1,11 @@
+import 'dart:convert';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 
 class _CountingSecretStore extends MemorySecretStore {
@@ -49,23 +52,35 @@ ProfileTransferEnvelope _env({
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  Future<({ProfileStore store, _CountingSecretStore secrets})>
+  Future<
+    ({
+      ProfileStore store,
+      SubscriptionStore subStore,
+      _CountingSecretStore secrets,
+    })
+  >
   makeStore() async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final secrets = _CountingSecretStore();
+    final profileStore = ProfileStore(
+      prefsOverride: prefs,
+      secretsOverride: secrets,
+    );
     return (
-      store: ProfileStore(prefsOverride: prefs, secretsOverride: secrets),
+      store: profileStore,
+      subStore: SubscriptionStore(profileStore: profileStore),
       secrets: secrets,
     );
   }
 
-  group('ProfileStore subscription sync', () {
+  group('SubscriptionStore sync', () {
     test(
       'diffs imported, updated, unchanged, and removed while preserving IDs, favorites, and Local profiles',
       () async {
         final env = await makeStore();
         final store = env.store;
+        final subStore = env.subStore;
         final secrets = env.secrets;
 
         // Seed one local profile that must remain untouched.
@@ -87,7 +102,7 @@ void main() {
         );
 
         final t1 = DateTime.utc(2026, 11, 20, 10, 0);
-        final initial = await store.applySubscriptionSync(
+        final initial = await subStore.applySubscriptionSync(
           subscription: sub,
           envelopes: [
             _env(
@@ -133,7 +148,7 @@ void main() {
 
         final writesBeforeNoChange = secrets.writes;
         final t2 = DateTime.utc(2026, 11, 20, 11, 0);
-        final noChange = await store.applySubscriptionSync(
+        final noChange = await subStore.applySubscriptionSync(
           subscription: sub,
           envelopes: [
             _env(
@@ -167,7 +182,7 @@ void main() {
 
         // Update DE 1 (renamed + new password), keep US 1, remove JP 1, import FR 1.
         final t3 = DateTime.utc(2026, 11, 20, 12, 0);
-        final diff = await store.applySubscriptionSync(
+        final diff = await subStore.applySubscriptionSync(
           subscription: sub,
           envelopes: [
             _env(
@@ -215,7 +230,7 @@ void main() {
           isNull,
         );
 
-        final subs = await store.loadSubscriptions();
+        final subs = await subStore.loadSubscriptions();
         expect(subs.single.lastUpdatedAtMs, t3.millisecondsSinceEpoch);
         expect(subs.single.lastError, isNull);
       },
@@ -226,6 +241,7 @@ void main() {
       () async {
         final env = await makeStore();
         final store = env.store;
+        final subStore = env.subStore;
 
         for (var i = 1; i <= 6; i++) {
           await store.upsertProfile(
@@ -239,7 +255,7 @@ void main() {
             psk: 'k',
           );
         }
-        await store.applySubscriptionSync(
+        await subStore.applySubscriptionSync(
           subscription: const Subscription(
             id: 'sub-1',
             name: 'Sub 1',
@@ -302,6 +318,7 @@ void main() {
       () async {
         final env = await makeStore();
         final store = env.store;
+        final subStore = env.subStore;
         final secrets = env.secrets;
 
         await store.upsertProfile(
@@ -314,7 +331,7 @@ void main() {
           password: 'pw',
           psk: 'psk',
         );
-        await store.applySubscriptionSync(
+        await subStore.applySubscriptionSync(
           subscription: const Subscription(
             id: 'sub-del',
             name: 'ToDelete',
@@ -327,7 +344,7 @@ void main() {
           trigger: SubscriptionSyncTrigger.initialAdd,
           syncedAt: DateTime.utc(2026, 11, 20),
         );
-        await store.enqueuePendingSubscriptionSummary(
+        await subStore.enqueuePendingSubscriptionSummary(
           const SubscriptionSyncSummary(
             subscriptionId: 'sub-del',
             subscriptionName: 'ToDelete',
@@ -343,14 +360,14 @@ void main() {
             .toList();
         await store.setLastProfileId(subProfiles.first.id);
 
-        final result = await store.deleteSubscription('sub-del');
+        final result = await subStore.deleteSubscription('sub-del');
         expect(result.removedProfilesCount, 2);
-        expect(await store.loadSubscriptions(), isEmpty);
+        expect(await subStore.loadSubscriptions(), isEmpty);
         expect((await store.loadProfiles()).map((p) => p.id).toList(), [
           'local-keep',
         ]);
         expect(await store.loadLastProfileId(), isNull);
-        expect(await store.consumePendingSubscriptionSummaries(), isEmpty);
+        expect(await subStore.consumePendingSubscriptionSummaries(), isEmpty);
         for (final p in subProfiles) {
           expect(await secrets.read(ProfileStore.passwordKey(p.id)), isNull);
         }
@@ -363,6 +380,7 @@ void main() {
         SharedPreferences.setMockInitialValues(<String, Object>{});
         final secrets = MemorySecretStore();
         final store = ProfileStore(secretsOverride: secrets);
+        final subStore = SubscriptionStore(profileStore: store);
 
         const initialSub = Subscription(
           id: 'sub-race',
@@ -370,31 +388,31 @@ void main() {
           url: 'https://example.com/race',
           autoUpdate: false,
         );
-        await store.saveSubscription(initialSub);
-        await store.saveSubscription(
+        await subStore.saveSubscription(initialSub);
+        await subStore.saveSubscription(
           initialSub.copyWith(name: 'Renamed Name', autoUpdate: true),
         );
 
         // Sync started with stale snapshot `initialSub`; should preserve concurrent rename/toggle.
-        await store.applySubscriptionSync(
+        await subStore.applySubscriptionSync(
           subscription: initialSub,
           envelopes: [_env(name: 'One', server: 'one.example.com')],
           trigger: SubscriptionSyncTrigger.manual,
           syncedAt: DateTime.utc(2026, 11, 22),
         );
-        final subsAfterEdit = await store.loadSubscriptions();
+        final subsAfterEdit = await subStore.loadSubscriptions();
         expect(subsAfterEdit.single.name, 'Renamed Name');
         expect(subsAfterEdit.single.autoUpdate, isTrue);
 
         // Now delete the subscription, then finish an in-flight manual sync -> must abort cleanly.
-        await store.deleteSubscription('sub-race');
-        await store.applySubscriptionSync(
+        await subStore.deleteSubscription('sub-race');
+        await subStore.applySubscriptionSync(
           subscription: initialSub,
           envelopes: [_env(name: 'Ghost', server: 'ghost.example.com')],
           trigger: SubscriptionSyncTrigger.manual,
           syncedAt: DateTime.utc(2026, 11, 22),
         );
-        expect(await store.loadSubscriptions(), isEmpty);
+        expect(await subStore.loadSubscriptions(), isEmpty);
         expect(await store.loadProfiles(), isEmpty);
       },
     );
@@ -403,7 +421,7 @@ void main() {
       'stores subscription URL in SecretStore, scrubs SharedPreferences, migrates legacy, and clears on reset',
       () async {
         SharedPreferences.setMockInitialValues(<String, Object>{
-          ProfileStore.prefsKeySubscriptionsJson:
+          SubscriptionStore.prefsKeySubscriptionsJson:
               '[{"id":"legacy-1","name":"Legacy","url":"https://legacy.example/sub"}]',
         });
         final prefs = await SharedPreferences.getInstance();
@@ -412,24 +430,153 @@ void main() {
           prefsOverride: prefs,
           secretsOverride: secrets,
         );
+        final subStore = SubscriptionStore(profileStore: store);
 
-        final loaded = await store.loadSubscriptions();
+        final loaded = await subStore.loadSubscriptions();
         expect(loaded.single.url, 'https://legacy.example/sub');
         expect(loaded.single.urlMissing, isFalse);
         expect(
-          await secrets.read(ProfileStore.subscriptionUrlKey('legacy-1')),
+          await secrets.read(SubscriptionStore.subscriptionUrlKey('legacy-1')),
           'https://legacy.example/sub',
         );
         expect(
-          prefs.getString(ProfileStore.prefsKeySubscriptionsJson),
+          prefs.getString(SubscriptionStore.prefsKeySubscriptionsJson),
           isNot(contains('legacy.example')),
         );
 
         await store.resetSecureStorage();
-        final afterReset = await store.loadSubscriptions();
+        final afterReset = await subStore.loadSubscriptions();
         expect(afterReset.single.url, isEmpty);
         expect(afterReset.single.urlMissing, isTrue);
       },
     );
+
+    test(
+      'preserves inline URL for failed legacy migration and rolls back secrets on sync failure',
+      () async {
+        SharedPreferences.setMockInitialValues(<String, Object>{
+          SubscriptionStore.prefsKeySubscriptionsJson: jsonEncode([
+            {'id': 'sub-ok', 'name': 'OK', 'url': 'https://ok.example/sub'},
+            {
+              'id': 'sub-fail',
+              'name': 'Fail',
+              'url': 'https://fail.example/sub',
+            },
+          ]),
+        });
+        final prefs = await SharedPreferences.getInstance();
+        final failingSecrets = _ScriptedSecretStore()
+          ..failWriteKey = SubscriptionStore.subscriptionUrlKey('sub-fail');
+        final profileStore = ProfileStore(
+          prefsOverride: prefs,
+          secretsOverride: failingSecrets,
+        );
+        final subStore = SubscriptionStore(profileStore: profileStore);
+
+        final loaded = await subStore.loadSubscriptions();
+        expect(
+          loaded.firstWhere((s) => s.id == 'sub-ok').url,
+          'https://ok.example/sub',
+        );
+        expect(
+          loaded.firstWhere((s) => s.id == 'sub-fail').url,
+          'https://fail.example/sub',
+        );
+        final savedJson = prefs.getString(
+          SubscriptionStore.prefsKeySubscriptionsJson,
+        )!;
+        expect(savedJson, isNot(contains('ok.example')));
+        expect(savedJson, contains('fail.example'));
+
+        // Now test mid-sync rollback of updated and newly added profiles.
+        failingSecrets.failWriteKey = null;
+        await subStore.saveSubscription(
+          const Subscription(
+            id: 'sub-rb',
+            name: 'Rollback',
+            url: 'https://rb.example/sub',
+          ),
+        );
+        await subStore.applySubscriptionSync(
+          subscription: const Subscription(
+            id: 'sub-rb',
+            name: 'Rollback',
+            url: 'https://rb.example/sub',
+          ),
+          envelopes: [_env(name: 'One', server: 'one.example.com')],
+          trigger: SubscriptionSyncTrigger.initialAdd,
+          syncedAt: DateTime.utc(2026, 11, 20),
+        );
+        final existingId = (await profileStore.loadProfiles()).single.id;
+        expect(
+          await failingSecrets.read(ProfileStore.passwordKey(existingId)),
+          'pw',
+        );
+
+        // Fail on the 2nd profile's password write (newly added profile).
+        var passwordWrites = 0;
+        failingSecrets.failWriteWhen = (key) =>
+            key.endsWith('/password') && (++passwordWrites == 2);
+        await expectLater(
+          subStore.applySubscriptionSync(
+            subscription: const Subscription(
+              id: 'sub-rb',
+              name: 'Rollback',
+              url: 'https://rb.example/sub',
+            ),
+            envelopes: [
+              _env(
+                name: 'One',
+                server: 'one.example.com',
+                user: 'u',
+                password: 'new-pw',
+              ),
+              _env(name: 'Two', server: 'two.example.com'),
+            ],
+            trigger: SubscriptionSyncTrigger.manual,
+            syncedAt: DateTime.utc(2026, 11, 21),
+          ),
+          throwsStateError,
+        );
+        failingSecrets.failWriteWhen = null;
+        expect(
+          await failingSecrets.read(ProfileStore.passwordKey(existingId)),
+          'pw',
+        );
+        expect(failingSecrets.keys.where((k) => k.contains('/password')), [
+          ProfileStore.passwordKey(existingId),
+        ]);
+      },
+    );
   });
+}
+
+class _ScriptedSecretStore extends MemorySecretStore {
+  String? failWriteKey;
+  bool Function(String key)? failWriteWhen;
+
+  final Set<String> _writtenKeys = <String>{};
+
+  Iterable<String> get keys => _writtenKeys;
+
+  @override
+  Future<void> delete(String key) async {
+    _writtenKeys.remove(key);
+    await super.delete(key);
+  }
+
+  @override
+  Future<void> deleteAll() async {
+    _writtenKeys.clear();
+    await super.deleteAll();
+  }
+
+  @override
+  Future<void> write(String key, String value) async {
+    if (key == failWriteKey || (failWriteWhen?.call(key) ?? false)) {
+      throw StateError('Simulated Keystore write failure on $key');
+    }
+    _writtenKeys.add(key);
+    await super.write(key, value);
+  }
 }

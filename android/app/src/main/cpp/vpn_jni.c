@@ -11,9 +11,13 @@
 #include <mbedtls/platform_util.h>
 #include <signal.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define LOG_TAG "tunnel_engine"
 #define VPN_BRIDGE_CLASS "io/github/evokelektrique/tunnelforge/VpnBridge"
+#define NATIVE_TUNNEL_CONFIG_CLASS "io/github/evokelektrique/tunnelforge/NativeTunnelConfig"
+#define NATIVE_NEGOTIATED_TUNNEL_CLASS "io/github/evokelektrique/tunnelforge/NativeNegotiatedTunnel"
+#define NATIVE_NEGOTIATED_CTOR_SIG "(IZZ[I[I[I[BI[B[BI[BIIII)V"
 #define GVISOR_STATS_COUNT 17
 
 static void throw_io_exception(JNIEnv *env, const char *message) {
@@ -24,95 +28,189 @@ static void throw_io_exception(JNIEnv *env, const char *message) {
   }
 }
 
-void tunnel_loop_stop(void);
+static jstring get_string_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return NULL;
+  jfieldID fid = (*env)->GetFieldID(env, cls, name, "Ljava/lang/String;");
+  if (fid == NULL || (*env)->ExceptionCheck(env))
+    return NULL;
+  return (jstring)(*env)->GetObjectField(env, obj, fid);
+}
 
-static jint native_negotiate(JNIEnv *env, jclass clazz, jstring jserver, jstring juser, jstring jpassword, jstring jpsk,
-                             jint tun_mtu, jint protocol, jint ppp_auth, jint mppe_mode, jint lcp_extensions_mode,
-                             jint sw_compression_mode, jint multilink_mode, jboolean disable_ipv6,
-                             jintArray jout_client_ipv4, jintArray jout_primary_dns_ipv4,
-                             jintArray jout_secondary_dns_ipv4, jintArray jout_mtu, jintArray jout_ip_flags,
-                             jbyteArray jout_client_ipv6, jbyteArray jout_primary_dns_ipv6,
-                             jbyteArray jout_secondary_dns_ipv6, jbyteArray jout_peer_ip) {
+static jint get_int_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return 0;
+  jfieldID fid = (*env)->GetFieldID(env, cls, name, "I");
+  if (fid == NULL || (*env)->ExceptionCheck(env))
+    return 0;
+  return (*env)->GetIntField(env, obj, fid);
+}
+
+static jboolean get_bool_field(JNIEnv *env, jclass cls, jobject obj, const char *name) {
+  if ((*env)->ExceptionCheck(env))
+    return JNI_FALSE;
+  jfieldID fid = (*env)->GetFieldID(env, cls, name, "Z");
+  if (fid == NULL || (*env)->ExceptionCheck(env))
+    return JNI_FALSE;
+  return (*env)->GetBooleanField(env, obj, fid);
+}
+
+static const char *get_utf_chars_safe(JNIEnv *env, jstring jstr) {
+  if (jstr == NULL || (*env)->ExceptionCheck(env))
+    return NULL;
+  return (*env)->GetStringUTFChars(env, jstr, NULL);
+}
+
+static jintArray new_ipv4_int_array(JNIEnv *env, const uint8_t bytes[4]) {
+  jintArray arr = (*env)->NewIntArray(env, 4);
+  if (arr != NULL) {
+    jint tmp[4] = {(jint)bytes[0], (jint)bytes[1], (jint)bytes[2], (jint)bytes[3]};
+    (*env)->SetIntArrayRegion(env, arr, 0, 4, tmp);
+  }
+  return arr;
+}
+
+static jbyteArray new_byte_array_copy(JNIEnv *env, const uint8_t *bytes, jsize len) {
+  jbyteArray arr = (*env)->NewByteArray(env, len);
+  if (arr != NULL) {
+    (*env)->SetByteArrayRegion(env, arr, 0, len, (const jbyte *)bytes);
+  }
+  return arr;
+}
+
+static jobject build_negotiated_result(JNIEnv *env, const tunnel_negotiated_t *neg) {
+  jclass res_cls = (*env)->FindClass(env, NATIVE_NEGOTIATED_TUNNEL_CLASS);
+  if (res_cls == NULL)
+    return NULL;
+  jmethodID ctor = (*env)->GetMethodID(env, res_cls, "<init>", NATIVE_NEGOTIATED_CTOR_SIG);
+  if (ctor == NULL) {
+    (*env)->DeleteLocalRef(env, res_cls);
+    return NULL;
+  }
+  jintArray client_v4 = new_ipv4_int_array(env, neg->client_ipv4);
+  jintArray dns1_v4 = new_ipv4_int_array(env, neg->dns_primary_ipv4);
+  jintArray dns2_v4 = new_ipv4_int_array(env, neg->dns_secondary_ipv4);
+  jbyteArray client_v6 = new_byte_array_copy(env, neg->client_ipv6, 16);
+  jbyteArray dns1_v6 = new_byte_array_copy(env, neg->dns_primary_ipv6, 16);
+  jbyteArray dns2_v6 = new_byte_array_copy(env, neg->dns_secondary_ipv6, 16);
+  jbyteArray peer_ip = new_byte_array_copy(env, neg->peer_ip, 16);
+
+  jobject result = NULL;
+  if (client_v4 != NULL && dns1_v4 != NULL && dns2_v4 != NULL && client_v6 != NULL && dns1_v6 != NULL &&
+      dns2_v6 != NULL && peer_ip != NULL) {
+    result = (*env)->NewObject(env, res_cls, ctor, (jint)neg->exit_code, neg->have_ipv4 ? JNI_TRUE : JNI_FALSE,
+                               neg->have_ipv6 ? JNI_TRUE : JNI_FALSE, client_v4, dns1_v4, dns2_v4, client_v6,
+                               (jint)neg->client_ipv6_prefix_len, dns1_v6, dns2_v6, (jint)neg->peer_ip_af, peer_ip,
+                               (jint)neg->negotiated_mtu, (jint)neg->failure_kind, (jint)neg->failure_code,
+                               (jint)neg->failure_general_error);
+  }
+  if (client_v4 != NULL)
+    (*env)->DeleteLocalRef(env, client_v4);
+  if (dns1_v4 != NULL)
+    (*env)->DeleteLocalRef(env, dns1_v4);
+  if (dns2_v4 != NULL)
+    (*env)->DeleteLocalRef(env, dns2_v4);
+  if (client_v6 != NULL)
+    (*env)->DeleteLocalRef(env, client_v6);
+  if (dns1_v6 != NULL)
+    (*env)->DeleteLocalRef(env, dns1_v6);
+  if (dns2_v6 != NULL)
+    (*env)->DeleteLocalRef(env, dns2_v6);
+  if (peer_ip != NULL)
+    (*env)->DeleteLocalRef(env, peer_ip);
+  (*env)->DeleteLocalRef(env, res_cls);
+  return result;
+}
+
+static jobject native_negotiate(JNIEnv *env, jclass clazz, jobject jcfg) {
   (void)clazz;
-  jint out = (jint)TUNNEL_EXIT_BAD_ARGS;
-  const char *server = (*env)->GetStringUTFChars(env, jserver, NULL);
-  const char *user = (*env)->GetStringUTFChars(env, juser, NULL);
-  const char *password = (*env)->GetStringUTFChars(env, jpassword, NULL);
-  const char *psk = (*env)->GetStringUTFChars(env, jpsk, NULL);
-  if (server == NULL || user == NULL || password == NULL || psk == NULL) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: null string");
+  tunnel_negotiated_t neg;
+  memset(&neg, 0, sizeof(neg));
+  neg.exit_code = TUNNEL_EXIT_BAD_ARGS;
+  if (jcfg == NULL) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: null config");
+    return build_negotiated_result(env, &neg);
+  }
+
+  jclass cfg_cls = (*env)->FindClass(env, NATIVE_TUNNEL_CONFIG_CLASS);
+  if (cfg_cls == NULL || (*env)->ExceptionCheck(env)) {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: FindClass failed for %s",
+                        NATIVE_TUNNEL_CONFIG_CLASS);
+    if (cfg_cls != NULL)
+      (*env)->DeleteLocalRef(env, cfg_cls);
+    return NULL;
+  }
+
+  /* Pin all JNI string buffers upfront so cleanup releases every non-null pointer uniformly. */
+  jstring jserver = get_string_field(env, cfg_cls, jcfg, "server");
+  jstring juser = get_string_field(env, cfg_cls, jcfg, "user");
+  jstring jpassword = get_string_field(env, cfg_cls, jcfg, "password");
+  jstring jpsk = get_string_field(env, cfg_cls, jcfg, "psk");
+  jstring jpptp_helper = get_string_field(env, cfg_cls, jcfg, "pptpHelperPath");
+  jstring jl2tp_helper = get_string_field(env, cfg_cls, jcfg, "l2tpHelperPath");
+  jstring jbind_iface = get_string_field(env, cfg_cls, jcfg, "bindInterface");
+  jstring jbind_iface_v6 = get_string_field(env, cfg_cls, jcfg, "bindInterfaceV6");
+  jstring jclient_cert = get_string_field(env, cfg_cls, jcfg, "clientCertPem");
+  jstring jclient_key = get_string_field(env, cfg_cls, jcfg, "clientKeyPem");
+  jstring jca_cert = get_string_field(env, cfg_cls, jcfg, "caCertPem");
+
+  const char *server = get_utf_chars_safe(env, jserver);
+  const char *user = get_utf_chars_safe(env, juser);
+  const char *password = get_utf_chars_safe(env, jpassword);
+  const char *psk = get_utf_chars_safe(env, jpsk);
+  const char *pptp_helper = get_utf_chars_safe(env, jpptp_helper);
+  const char *l2tp_helper = get_utf_chars_safe(env, jl2tp_helper);
+  const char *bind_iface = get_utf_chars_safe(env, jbind_iface);
+  const char *bind_iface_v6 = get_utf_chars_safe(env, jbind_iface_v6);
+  const char *client_cert = get_utf_chars_safe(env, jclient_cert);
+  const char *client_key = get_utf_chars_safe(env, jclient_key);
+  const char *ca_cert = get_utf_chars_safe(env, jca_cert);
+
+  /* Bail before touching tunnel_negotiate if required strings failed or JNI threw. */
+  if ((*env)->ExceptionCheck(env)) {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: JNI exception reading config fields");
     goto cleanup;
   }
-  out = (jint)tunnel_negotiate(server, user, password, psk, (int)tun_mtu, (int)protocol, (int)ppp_auth, (int)mppe_mode,
-                               (int)lcp_extensions_mode, (int)sw_compression_mode, (int)multilink_mode,
-                               disable_ipv6 == JNI_TRUE ? 1 : 0);
-  if (out == (jint)TUNNEL_EXIT_OK && jout_client_ipv4 != NULL) {
-    jsize alen = (*env)->GetArrayLength(env, jout_client_ipv4);
-    if (alen >= 4) {
-      uint8_t b[4];
-      jint tmp[4];
-      tunnel_negotiated_client_ipv4(b);
-      tmp[0] = (jint)b[0];
-      tmp[1] = (jint)b[1];
-      tmp[2] = (jint)b[2];
-      tmp[3] = (jint)b[3];
-      (*env)->SetIntArrayRegion(env, jout_client_ipv4, 0, 4, tmp);
-    }
+  if (server == NULL || user == NULL || password == NULL || psk == NULL) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "nativeNegotiate: invalid config fields");
+    goto cleanup;
   }
-  if (out == (jint)TUNNEL_EXIT_OK) {
-    uint8_t primary_dns[4];
-    uint8_t secondary_dns[4];
-    jint tmp[4];
-    tunnel_negotiated_dns_ipv4(primary_dns, secondary_dns);
-    if (jout_primary_dns_ipv4 != NULL && (*env)->GetArrayLength(env, jout_primary_dns_ipv4) >= 4) {
-      tmp[0] = (jint)primary_dns[0];
-      tmp[1] = (jint)primary_dns[1];
-      tmp[2] = (jint)primary_dns[2];
-      tmp[3] = (jint)primary_dns[3];
-      (*env)->SetIntArrayRegion(env, jout_primary_dns_ipv4, 0, 4, tmp);
-    }
-    if (jout_secondary_dns_ipv4 != NULL && (*env)->GetArrayLength(env, jout_secondary_dns_ipv4) >= 4) {
-      tmp[0] = (jint)secondary_dns[0];
-      tmp[1] = (jint)secondary_dns[1];
-      tmp[2] = (jint)secondary_dns[2];
-      tmp[3] = (jint)secondary_dns[3];
-      (*env)->SetIntArrayRegion(env, jout_secondary_dns_ipv4, 0, 4, tmp);
-    }
-    if (jout_mtu != NULL && (*env)->GetArrayLength(env, jout_mtu) >= 1) {
-      jint negotiated_mtu = (jint)tunnel_negotiated_mtu();
-      (*env)->SetIntArrayRegion(env, jout_mtu, 0, 1, &negotiated_mtu);
-    }
-    int have_v4 = 0, have_v6 = 0, prefix_len6 = 0;
-    tunnel_negotiated_ip_state(&have_v4, &have_v6);
-    uint8_t client_v6[16], dns1_v6[16], dns2_v6[16];
-    tunnel_negotiated_client_ipv6(client_v6, &prefix_len6);
-    tunnel_negotiated_dns_ipv6(dns1_v6, dns2_v6);
-    if (jout_ip_flags != NULL && (*env)->GetArrayLength(env, jout_ip_flags) >= 3) {
-      jint flags[3] = {(jint)have_v4, (jint)have_v6, (jint)prefix_len6};
-      (*env)->SetIntArrayRegion(env, jout_ip_flags, 0, 3, flags);
-    }
-    if (jout_client_ipv6 != NULL && (*env)->GetArrayLength(env, jout_client_ipv6) >= 16) {
-      (*env)->SetByteArrayRegion(env, jout_client_ipv6, 0, 16, (const jbyte *)client_v6);
-    }
-    if (jout_primary_dns_ipv6 != NULL && (*env)->GetArrayLength(env, jout_primary_dns_ipv6) >= 16) {
-      (*env)->SetByteArrayRegion(env, jout_primary_dns_ipv6, 0, 16, (const jbyte *)dns1_v6);
-    }
-    if (jout_secondary_dns_ipv6 != NULL && (*env)->GetArrayLength(env, jout_secondary_dns_ipv6) >= 16) {
-      (*env)->SetByteArrayRegion(env, jout_secondary_dns_ipv6, 0, 16, (const jbyte *)dns2_v6);
-    }
-    if (jout_peer_ip != NULL && (*env)->GetArrayLength(env, jout_peer_ip) >= 17) {
-      int peer_af = 0;
-      uint8_t peer_bytes[16] = {0};
-      tunnel_negotiated_peer_ip(&peer_af, peer_bytes);
-      jbyte packed[17];
-      packed[0] = (jbyte)peer_af;
-      for (int i = 0; i < 16; i++)
-        packed[1 + i] = (jbyte)peer_bytes[i];
-      (*env)->SetByteArrayRegion(env, jout_peer_ip, 0, 17, packed);
-    }
+
+  tunnel_config_t cfg;
+  memset(&cfg, 0, sizeof(cfg));
+  cfg.server = server;
+  cfg.user = user;
+  cfg.password = password;
+  cfg.psk = psk;
+  cfg.tun_mtu = (int)get_int_field(env, cfg_cls, jcfg, "tunMtu");
+  cfg.protocol = (int)get_int_field(env, cfg_cls, jcfg, "protocol");
+  cfg.ppp_auth = (int)get_int_field(env, cfg_cls, jcfg, "pppAuth");
+  cfg.mppe_mode = (int)get_int_field(env, cfg_cls, jcfg, "mppeMode");
+  cfg.lcp_extensions_mode = (int)get_int_field(env, cfg_cls, jcfg, "lcpExtensionsMode");
+  cfg.sw_compression_mode = (int)get_int_field(env, cfg_cls, jcfg, "swCompressionMode");
+  cfg.multilink_mode = (int)get_int_field(env, cfg_cls, jcfg, "multilinkMode");
+  cfg.disable_ipv6 = get_bool_field(env, cfg_cls, jcfg, "disableIpv6") == JNI_TRUE ? 1 : 0;
+  cfg.socket_protection_enabled = get_bool_field(env, cfg_cls, jcfg, "socketProtectionEnabled") == JNI_TRUE ? 1 : 0;
+  cfg.pptp_helper_path = pptp_helper;
+  cfg.l2tp_helper_path = l2tp_helper;
+  cfg.bind_iface = bind_iface;
+  cfg.bind_iface_v6 = bind_iface_v6;
+  cfg.l2tp_use_root = get_bool_field(env, cfg_cls, jcfg, "l2tpUseRoot") == JNI_TRUE ? 1 : 0;
+  cfg.l2tp_v3_ip_encap = get_bool_field(env, cfg_cls, jcfg, "l2tpV3IpEncap") == JNI_TRUE ? 1 : 0;
+  cfg.ipsec_auth_mode = (int)get_int_field(env, cfg_cls, jcfg, "ipsecAuthMode");
+  cfg.client_cert_pem = client_cert;
+  cfg.client_key_pem = client_key;
+  cfg.ca_cert_pem = ca_cert;
+  cfg.has_custom_ca = get_bool_field(env, cfg_cls, jcfg, "hasCustomCa") == JNI_TRUE ? 1 : 0;
+  cfg.verify_server_cert = get_bool_field(env, cfg_cls, jcfg, "verifyServerCert") == JNI_TRUE ? 1 : 0;
+
+  /* Guard against pending JNI exceptions from primitive reads before entering C logic. */
+  if (!(*env)->ExceptionCheck(env)) {
+    (void)tunnel_negotiate(&cfg, &neg);
   }
 
 cleanup:
+  /* Always release UTF chars before deleting local refs so JNI tables stay balanced. */
   if (server != NULL)
     (*env)->ReleaseStringUTFChars(env, jserver, server);
   if (user != NULL)
@@ -121,7 +219,49 @@ cleanup:
     (*env)->ReleaseStringUTFChars(env, jpassword, password);
   if (psk != NULL)
     (*env)->ReleaseStringUTFChars(env, jpsk, psk);
-  return out;
+  if (pptp_helper != NULL)
+    (*env)->ReleaseStringUTFChars(env, jpptp_helper, pptp_helper);
+  if (l2tp_helper != NULL)
+    (*env)->ReleaseStringUTFChars(env, jl2tp_helper, l2tp_helper);
+  if (bind_iface != NULL)
+    (*env)->ReleaseStringUTFChars(env, jbind_iface, bind_iface);
+  if (bind_iface_v6 != NULL)
+    (*env)->ReleaseStringUTFChars(env, jbind_iface_v6, bind_iface_v6);
+  if (client_cert != NULL)
+    (*env)->ReleaseStringUTFChars(env, jclient_cert, client_cert);
+  if (client_key != NULL)
+    (*env)->ReleaseStringUTFChars(env, jclient_key, client_key);
+  if (ca_cert != NULL)
+    (*env)->ReleaseStringUTFChars(env, jca_cert, ca_cert);
+  if (jserver != NULL)
+    (*env)->DeleteLocalRef(env, jserver);
+  if (juser != NULL)
+    (*env)->DeleteLocalRef(env, juser);
+  if (jpassword != NULL)
+    (*env)->DeleteLocalRef(env, jpassword);
+  if (jpsk != NULL)
+    (*env)->DeleteLocalRef(env, jpsk);
+  if (jpptp_helper != NULL)
+    (*env)->DeleteLocalRef(env, jpptp_helper);
+  if (jl2tp_helper != NULL)
+    (*env)->DeleteLocalRef(env, jl2tp_helper);
+  if (jbind_iface != NULL)
+    (*env)->DeleteLocalRef(env, jbind_iface);
+  if (jbind_iface_v6 != NULL)
+    (*env)->DeleteLocalRef(env, jbind_iface_v6);
+  if (jclient_cert != NULL)
+    (*env)->DeleteLocalRef(env, jclient_cert);
+  if (jclient_key != NULL)
+    (*env)->DeleteLocalRef(env, jclient_key);
+  if (jca_cert != NULL)
+    (*env)->DeleteLocalRef(env, jca_cert);
+  (*env)->DeleteLocalRef(env, cfg_cls);
+
+  /* Return NULL when a Java exception is pending so JNI propagates instead of masking it. */
+  if ((*env)->ExceptionCheck(env)) {
+    return NULL;
+  }
+  return build_negotiated_result(env, &neg);
 }
 
 static jintArray native_failure(JNIEnv *env, jclass clazz) {
@@ -135,56 +275,6 @@ static jintArray native_failure(JNIEnv *env, jclass clazz) {
   return out;
 }
 
-static void native_set_socket_protection_enabled(JNIEnv *env, jclass clazz, jboolean enabled) {
-  (void)env;
-  (void)clazz;
-  engine_set_socket_protection_enabled(enabled ? 1 : 0);
-}
-
-static void native_set_pptp_runtime_config(JNIEnv *env, jclass clazz, jstring jhelper_path, jstring jbind_iface) {
-  (void)clazz;
-  const char *helper_path = jhelper_path != NULL ? (*env)->GetStringUTFChars(env, jhelper_path, NULL) : NULL;
-  const char *bind_iface = jbind_iface != NULL ? (*env)->GetStringUTFChars(env, jbind_iface, NULL) : NULL;
-  engine_set_pptp_runtime_config(helper_path, bind_iface);
-  if (helper_path != NULL)
-    (*env)->ReleaseStringUTFChars(env, jhelper_path, helper_path);
-  if (bind_iface != NULL)
-    (*env)->ReleaseStringUTFChars(env, jbind_iface, bind_iface);
-}
-
-static void native_set_l2tp_runtime_config(JNIEnv *env, jclass clazz, jstring jhelper_path, jstring jbind_iface,
-                                           jstring jbind_iface_v6, jboolean juse_root, jboolean jv3_ip_encap) {
-  (void)clazz;
-  const char *helper_path = jhelper_path != NULL ? (*env)->GetStringUTFChars(env, jhelper_path, NULL) : NULL;
-  const char *bind_iface = jbind_iface != NULL ? (*env)->GetStringUTFChars(env, jbind_iface, NULL) : NULL;
-  const char *bind_iface_v6 = jbind_iface_v6 != NULL ? (*env)->GetStringUTFChars(env, jbind_iface_v6, NULL) : NULL;
-  engine_set_l2tp_runtime_config(helper_path, bind_iface, bind_iface_v6, juse_root == JNI_TRUE ? 1 : 0,
-                                 jv3_ip_encap == JNI_TRUE ? 1 : 0);
-  if (helper_path != NULL)
-    (*env)->ReleaseStringUTFChars(env, jhelper_path, helper_path);
-  if (bind_iface != NULL)
-    (*env)->ReleaseStringUTFChars(env, jbind_iface, bind_iface);
-  if (bind_iface_v6 != NULL)
-    (*env)->ReleaseStringUTFChars(env, jbind_iface_v6, bind_iface_v6);
-}
-
-static void native_set_ipsec_cert_config(JNIEnv *env, jclass clazz, jint jauth_mode, jstring jclient_cert_pem,
-                                         jstring jclient_key_pem, jstring jca_cert_pem, jboolean jhas_custom_ca,
-                                         jboolean jverify_server_cert) {
-  (void)clazz;
-  const char *client_cert = jclient_cert_pem != NULL ? (*env)->GetStringUTFChars(env, jclient_cert_pem, NULL) : NULL;
-  const char *client_key = jclient_key_pem != NULL ? (*env)->GetStringUTFChars(env, jclient_key_pem, NULL) : NULL;
-  const char *ca_cert = jca_cert_pem != NULL ? (*env)->GetStringUTFChars(env, jca_cert_pem, NULL) : NULL;
-  engine_set_ipsec_cert_config((int)jauth_mode, client_cert, client_key, ca_cert, jhas_custom_ca == JNI_TRUE ? 1 : 0,
-                               jverify_server_cert == JNI_TRUE ? 1 : 0);
-  if (client_cert != NULL)
-    (*env)->ReleaseStringUTFChars(env, jclient_cert_pem, client_cert);
-  if (client_key != NULL)
-    (*env)->ReleaseStringUTFChars(env, jclient_key_pem, client_key);
-  if (ca_cert != NULL)
-    (*env)->ReleaseStringUTFChars(env, jca_cert_pem, ca_cert);
-}
-
 static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyteArray jraw_bytes, jstring jpassphrase,
                                                 jintArray jout_status) {
   (void)clazz;
@@ -193,22 +283,37 @@ static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyte
   if (jraw_bytes == NULL)
     goto finish;
   jsize raw_len = (*env)->GetArrayLength(env, jraw_bytes);
-  if (raw_len <= 0 || raw_len > 65536)
+  if ((*env)->ExceptionCheck(env) || raw_len <= 0 || raw_len > 65536)
     goto finish;
 
   jbyte *raw = (*env)->GetByteArrayElements(env, jraw_bytes, NULL);
-  if (raw == NULL)
+  if (raw == NULL || (*env)->ExceptionCheck(env)) {
+    if (raw != NULL)
+      (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
     goto finish;
-  const char *passphrase = jpassphrase != NULL ? (*env)->GetStringUTFChars(env, jpassphrase, NULL) : NULL;
+  }
+  const char *passphrase = get_utf_chars_safe(env, jpassphrase);
+  if (jpassphrase != NULL && (passphrase == NULL || (*env)->ExceptionCheck(env))) {
+    if (passphrase != NULL)
+      (*env)->ReleaseStringUTFChars(env, jpassphrase, passphrase);
+    (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
+    goto finish;
+  }
 
   char *pem_out = (char *)malloc(16384u);
   if (pem_out != NULL) {
     status = ike_cert_normalize_private_key_pem((const uint8_t *)raw, (size_t)raw_len, passphrase, pem_out, 16384u);
     if (status == IKE_CERT_OK) {
       result = (*env)->NewStringUTF(env, pem_out);
+      if (result == NULL || (*env)->ExceptionCheck(env)) {
+        status = IKE_CERT_ERR_INVALID;
+        result = NULL;
+      }
     }
     mbedtls_platform_zeroize(pem_out, 16384u);
     free(pem_out);
+  } else {
+    __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "nativeNormalizePrivateKeyPem: OOM allocating output buffer");
   }
 
   if (passphrase != NULL)
@@ -216,10 +321,12 @@ static jstring native_normalize_private_key_pem(JNIEnv *env, jclass clazz, jbyte
   (*env)->ReleaseByteArrayElements(env, jraw_bytes, raw, JNI_ABORT);
 
 finish:
-  if (jout_status != NULL && (*env)->GetArrayLength(env, jout_status) >= 1) {
+  if (!(*env)->ExceptionCheck(env) && jout_status != NULL && (*env)->GetArrayLength(env, jout_status) >= 1) {
     jint s = (jint)status;
     (*env)->SetIntArrayRegion(env, jout_status, 0, 1, &s);
   }
+  if ((*env)->ExceptionCheck(env))
+    return NULL;
   return result;
 }
 
@@ -502,6 +609,12 @@ static void native_stop_tunnel(JNIEnv *env, jclass clazz) {
   tunnel_loop_stop();
 }
 
+static void native_close_negotiated_session(JNIEnv *env, jclass clazz) {
+  (void)env;
+  (void)clazz;
+  tunnel_close_pending_session();
+}
+
 static jboolean native_probe_root_access(JNIEnv *env, jclass clazz, jint timeout_ms) {
   (void)env;
   (void)clazz;
@@ -511,15 +624,8 @@ static jboolean native_probe_root_access(JNIEnv *env, jclass clazz, jint timeout
 static int register_vpn_bridge(JNIEnv *env) {
   static const JNINativeMethod methods[] = {
       {"nativeFailure", "()[I", (void *)native_failure},
-      {"nativeNegotiate",
-       "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;IIIIIIIZ[I[I[I[I[I[B[B[B[B)I",
+      {"nativeNegotiate", "(L" NATIVE_TUNNEL_CONFIG_CLASS ";)L" NATIVE_NEGOTIATED_TUNNEL_CLASS ";",
        (void *)native_negotiate},
-      {"nativeSetSocketProtectionEnabled", "(Z)V", (void *)native_set_socket_protection_enabled},
-      {"nativeSetPptpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;)V", (void *)native_set_pptp_runtime_config},
-      {"nativeSetL2tpRuntimeConfig", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
-       (void *)native_set_l2tp_runtime_config},
-      {"nativeSetIpsecCertConfig", "(ILjava/lang/String;Ljava/lang/String;Ljava/lang/String;ZZ)V",
-       (void *)native_set_ipsec_cert_config},
       {"nativeNormalizePrivateKeyPem", "([BLjava/lang/String;[I)Ljava/lang/String;",
        (void *)native_normalize_private_key_pem},
       {"nativeStartLoop", "(I)I", (void *)native_start_loop},
@@ -543,6 +649,7 @@ static int register_vpn_bridge(JNIEnv *env) {
       {"nativeReadVpnDnsQuery", "(I)[B", (void *)native_read_vpn_dns_query},
       {"nativeQueueVpnDnsResponse", "([B)I", (void *)native_queue_vpn_dns_response},
       {"nativeStopTunnel", "()V", (void *)native_stop_tunnel},
+      {"nativeCloseNegotiatedSession", "()V", (void *)native_close_negotiated_session},
       {"nativeProbeRootAccess", "(I)Z", (void *)native_probe_root_access},
   };
   jclass bridge_class = (*env)->FindClass(env, VPN_BRIDGE_CLASS);

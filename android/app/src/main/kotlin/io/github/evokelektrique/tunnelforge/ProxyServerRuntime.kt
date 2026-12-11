@@ -11,6 +11,7 @@ import java.io.OutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
+import java.net.InetSocketAddress
 import java.net.URI
 import java.net.ServerSocket
 import java.net.Socket
@@ -123,16 +124,6 @@ class ProxyServerRuntime(
     private val levelLogger: ((Int, String) -> Unit)? = null,
     private val secureSocketFactory: ProxySecureSocketFactory = SystemProxySecureSocketFactory,
 ) : LocalProxyRuntime {
-    internal enum class ProxyFailureReason {
-        localServiceUnavailable,
-        upstreamConnectFailed,
-        upstreamTimeout,
-        dnsFailed,
-        networkUnreachable,
-        protocolError,
-        clientAborted,
-    }
-
     private val running = AtomicBoolean(false)
     private val listenerThreads = CopyOnWriteArrayList<Thread>()
     private val serverSockets = CopyOnWriteArrayList<ServerSocket>()
@@ -208,9 +199,11 @@ class ProxyServerRuntime(
         port: Int,
         handler: (Socket) -> Unit,
     ) {
-        val socket = ServerSocket(port, LISTENER_BACKLOG, InetAddress.getByName(bindHost)).apply {
-            reuseAddress = true
-        }
+        val socket =
+            ServerSocket().apply {
+                reuseAddress = true
+                bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
+            }
         serverSockets.add(socket)
         debug("Listening on $name://$bindHost:$port")
         val thread = Thread(
@@ -331,7 +324,7 @@ class ProxyServerRuntime(
                     upstream = it.upstream
                 }?.keepClientOpen ?: false
                 if (!keepClientOpen) return
-                client.soTimeout = 0
+                client.soTimeout = CLIENT_SO_TIMEOUT_MS
             }
         } catch (e: HttpProxyRequestException) {
             warn(
@@ -885,15 +878,22 @@ class ProxyServerRuntime(
         client: Socket,
         requestedHost: String,
         requestedPort: Int,
-    ): java.net.InetSocketAddress? {
+    ): InetSocketAddress? {
         if (requestedPort == 0) return null
-        if (requestedHost == "0.0.0.0" || requestedHost == "::" || requestedHost == "0:0:0:0:0:0:0:0") {
-            return java.net.InetSocketAddress(client.inetAddress, requestedPort)
-        }
         if (requestedHost.isMalformedIpv4LiteralCandidate()) {
             throw IOException("Invalid UDP client endpoint host: $requestedHost")
         }
-        return java.net.InetSocketAddress(InetAddress.getByName(requestedHost), requestedPort)
+        val clientAddress = client.inetAddress
+        if (requestedHost != "0.0.0.0" &&
+            requestedHost != "::" &&
+            requestedHost != "0:0:0:0:0:0:0:0"
+        ) {
+            val parsedHost = requestedHost.toIpLiteralOrNull()
+            if (parsedHost != null && parsedHost != clientAddress.hostAddress) {
+                warn("proxy udp associate endpoint mismatch requested=$requestedHost client=${clientAddress.hostAddress}")
+            }
+        }
+        return InetSocketAddress(clientAddress, requestedPort)
     }
 
     private fun debug(message: String) = log(Log.DEBUG, message)
@@ -1004,32 +1004,32 @@ class ProxyServerRuntime(
         warn(fields.joinToString(" "))
     }
 
-    private fun shouldSuppressUpstreamHttpError(reason: ProxyFailureReason): Boolean {
+    private fun shouldSuppressUpstreamHttpError(reason: ProxyTransportFailureReason): Boolean {
         if (!config.suppressUpstreamHttpErrors) return false
         return when (reason) {
-            ProxyFailureReason.upstreamConnectFailed,
-            ProxyFailureReason.upstreamTimeout,
-            ProxyFailureReason.dnsFailed,
-            ProxyFailureReason.networkUnreachable,
+            ProxyTransportFailureReason.upstreamConnectFailed,
+            ProxyTransportFailureReason.upstreamTimeout,
+            ProxyTransportFailureReason.dnsFailed,
+            ProxyTransportFailureReason.networkUnreachable,
             -> true
-            ProxyFailureReason.localServiceUnavailable,
-            ProxyFailureReason.protocolError,
-            ProxyFailureReason.clientAborted,
+            ProxyTransportFailureReason.localServiceUnavailable,
+            ProxyTransportFailureReason.protocolError,
+            ProxyTransportFailureReason.clientAborted,
             -> false
         }
     }
 
     private fun httpTransportFailureFor(failure: ProxyEndpointFailure): HttpFailureResponse {
         return when (failure.reason) {
-            ProxyFailureReason.upstreamTimeout ->
+            ProxyTransportFailureReason.upstreamTimeout ->
                 HttpFailureResponse(504, "Gateway Timeout", failure.message)
-            ProxyFailureReason.localServiceUnavailable ->
+            ProxyTransportFailureReason.localServiceUnavailable ->
                 HttpFailureResponse(503, "Service Unavailable", failure.message)
-            ProxyFailureReason.dnsFailed,
-            ProxyFailureReason.networkUnreachable,
-            ProxyFailureReason.upstreamConnectFailed,
-            ProxyFailureReason.protocolError,
-            ProxyFailureReason.clientAborted,
+            ProxyTransportFailureReason.dnsFailed,
+            ProxyTransportFailureReason.networkUnreachable,
+            ProxyTransportFailureReason.upstreamConnectFailed,
+            ProxyTransportFailureReason.protocolError,
+            ProxyTransportFailureReason.clientAborted,
             ->
                 HttpFailureResponse(502, "Bad Gateway", failure.message)
         }
@@ -1037,13 +1037,13 @@ class ProxyServerRuntime(
 
     private fun socksReplyForTransportFailure(failure: IOException): Int {
         return when (categorizeTransportFailure(failure).reason) {
-            ProxyFailureReason.upstreamTimeout -> SOCKS_REPLY_TTL_EXPIRED
-            ProxyFailureReason.dnsFailed -> SOCKS_REPLY_HOST_UNREACHABLE
-            ProxyFailureReason.networkUnreachable -> SOCKS_REPLY_NETWORK_UNREACHABLE
-            ProxyFailureReason.localServiceUnavailable,
-            ProxyFailureReason.upstreamConnectFailed,
-            ProxyFailureReason.protocolError,
-            ProxyFailureReason.clientAborted,
+            ProxyTransportFailureReason.upstreamTimeout -> SOCKS_REPLY_TTL_EXPIRED
+            ProxyTransportFailureReason.dnsFailed -> SOCKS_REPLY_HOST_UNREACHABLE
+            ProxyTransportFailureReason.networkUnreachable -> SOCKS_REPLY_NETWORK_UNREACHABLE
+            ProxyTransportFailureReason.localServiceUnavailable,
+            ProxyTransportFailureReason.upstreamConnectFailed,
+            ProxyTransportFailureReason.protocolError,
+            ProxyTransportFailureReason.clientAborted,
             ->
                 SOCKS_REPLY_GENERAL_FAILURE
         }
@@ -1052,16 +1052,7 @@ class ProxyServerRuntime(
     private fun categorizeTransportFailure(failure: IOException): ProxyEndpointFailure {
         if (failure is ProxyTransportException) {
             return ProxyEndpointFailure(
-                reason =
-                    when (failure.failureReason) {
-                        ProxyTransportFailureReason.localServiceUnavailable -> ProxyFailureReason.localServiceUnavailable
-                        ProxyTransportFailureReason.upstreamConnectFailed -> ProxyFailureReason.upstreamConnectFailed
-                        ProxyTransportFailureReason.upstreamTimeout -> ProxyFailureReason.upstreamTimeout
-                        ProxyTransportFailureReason.dnsFailed -> ProxyFailureReason.dnsFailed
-                        ProxyTransportFailureReason.networkUnreachable -> ProxyFailureReason.networkUnreachable
-                        ProxyTransportFailureReason.protocolError -> ProxyFailureReason.protocolError
-                        ProxyTransportFailureReason.clientAborted -> ProxyFailureReason.clientAborted
-                    },
+                reason = failure.failureReason,
                 message = failure.message ?: DEFAULT_TRANSPORT_FAILURE,
             )
         }
@@ -1069,20 +1060,20 @@ class ProxyServerRuntime(
         val normalized = message.lowercase()
         val reason =
             when {
-                normalized.contains("timed out") -> ProxyFailureReason.upstreamTimeout
+                normalized.contains("timed out") -> ProxyTransportFailureReason.upstreamTimeout
                 normalized.contains("bridge is not active") ||
                     normalized.contains("forwarding is not attached") ||
                     normalized.contains("tunnel forwarding is not attached") ->
-                    ProxyFailureReason.localServiceUnavailable
+                    ProxyTransportFailureReason.localServiceUnavailable
                 normalized.contains("dns") || normalized.contains("resolve") ->
-                    ProxyFailureReason.dnsFailed
+                    ProxyTransportFailureReason.dnsFailed
                 normalized.contains("network is unreachable") ->
-                    ProxyFailureReason.networkUnreachable
+                    ProxyTransportFailureReason.networkUnreachable
                 normalized.contains("failed to connect") ||
                     normalized.contains("connect failed") ||
                     normalized.contains("refused") ->
-                    ProxyFailureReason.upstreamConnectFailed
-                else -> ProxyFailureReason.protocolError
+                    ProxyTransportFailureReason.upstreamConnectFailed
+                else -> ProxyTransportFailureReason.protocolError
             }
         return ProxyEndpointFailure(reason = reason, message = message)
     }
@@ -1745,12 +1736,21 @@ class ProxyServerRuntime(
         try {
             session.awaitConnected(upstreamConnectTimeoutMs.coerceAtLeast(1L))
             val listener = ServerSocket(0, 1, InetAddress.getByName(LOOPBACK_HOST))
+            var clientSocket: Socket? = null
+            var accepted: Socket? = null
             try {
-                val clientSocket = Socket(LOOPBACK_HOST, listener.localPort)
-                val accepted = listener.accept()
-                listener.close()
+                listener.soTimeout =
+                    upstreamConnectTimeoutMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                clientSocket = Socket(LOOPBACK_HOST, listener.localPort)
+                accepted = listener.accept()
+                if (accepted.remoteSocketAddress != clientSocket.localSocketAddress) {
+                    throw IOException("Unexpected loopback peer on internal transport bridge")
+                }
+                closeQuietly(listener)
+                val bridgeSocket = accepted
+                val externalSocket = clientSocket
                 submitClientWorker {
-                    accepted.use { socket ->
+                    bridgeSocket.use { socket ->
                         session.use {
                             it.pumpBidirectional(
                                 ProxyClientConnection(
@@ -1764,23 +1764,22 @@ class ProxyServerRuntime(
                 }
                 return ConnectedProxySocket(
                     descriptor = session.descriptor,
-                    socket = clientSocket,
+                    socket = externalSocket,
                     onClose = {
-                        closeQuietly(clientSocket)
+                        closeQuietly(externalSocket)
                         session.close()
                     },
                 )
-            } catch (e: IOException) {
-                try {
-                    listener.close()
-                } catch (_: IOException) {
-                }
-                session.close()
-                throw e
+            } catch (t: Throwable) {
+                accepted?.let(::closeQuietly)
+                clientSocket?.let(::closeQuietly)
+                closeQuietly(listener)
+                throw t
             }
-        } catch (e: IOException) {
+        } catch (t: Throwable) {
             session.close()
-            throw e
+            if (t is IOException) throw t
+            throw IOException("Failed to open internal transport bridge", t)
         }
     }
 
@@ -2019,7 +2018,7 @@ private data class HttpErrorLogContext(
 )
 
 private data class ProxyEndpointFailure(
-    val reason: ProxyServerRuntime.ProxyFailureReason,
+    val reason: ProxyTransportFailureReason,
     val message: String,
 )
 

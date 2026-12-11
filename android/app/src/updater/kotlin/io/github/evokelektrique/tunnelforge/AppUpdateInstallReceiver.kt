@@ -24,12 +24,20 @@ class AppUpdateInstallReceiver : BroadcastReceiver() {
         val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {
-                val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java) ?: return
+                val confirm = IntentCompat.getParcelableExtra(intent, Intent.EXTRA_INTENT, Intent::class.java)
+                if (confirm == null) {
+                    AppUpdateInstaller.clearPendingUpdateInstall(context)
+                    return
+                }
+                if (!AppForegroundTracker.isForeground()) {
+                    AppUpdateInstaller.postPendingInstallNotification(context, confirm)
+                    return
+                }
                 try {
                     context.startActivity(confirm.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 } catch (e: Exception) {
-                    AppUpdateInstaller.clearPendingUpdateInstall(context)
-                    AppLog.w(TAG, "update confirm launch failed: ${e.message}")
+                    AppUpdateInstaller.postPendingInstallNotification(context, confirm)
+                    AppLog.w(TAG, "update confirm launch failed, posted notification: ${e.message}")
                 }
             }
             PackageInstaller.STATUS_SUCCESS -> {

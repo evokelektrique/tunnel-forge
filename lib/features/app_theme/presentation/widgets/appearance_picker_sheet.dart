@@ -1,6 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 /// Returns the icon representing [mode].
@@ -106,12 +106,18 @@ class _AppearancePickerSheet extends StatelessWidget {
                           icon: themeModeIcon(_modes[i]),
                           title: themeModeLabel(t, _modes[i]),
                           selected: selectedMode == _modes[i],
+                          shape: m3GroupItemShape(
+                            i,
+                            _modes.length,
+                            side: m3GroupBorderSide(context),
+                          ),
                           onTap: () {
                             onSelected(_modes[i]);
                             Navigator.of(context).pop();
                           },
                         ),
-                        if (i < _modes.length - 1) const SizedBox(height: 10),
+                        if (i < _modes.length - 1)
+                          const SizedBox(height: kM3GroupGap),
                       ],
                     ],
                   ),
@@ -131,80 +137,70 @@ class _AppearanceChoiceTile extends StatelessWidget {
     required this.icon,
     required this.title,
     required this.selected,
+    required this.shape,
     required this.onTap,
   });
 
   final IconData icon;
   final String title;
   final bool selected;
+  final ShapeBorder shape;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final colorScheme = Theme.of(context).colorScheme;
     final textTheme = Theme.of(context).textTheme;
-    final semanticColors =
-        Theme.of(context).extension<AppSemanticColors>() ??
-        AppSemanticColors.fallback(Theme.of(context).brightness);
-    final borderColor = selected
-        ? semanticColors.connected
-        : colorScheme.outlineVariant.withValues(alpha: 0.72);
     final backgroundColor = selected
-        ? semanticColors.connected.withValues(alpha: 0.10)
-        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.42);
+        ? colorScheme.primaryContainer
+        : colorScheme.surfaceContainer;
+    final foregroundColor = selected
+        ? colorScheme.onPrimaryContainer
+        : colorScheme.onSurface;
     final titleStyle = textTheme.titleMedium?.copyWith(
-      fontWeight: FontWeight.w800,
+      color: foregroundColor,
+      fontWeight: selected ? FontWeight.w700 : FontWeight.w600,
     );
-    final foregroundColor = titleStyle?.color ?? colorScheme.onSurface;
-    final disableAnimations = MediaQuery.disableAnimationsOf(context);
 
     return Semantics(
       button: true,
       selected: selected,
       inMutuallyExclusiveGroup: true,
       child: Material(
-        color: Colors.transparent,
+        color: backgroundColor,
+        surfaceTintColor: Colors.transparent,
+        shape: shape,
+        clipBehavior: Clip.antiAlias,
         child: InkWell(
           onTap: onTap,
-          borderRadius: BorderRadius.circular(18),
-          child: AnimatedContainer(
-            duration: disableAnimations
-                ? Duration.zero
-                : const Duration(milliseconds: 180),
-            constraints: const BoxConstraints(minHeight: 48),
-            width: double.infinity,
-            alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
-            decoration: BoxDecoration(
-              color: backgroundColor,
-              borderRadius: BorderRadius.circular(18),
-              border: Border.all(color: borderColor, width: selected ? 2 : 1),
-            ),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              mainAxisAlignment: MainAxisAlignment.center,
-              children: [
-                Icon(icon, size: 20, color: foregroundColor),
-                const SizedBox(width: 8),
-                Flexible(
-                  child: Text(
-                    title,
-                    maxLines: 2,
-                    softWrap: true,
-                    overflow: TextOverflow.ellipsis,
-                    textAlign: TextAlign.center,
-                    style: titleStyle,
+          customBorder: shape,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 54),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 18, vertical: 14),
+              child: Row(
+                children: [
+                  Icon(icon, size: 20, color: foregroundColor),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      title,
+                      maxLines: 2,
+                      softWrap: true,
+                      overflow: TextOverflow.ellipsis,
+                      style: titleStyle,
+                    ),
                   ),
-                ),
-                if (selected) ...[
-                  const SizedBox(width: 8),
-                  Icon(
-                    Icons.check_rounded,
-                    size: 20,
-                    color: semanticColors.connected,
-                  ),
+                  if (selected) ...[
+                    const SizedBox(width: 12),
+                    Icon(
+                      Icons.check_rounded,
+                      size: 20,
+                      color: colorScheme.onPrimaryContainer,
+                    ),
+                  ],
                 ],
-              ],
+              ),
             ),
           ),
         ),

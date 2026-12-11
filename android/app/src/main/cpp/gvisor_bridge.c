@@ -3,6 +3,8 @@
 #include <android/log.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -22,7 +24,7 @@ typedef void (*tf_gvisor_tcp_close_fn)(int session_id);
 typedef int (*tf_gvisor_stats_fn)(int *out, int count);
 typedef int (*tf_gvisor_open_diagnostics_fn)(int open_id, char *out, int count);
 
-static struct {
+typedef struct {
   void *handle;
   tf_gvisor_start_fn start;
   tf_gvisor_stop_fn stop;
@@ -35,10 +37,14 @@ static struct {
   tf_gvisor_tcp_close_fn tcp_close;
   tf_gvisor_stats_fn stats;
   tf_gvisor_open_diagnostics_fn open_diagnostics;
-} g_gvisor;
+} gvisor_api_t;
 
-static int load_symbol(void **target, const char *name) {
-  *target = dlsym(g_gvisor.handle, name);
+static gvisor_api_t g_gvisor;
+static pthread_mutex_t g_gvisor_load_mu = PTHREAD_MUTEX_INITIALIZER;
+static atomic_int g_gvisor_ready = 0;
+
+static int load_symbol(void *handle, void **target, const char *name) {
+  *target = dlsym(handle, name);
   if (*target == NULL) {
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "missing symbol %s: %s", name, dlerror());
     errno = ENOSYS;
@@ -48,30 +54,41 @@ static int load_symbol(void **target, const char *name) {
 }
 
 static int ensure_loaded(void) {
-  if (g_gvisor.handle != NULL)
+  if (atomic_load_explicit(&g_gvisor_ready, memory_order_acquire) != 0)
     return 0;
-  g_gvisor.handle = dlopen("libtunnel_gvisor.so", RTLD_NOW | RTLD_LOCAL);
-  if (g_gvisor.handle == NULL) {
+  pthread_mutex_lock(&g_gvisor_load_mu);
+  if (atomic_load_explicit(&g_gvisor_ready, memory_order_relaxed) != 0) {
+    pthread_mutex_unlock(&g_gvisor_load_mu);
+    return 0;
+  }
+  gvisor_api_t local;
+  memset(&local, 0, sizeof(local));
+  local.handle = dlopen("libtunnel_gvisor.so", RTLD_NOW | RTLD_LOCAL);
+  if (local.handle == NULL) {
     __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, "dlopen libtunnel_gvisor.so failed: %s", dlerror());
+    pthread_mutex_unlock(&g_gvisor_load_mu);
     errno = ENOSYS;
     return -1;
   }
-  if (load_symbol((void **)&g_gvisor.start, "tf_gvisor_start") != 0 ||
-      load_symbol((void **)&g_gvisor.stop, "tf_gvisor_stop") != 0 ||
-      load_symbol((void **)&g_gvisor.inject_inbound, "tf_gvisor_inject_inbound") != 0 ||
-      load_symbol((void **)&g_gvisor.read_outbound, "tf_gvisor_read_outbound") != 0 ||
-      load_symbol((void **)&g_gvisor.tcp_open_cancelable, "tf_gvisor_tcp_open_cancelable") != 0 ||
-      load_symbol((void **)&g_gvisor.tcp_cancel_open, "tf_gvisor_tcp_cancel_open") != 0 ||
-      load_symbol((void **)&g_gvisor.tcp_read, "tf_gvisor_tcp_read") != 0 ||
-      load_symbol((void **)&g_gvisor.tcp_write, "tf_gvisor_tcp_write") != 0 ||
-      load_symbol((void **)&g_gvisor.tcp_close, "tf_gvisor_tcp_close") != 0 ||
-      load_symbol((void **)&g_gvisor.stats, "tf_gvisor_stats") != 0 ||
-      load_symbol((void **)&g_gvisor.open_diagnostics, "tf_gvisor_open_diagnostics") != 0) {
-    dlclose(g_gvisor.handle);
-    memset(&g_gvisor, 0, sizeof(g_gvisor));
+  if (load_symbol(local.handle, (void **)&local.start, "tf_gvisor_start") != 0 ||
+      load_symbol(local.handle, (void **)&local.stop, "tf_gvisor_stop") != 0 ||
+      load_symbol(local.handle, (void **)&local.inject_inbound, "tf_gvisor_inject_inbound") != 0 ||
+      load_symbol(local.handle, (void **)&local.read_outbound, "tf_gvisor_read_outbound") != 0 ||
+      load_symbol(local.handle, (void **)&local.tcp_open_cancelable, "tf_gvisor_tcp_open_cancelable") != 0 ||
+      load_symbol(local.handle, (void **)&local.tcp_cancel_open, "tf_gvisor_tcp_cancel_open") != 0 ||
+      load_symbol(local.handle, (void **)&local.tcp_read, "tf_gvisor_tcp_read") != 0 ||
+      load_symbol(local.handle, (void **)&local.tcp_write, "tf_gvisor_tcp_write") != 0 ||
+      load_symbol(local.handle, (void **)&local.tcp_close, "tf_gvisor_tcp_close") != 0 ||
+      load_symbol(local.handle, (void **)&local.stats, "tf_gvisor_stats") != 0 ||
+      load_symbol(local.handle, (void **)&local.open_diagnostics, "tf_gvisor_open_diagnostics") != 0) {
+    dlclose(local.handle);
+    pthread_mutex_unlock(&g_gvisor_load_mu);
     errno = ENOSYS;
     return -1;
   }
+  g_gvisor = local;
+  atomic_store_explicit(&g_gvisor_ready, 1, memory_order_release);
+  pthread_mutex_unlock(&g_gvisor_load_mu);
   return 0;
 }
 

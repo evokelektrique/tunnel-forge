@@ -1,7 +1,5 @@
 package io.github.evokelektrique.tunnelforge
 
-import java.net.Inet4Address
-import java.net.Inet6Address
 import java.net.InetAddress
 
 data class ParsedIpv4Packet(
@@ -231,11 +229,20 @@ object IpPacketParser {
 }
 
 internal fun String.toIpv4LiteralOrNull(): String? {
-    val parts = trim().split('.')
+    val trimmed = trim()
+    if (trimmed.isEmpty() || trimmed.contains(':')) return null
+    val parts = trimmed.split('.')
     if (parts.size != 4) return null
-    val parsed = parts.map { it.toIntOrNull() }
-    if (parsed.any { it == null || it !in 0..255 }) return null
-    return "${parsed[0]}.${parsed[1]}.${parsed[2]}.${parsed[3]}"
+    val octets = IntArray(4)
+    for (i in 0..3) {
+        val part = parts[i]
+        if (part.isEmpty() || part.length > 3 || !part.all { it in '0'..'9' }) return null
+        if (part.length > 1 && part[0] == '0') return null
+        val octet = part.toIntOrNull() ?: return null
+        if (octet !in 0..255) return null
+        octets[i] = octet
+    }
+    return "${octets[0]}.${octets[1]}.${octets[2]}.${octets[3]}"
 }
 
 internal fun ByteArray.toRfc5952Ipv6Literal(): String {
@@ -287,15 +294,103 @@ internal fun String.toIpv6BytesOrNull(): ByteArray? {
             trimmed
         }
     if (!unwrapped.contains(':')) return null
-    if (unwrapped.any { it.isWhitespace() || it == '/' || it == '?' || it == '#' || it == '%' }) return null
-    val parsed =
-        try {
-            InetAddress.getByName(unwrapped)
-        } catch (_: Exception) {
-            null
+    if (unwrapped.any { it !in '0'..'9' && it !in 'a'..'f' && it !in 'A'..'F' && it != ':' && it != '.' }) {
+        return null
+    }
+    val doubleColonIdx = unwrapped.indexOf("::")
+    val leftStr: String
+    val rightStr: String?
+    if (doubleColonIdx >= 0) {
+        if (unwrapped.indexOf("::", doubleColonIdx + 2) >= 0) return null
+        leftStr = unwrapped.substring(0, doubleColonIdx)
+        rightStr = unwrapped.substring(doubleColonIdx + 2)
+    } else {
+        leftStr = unwrapped
+        rightStr = null
+    }
+
+    val leftHextets = mutableListOf<Int>()
+    if (!parseIpv6Side(leftStr, allowIpv4Tail = rightStr == null, outHextets = leftHextets)) return null
+
+    val allHextets = IntArray(8)
+    if (rightStr == null) {
+        if (leftHextets.size != 8) return null
+        for (i in 0 until 8) allHextets[i] = leftHextets[i]
+    } else {
+        val rightHextets = mutableListOf<Int>()
+        if (!parseIpv6Side(rightStr, allowIpv4Tail = true, outHextets = rightHextets)) return null
+        val totalExplicit = leftHextets.size + rightHextets.size
+        if (totalExplicit >= 8) return null
+        var idx = 0
+        for (h in leftHextets) allHextets[idx++] = h
+        idx += 8 - totalExplicit
+        for (h in rightHextets) allHextets[idx++] = h
+    }
+
+    return ByteArray(16).also { out ->
+        for (i in 0 until 8) {
+            out[i * 2] = ((allHextets[i] ushr 8) and 0xff).toByte()
+            out[i * 2 + 1] = (allHextets[i] and 0xff).toByte()
         }
-    return (parsed as? Inet6Address)?.address
+    }
 }
+
+private fun parseIpv6Side(
+    side: String,
+    allowIpv4Tail: Boolean,
+    outHextets: MutableList<Int>,
+): Boolean {
+    if (side.isEmpty()) return true
+    val tokens = side.split(':')
+    for ((idx, tok) in tokens.withIndex()) {
+        if (tok.isEmpty()) return false
+        if (tok.contains('.')) {
+            if (!allowIpv4Tail || idx != tokens.lastIndex) return false
+            val ipv4 = tok.toIpv4LiteralOrNull() ?: return false
+            val octets = ipv4.split('.').map { it.toInt() }
+            outHextets.add((octets[0] shl 8) or octets[1])
+            outHextets.add((octets[2] shl 8) or octets[3])
+        } else {
+            if (tok.length !in 1..4 || !tok.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                return false
+            }
+            outHextets.add(tok.toInt(16))
+        }
+    }
+    return true
+}
+
+internal fun isUsableDnsIpv4(ip: String): Boolean {
+    val canonical = ip.toIpv4LiteralOrNull() ?: return false
+    val parts = canonical.split('.')
+    val a = parts[0].toInt()
+    val b = parts[1].toInt()
+    return !(a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224)
+}
+
+internal fun isUsableDnsIpv6(ip: String): Boolean {
+    val bytes = ip.toIpv6BytesOrNull() ?: return false
+    var top80Zero = true
+    for (i in 0 until 10) {
+        if (bytes[i] != 0.toByte()) {
+            top80Zero = false
+            break
+        }
+    }
+    if (top80Zero &&
+        ((bytes[10] == 0.toByte() && bytes[11] == 0.toByte()) ||
+            (bytes[10] == 0xff.toByte() && bytes[11] == 0xff.toByte()))
+    ) {
+        return false
+    }
+    val b0 = bytes[0].toInt() and 0xff
+    val b1 = bytes[1].toInt() and 0xff
+    if (b0 == 0xfe && (b1 and 0xc0) == 0x80) return false
+    if (b0 == 0xff) return false
+    return true
+}
+
+internal fun String.isUsableDnsIpLiteral(): Boolean = isUsableDnsIpv4(this) || isUsableDnsIpv6(this)
 
 internal fun String.toIpv6LiteralOrNull(): String? {
     val bytes = toIpv6BytesOrNull() ?: return null
@@ -305,10 +400,10 @@ internal fun String.toIpv6LiteralOrNull(): String? {
 internal fun String.toIpAddressOrNull(): InetAddress? {
     toIpv4LiteralOrNull()?.let { v4 ->
         val octets = v4.split('.').map { it.toInt().toByte() }.toByteArray()
-        return InetAddress.getByAddress(octets) as Inet4Address
+        return InetAddress.getByAddress(octets)
     }
     toIpv6BytesOrNull()?.let { bytes ->
-        return InetAddress.getByAddress(bytes) as Inet6Address
+        return InetAddress.getByAddress(bytes)
     }
     return null
 }

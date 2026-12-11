@@ -5,53 +5,62 @@ import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:get_it/get_it.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
-import 'package:tunnel_forge/core/network/connectivity_checker.dart';
-import 'package:tunnel_forge/core/network/ip_checker.dart';
+import 'package:tunnel_forge/core/network/dual_stack_http_probe.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
-import 'package:tunnel_forge/l10n/app_localizations.dart';
+import 'package:tunnel_forge/core/platform/app_update_bridge.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
+import 'package:tunnel_forge/features/app_theme/presentation/bloc/app_theme_bloc.dart';
+import 'package:tunnel_forge/features/app_update/data/app_update_service.dart';
+import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
+import 'package:tunnel_forge/features/home/presentation/pages/home_page.dart';
+import 'package:tunnel_forge/features/onboarding/presentation/bloc/onboarding_bloc.dart';
+import 'package:tunnel_forge/features/onboarding/presentation/pages/onboarding_page.dart';
+import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_transfer_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_http_client.dart';
-import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/home/domain/log_redaction.dart';
-import 'package:tunnel_forge/features/app_theme/presentation/bloc/app_theme_bloc.dart';
-import 'package:tunnel_forge/features/home/presentation/pages/home_page.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
-import 'package:tunnel_forge/features/onboarding/presentation/bloc/onboarding_bloc.dart';
-import 'package:tunnel_forge/features/onboarding/presentation/pages/onboarding_page.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'di/injection.dart';
 
 class TunnelForgeApp extends StatefulWidget {
   const TunnelForgeApp({
     super.key,
+    this.logStore,
     this.profileStore,
-    this.connectivityChecker,
-    this.ipChecker,
+    this.settingsStore,
+    this.subscriptionStore,
+    this.appInfoBridge,
+    this.appUpdateBridge,
+    this.appUpdateService,
+    this.networkProbe,
     this.vpnClient,
+    this.certificateParser,
     this.profileTransferBridge,
     this.subscriptionBridge,
     this.subscriptionHttpClient,
-    this.appVersionRepository,
-    this.appUpdateRepository,
-    this.onboardingRepository,
     this.skipOnboardingDisclosure,
   });
 
+  final DiagnosticsLogStore? logStore;
   final ProfileStore? profileStore;
-  final ConnectivityChecker? connectivityChecker;
-  final IpChecker? ipChecker;
+  final AppSettingsStore? settingsStore;
+  final SubscriptionStore? subscriptionStore;
+  final AppInfoBridge? appInfoBridge;
+  final AppUpdateBridge? appUpdateBridge;
+  final AppUpdateService? appUpdateService;
+  final NetworkProbe? networkProbe;
   final VpnClient? vpnClient;
+  final CertificateParser? certificateParser;
   final ProfileTransferBridge? profileTransferBridge;
   final SubscriptionBridge? subscriptionBridge;
   final SubscriptionHttpClient? subscriptionHttpClient;
-  final AppVersionRepository? appVersionRepository;
-  final AppUpdateRepository? appUpdateRepository;
-  final OnboardingRepository? onboardingRepository;
   final bool? skipOnboardingDisclosure;
 
   @override
@@ -62,16 +71,32 @@ class _TunnelForgeAppState extends State<TunnelForgeApp>
     with WidgetsBindingObserver {
   late final GetIt _locator;
   late final AppLanguageController _languageController;
-  final AppInfoBridge _appInfoBridge = AppInfoBridge();
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _locator = createAppLocator(
+      logStore: widget.logStore,
+      profileStore: widget.profileStore,
+      settingsStore: widget.settingsStore,
+      subscriptionStore: widget.subscriptionStore,
+      appInfoBridge: widget.appInfoBridge,
+      appUpdateBridge: widget.appUpdateBridge,
+      appUpdateService: widget.appUpdateService,
+      networkProbe: widget.networkProbe,
+      vpnClient: widget.vpnClient,
+      certificateParser: widget.certificateParser,
+      profileTransferBridge: widget.profileTransferBridge,
+      subscriptionBridge: widget.subscriptionBridge,
+      subscriptionHttpClient: widget.subscriptionHttpClient,
+      skipOnboardingDisclosure: widget.skipOnboardingDisclosure,
+    );
     _languageController = AppLanguageController(
       onLocaleLoaded: (loaded) {
+        if (!mounted) return;
         unawaited(
-          _appInfoBridge.setAppLocale(
+          _locator<AppInfoBridge>().setAppLocale(
             loaded == null ? null : AppLanguageController.localeTag(loaded),
           ),
         );
@@ -83,30 +108,17 @@ class _TunnelForgeAppState extends State<TunnelForgeApp>
         final nextTag = next == null
             ? 'system'
             : AppLanguageController.localeTag(next);
-        _locator<LogsRepository>().logDart(
+        _locator<DiagnosticsLogStore>().logDart(
           LogLevel.debug,
           'language',
           'Language changed previous=$prevTag to=$nextTag',
         );
         unawaited(
-          _appInfoBridge.setAppLocale(
+          _locator<AppInfoBridge>().setAppLocale(
             next == null ? null : AppLanguageController.localeTag(next),
           ),
         );
       },
-    );
-    _locator = createAppLocator(
-      profileStore: widget.profileStore,
-      connectivityChecker: widget.connectivityChecker,
-      ipChecker: widget.ipChecker,
-      vpnClient: widget.vpnClient,
-      profileTransferBridge: widget.profileTransferBridge,
-      subscriptionBridge: widget.subscriptionBridge,
-      subscriptionHttpClient: widget.subscriptionHttpClient,
-      appVersionRepository: widget.appVersionRepository,
-      appUpdateRepository: widget.appUpdateRepository,
-      onboardingRepository: widget.onboardingRepository,
-      skipOnboardingDisclosure: widget.skipOnboardingDisclosure,
     );
   }
 
@@ -257,10 +269,14 @@ void _appendGlobalError(String tag, Object error, StackTrace? stack) {
 
 void installGlobalErrorHooks() {
   FlutterError.onError = (FlutterErrorDetails details) {
-    FlutterError.presentError(details);
-    debugPrint('FlutterError: ${details.exceptionAsString()}');
+    if (!kReleaseMode) {
+      FlutterError.presentError(details);
+    }
+    debugPrint(
+      'FlutterError: ${redactLogMessage(details.exceptionAsString())}',
+    );
     if (details.stack != null) {
-      debugPrintStack(stackTrace: details.stack);
+      debugPrint(redactLogMessage('${details.stack}'));
     }
     _appendGlobalError(
       'FlutterError',
@@ -270,8 +286,8 @@ void installGlobalErrorHooks() {
   };
 
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
-    debugPrint('PlatformDispatcher.onError: $error');
-    debugPrintStack(stackTrace: stack);
+    debugPrint('PlatformDispatcher.onError: ${redactLogMessage('$error')}');
+    debugPrint(redactLogMessage('$stack'));
     _appendGlobalError('PlatformDispatcher', error, stack);
     return true;
   };

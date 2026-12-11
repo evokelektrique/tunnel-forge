@@ -1,4 +1,4 @@
-# Shared by .github/workflows/codeql.yml and tool/codeql_local.ps1.
+# Used by .github/workflows/codeql.yml.
 # CodeQL cannot read .gitignore; keep this list in sync with the generated/cache dirs there.
 name: tunnelforge-codeql
 paths-ignore:
@@ -24,7 +24,6 @@ paths-ignore:
   - '.vscode/**'
   - '.agents/**'
   - '.codegraph/**'
-  - '.codeql/**'
   - 'ios/**'
   - 'linux/**'
   - 'macos/**'

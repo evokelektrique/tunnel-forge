@@ -93,6 +93,7 @@ class QuickSettingsConfigStoreTest {
                 proxyHttpPort = 8888,
                 proxySocksPort = 1888,
                 proxyAllowLan = true,
+                allowDirectLan = true,
                 protocol = VpnContract.PROTOCOL_PPTP,
                 pppAuth = VpnContract.PPP_AUTH_MSCHAPV2,
                 mppe = VpnContract.MPPE_ON,
@@ -142,6 +143,7 @@ class QuickSettingsConfigStoreTest {
         assertEquals(VpnContract.PROTOCOL_L2TP, loaded!!.protocol)
         assertEquals(VpnContract.PPP_AUTH_AUTO, loaded.pppAuth)
         assertEquals(VpnContract.MPPE_AUTO, loaded.mppe)
+        assertFalse(loaded.allowDirectLan)
     }
 
     @Test

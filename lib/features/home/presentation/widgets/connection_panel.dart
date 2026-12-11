@@ -1,11 +1,15 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:tunnel_forge/features/home/presentation/bloc/ip_check_bloc.dart';
+import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
-import 'package:tunnel_forge/app/theme/app_theme.dart';
 
 enum _ConnectionVisualState {
   idle,
@@ -15,10 +19,95 @@ enum _ConnectionVisualState {
   disconnecting,
 }
 
-enum ConnectivityBadgeState { idle, checking, success, failure }
+class ConnectionProfileView {
+  const ConnectionProfileView({
+    required this.loading,
+    required this.summaryTitle,
+    required this.summarySubtitle,
+    this.protocol,
+    required this.canStartConnection,
+  });
+
+  final bool loading;
+  final String summaryTitle;
+  final String summarySubtitle;
+  final TunnelProtocol? protocol;
+  final bool canStartConnection;
+}
+
+class ConnectionTunnelView {
+  const ConnectionTunnelView({
+    this.connectionMode = ConnectionMode.vpnTunnel,
+    required this.busy,
+    required this.tunnelUp,
+    required this.awaitingTunnel,
+    required this.stopRequested,
+    this.recoveryPhase = TunnelRecoveryPhase.none,
+    required this.statusLabel,
+  });
+
+  final ConnectionMode connectionMode;
+  final bool busy;
+  final bool tunnelUp;
+  final bool awaitingTunnel;
+  final bool stopRequested;
+  final TunnelRecoveryPhase recoveryPhase;
+  final String statusLabel;
+}
+
+class ConnectionProbesView {
+  const ConnectionProbesView({
+    this.connectivityEnabled = true,
+    this.connectivityBadgeState = ProbeBadgeState.idle,
+    this.connectivityBadgeLabel = '',
+    this.connectivityRunId = 0,
+    this.ipCheckEnabled = false,
+    this.ipBadgeState = ProbeBadgeState.idle,
+    this.ipv4Address,
+    this.ipv6Address,
+    this.ipv4Probed = false,
+    this.ipv6Probed = false,
+    this.ipRunId = 0,
+  });
+
+  final bool connectivityEnabled;
+  final ProbeBadgeState connectivityBadgeState;
+  final String connectivityBadgeLabel;
+  final int connectivityRunId;
+  final bool ipCheckEnabled;
+  final ProbeBadgeState ipBadgeState;
+  final String? ipv4Address;
+  final String? ipv6Address;
+  final bool ipv4Probed;
+  final bool ipv6Probed;
+  final int ipRunId;
+}
+
+class ConnectionPanelActions {
+  const ConnectionPanelActions({
+    required this.onOpenProfilePicker,
+    required this.onPrimary,
+    required this.onUnavailablePrimaryTap,
+    required this.onConnectivityTap,
+    this.onIpCheckTap,
+    this.onCopyIp,
+  });
+
+  final FutureOr<void> Function() onOpenProfilePicker;
+  final VoidCallback onPrimary;
+  final VoidCallback onUnavailablePrimaryTap;
+  final VoidCallback onConnectivityTap;
+  final VoidCallback? onIpCheckTap;
+  final ValueChanged<String>? onCopyIp;
+}
 
 const _kConnectionAnimationDuration = Duration(milliseconds: 520);
 const _kConnectionAnimationCurve = Curves.easeInOutCubic;
+const _kConnectRingSize = 172.0;
+const _kPanelTopPadding = 12.0;
+const _kPanelBottomPadding = 16.0;
+const _kMinPickerToButtonGap = 20.0;
+const _kCardResizeAnimationDuration = Duration(milliseconds: 240);
 
 class _ProfilePickerTile extends StatefulWidget {
   const _ProfilePickerTile({
@@ -68,12 +157,17 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
         button: true,
         enabled: widget.enabled,
         child: Material(
-          color: colorScheme.surfaceContainerHighest.withValues(alpha: 0.45),
-          borderRadius: BorderRadius.circular(12),
+          color: colorScheme.surfaceContainer,
+          surfaceTintColor: Colors.transparent,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(24),
+            side: m3GroupBorderSide(context),
+          ),
+          clipBehavior: Clip.antiAlias,
           child: InkWell(
             key: const Key('profile_picker_tile'),
             onTap: widget.enabled ? _handleTap : null,
-            borderRadius: BorderRadius.circular(12),
+            borderRadius: BorderRadius.circular(24),
             child: ConstrainedBox(
               constraints: const BoxConstraints(minHeight: 48),
               child: Padding(
@@ -84,10 +178,19 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
                 child: Row(
                   children: [
                     ExcludeSemantics(
-                      child: Icon(
-                        Icons.folder_outlined,
-                        color: colorScheme.onSurfaceVariant,
-                        size: 26,
+                      child: Container(
+                        width: 40,
+                        height: 40,
+                        decoration: BoxDecoration(
+                          color: colorScheme.surfaceContainerHigh,
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        alignment: Alignment.center,
+                        child: Icon(
+                          Icons.dns_rounded,
+                          color: colorScheme.onSurfaceVariant,
+                          size: 22,
+                        ),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -121,18 +224,18 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
                                     'active_profile_protocol_badge',
                                   ),
                                   padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 2,
+                                    horizontal: 8,
+                                    vertical: 3,
                                   ),
-                                  decoration: BoxDecoration(
-                                    color: colorScheme.secondaryContainer,
-                                    borderRadius: BorderRadius.circular(6),
+                                  decoration: ShapeDecoration(
+                                    color: colorScheme.surfaceContainerHighest,
+                                    shape: const StadiumBorder(),
                                   ),
                                   child: Text(
                                     widget.protocol!.shortLabel,
                                     style: textTheme.labelSmall?.copyWith(
-                                      color: colorScheme.onSecondaryContainer,
-                                      fontWeight: FontWeight.w600,
+                                      color: colorScheme.onSurfaceVariant,
+                                      fontWeight: FontWeight.w700,
                                     ),
                                   ),
                                 ),
@@ -150,21 +253,32 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
                         ],
                       ),
                     ),
+                    const SizedBox(width: 8),
                     ExcludeSemantics(
-                      child: AnimatedSwitcher(
-                        duration: disableAnimations
-                            ? Duration.zero
-                            : const Duration(milliseconds: 160),
-                        switchInCurve: Curves.easeOutCubic,
-                        switchOutCurve: Curves.easeInCubic,
-                        child: Icon(
-                          _open
-                              ? Icons.keyboard_arrow_up
-                              : Icons.keyboard_arrow_down,
-                          key: ValueKey<bool>(_open),
-                          color: widget.enabled
-                              ? colorScheme.onSurfaceVariant
-                              : colorScheme.outline,
+                      child: Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: colorScheme.surfaceContainerHigh,
+                          shape: BoxShape.circle,
+                        ),
+                        alignment: Alignment.center,
+                        child: AnimatedSwitcher(
+                          duration: disableAnimations
+                              ? Duration.zero
+                              : const Duration(milliseconds: 160),
+                          switchInCurve: Curves.easeOutCubic,
+                          switchOutCurve: Curves.easeInCubic,
+                          child: Icon(
+                            _open
+                                ? Icons.keyboard_arrow_up
+                                : Icons.keyboard_arrow_down,
+                            key: ValueKey<bool>(_open),
+                            size: 20,
+                            color: widget.enabled
+                                ? colorScheme.onSurfaceVariant
+                                : colorScheme.outline,
+                          ),
                         ),
                       ),
                     ),
@@ -180,79 +294,180 @@ class _ProfilePickerTileState extends State<_ProfilePickerTile> {
 }
 
 /// VPN tab: active profile summary and the large connect / disconnect control.
-class ConnectionPanel extends StatelessWidget {
+class ConnectionPanel extends StatefulWidget {
   const ConnectionPanel({
     super.key,
-    required this.profilesLoading,
-    required this.profileSummaryTitle,
-    required this.profileSummarySubtitle,
-    this.activeProfileProtocol,
-    required this.onOpenProfilePicker,
-    this.connectionMode = ConnectionMode.vpnTunnel,
-    required this.busy,
-    required this.tunnelUp,
-    required this.awaitingTunnel,
-    required this.stopRequested,
-    required this.canStartConnection,
-    required this.connectButtonLabel,
-    required this.onPrimary,
-    required this.onUnavailablePrimaryTap,
-    required this.connectivityBadgeState,
-    required this.connectivityBadgeLabel,
-    this.connectivityCheckEnabled = true,
-    this.connectivityCheckRunId = 0,
-    required this.onConnectivityTap,
-    this.ipCheckEnabled = false,
-    this.ipCheckBadgeState = IpCheckBadgeState.idle,
-    this.ipv4Address,
-    this.ipv6Address,
-    this.ipv4Probed = false,
-    this.ipv6Probed = false,
-    this.ipCheckRunId = 0,
-    this.onIpCheckTap,
-    this.onCopyIp,
+    required this.profile,
+    required this.tunnel,
+    this.probes = const ConnectionProbesView(),
+    required this.actions,
     required this.colorScheme,
     required this.textTheme,
   });
 
-  final bool profilesLoading;
-  final String profileSummaryTitle;
-  final String profileSummarySubtitle;
-  final TunnelProtocol? activeProfileProtocol;
-  final FutureOr<void> Function() onOpenProfilePicker;
-  final ConnectionMode connectionMode;
-  final bool busy;
-  final bool tunnelUp;
-  final bool awaitingTunnel;
-  final bool stopRequested;
-  final bool canStartConnection;
-  final String connectButtonLabel;
-  final VoidCallback onPrimary;
-  final VoidCallback onUnavailablePrimaryTap;
-  final ConnectivityBadgeState connectivityBadgeState;
-  final String connectivityBadgeLabel;
-  final bool connectivityCheckEnabled;
-  final int connectivityCheckRunId;
-  final VoidCallback onConnectivityTap;
-  final bool ipCheckEnabled;
-  final IpCheckBadgeState ipCheckBadgeState;
-  final String? ipv4Address;
-  final String? ipv6Address;
-  final bool ipv4Probed;
-  final bool ipv6Probed;
-  final int ipCheckRunId;
-  final VoidCallback? onIpCheckTap;
-  final ValueChanged<String>? onCopyIp;
+  final ConnectionProfileView profile;
+  final ConnectionTunnelView tunnel;
+  final ConnectionProbesView probes;
+  final ConnectionPanelActions actions;
   final ColorScheme colorScheme;
   final TextTheme textTheme;
 
   @override
+  State<ConnectionPanel> createState() => _ConnectionPanelState();
+}
+
+class _ConnectionPanelState extends State<ConnectionPanel>
+    with TickerProviderStateMixin {
+  late final AnimationController _cardController;
+  late final CurvedAnimation _cardAnimation;
+  late final AnimationController _pulseController;
+  Widget? _cachedNetworkCard;
+  bool _disableAnimations = false;
+
+  bool get _showConnectivity =>
+      widget.probes.connectivityEnabled &&
+      widget.tunnel.tunnelUp &&
+      !widget.tunnel.busy &&
+      !widget.tunnel.stopRequested;
+
+  bool get _showIpCheck =>
+      widget.probes.ipCheckEnabled &&
+      widget.tunnel.tunnelUp &&
+      !widget.tunnel.busy &&
+      !widget.tunnel.stopRequested;
+
+  bool get _showNetworkCard => _showConnectivity || _showIpCheck;
+
+  @override
+  void initState() {
+    super.initState();
+    _cardController = AnimationController(
+      vsync: this,
+      duration: _kConnectionAnimationDuration,
+      value: _showNetworkCard ? 1.0 : 0.0,
+    );
+    _cardAnimation = CurvedAnimation(
+      parent: _cardController,
+      curve: _kConnectionAnimationCurve,
+      reverseCurve: _kConnectionAnimationCurve,
+    );
+    _cardController.addStatusListener((status) {
+      if (status == AnimationStatus.dismissed &&
+          !_showNetworkCard &&
+          _cachedNetworkCard != null &&
+          mounted) {
+        setState(() => _cachedNetworkCard = null);
+      }
+    });
+    _pulseController = AnimationController(
+      vsync: this,
+      duration: const Duration(milliseconds: 1400),
+    );
+  }
+
+  void _syncPulse(bool shouldPulse) {
+    if (shouldPulse && !_disableAnimations) {
+      if (!_pulseController.isAnimating) {
+        unawaited(_pulseController.repeat(reverse: true));
+      }
+    } else if (_pulseController.isAnimating || _pulseController.value != 0.0) {
+      _pulseController
+        ..stop()
+        ..value = 0.0;
+    }
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    if (disableAnimations != _disableAnimations) {
+      _disableAnimations = disableAnimations;
+      if (_disableAnimations) {
+        _cardController.value = _showNetworkCard ? 1.0 : 0.0;
+        if (!_showNetworkCard) {
+          _cachedNetworkCard = null;
+        }
+      }
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant ConnectionPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final showCard = _showNetworkCard;
+    if (_disableAnimations) {
+      _cardController.value = showCard ? 1.0 : 0.0;
+      if (!showCard) {
+        _cachedNetworkCard = null;
+      }
+      return;
+    }
+    if (showCard) {
+      if (_cardController.status != AnimationStatus.forward &&
+          _cardController.value < 1.0) {
+        unawaited(_cardController.forward());
+      }
+    } else if (_cardController.status != AnimationStatus.reverse &&
+        _cardController.value > 0.0) {
+      unawaited(_cardController.reverse());
+    }
+  }
+
+  @override
+  void dispose() {
+    _pulseController.dispose();
+    _cardAnimation.dispose();
+    _cardController.dispose();
+    super.dispose();
+  }
+
+  Widget _buildNetworkCheckCard({
+    required AppLocalizations t,
+    required AppSemanticColors semanticColors,
+  }) {
+    final probes = widget.probes;
+    return _NetworkCheckCard(
+      showConnectivity: _showConnectivity,
+      connectivityBadgeState: probes.connectivityBadgeState,
+      connectivityBadgeLabel: probes.connectivityBadgeLabel,
+      connectivityCheckRunId: probes.connectivityRunId,
+      onConnectivityTap: widget.actions.onConnectivityTap,
+      showIpCheck: _showIpCheck,
+      ipCheckBadgeState: probes.ipBadgeState,
+      ipv4Address: probes.ipv4Address,
+      ipv6Address: probes.ipv6Address,
+      ipv4Probed: probes.ipv4Probed,
+      ipv6Probed: probes.ipv6Probed,
+      ipCheckRunId: probes.ipRunId,
+      onIpCheckTap: widget.actions.onIpCheckTap,
+      onCopyIp: widget.actions.onCopyIp,
+      colorScheme: widget.colorScheme,
+      semanticColors: semanticColors,
+      textTheme: widget.textTheme,
+      l10n: t,
+    );
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final pickerEnabled = !profilesLoading;
-    final profileMissing = !canStartConnection && !tunnelUp;
-    final waitingToConnect = awaitingTunnel && !tunnelUp;
-    final locked = busy || stopRequested;
-    final showProgress = busy || waitingToConnect || stopRequested;
+    final profile = widget.profile;
+    final tunnel = widget.tunnel;
+    final actions = widget.actions;
+    final pickerEnabled = !profile.loading;
+    final profileMissing =
+        !profile.canStartConnection &&
+        !tunnel.tunnelUp &&
+        !tunnel.awaitingTunnel;
+    final waitingToConnect = tunnel.awaitingTunnel && !tunnel.tunnelUp;
+    final waitingForNetwork =
+        waitingToConnect &&
+        !tunnel.stopRequested &&
+        !tunnel.busy &&
+        tunnel.recoveryPhase == TunnelRecoveryPhase.waitingForNetwork;
+    final locked = tunnel.busy || tunnel.stopRequested;
+    final showProgress =
+        tunnel.busy || waitingToConnect || tunnel.stopRequested;
     final theme = Theme.of(context);
     final t = AppL10n.of(context);
     final disableAnimations = MediaQuery.disableAnimationsOf(context);
@@ -262,13 +477,13 @@ class ConnectionPanel extends StatelessWidget {
     final semanticColors =
         theme.extension<AppSemanticColors>() ??
         AppSemanticColors.fallback(theme.brightness);
-    final visualState = stopRequested
+    final visualState = tunnel.stopRequested
         ? _ConnectionVisualState.disconnecting
-        : tunnelUp
-        ? (busy
+        : tunnel.tunnelUp
+        ? (tunnel.busy
               ? _ConnectionVisualState.disconnecting
               : _ConnectionVisualState.connected)
-        : (waitingToConnect || busy
+        : (waitingToConnect || tunnel.busy
               ? _ConnectionVisualState.connecting
               : (profileMissing
                     ? _ConnectionVisualState.unavailable
@@ -276,17 +491,126 @@ class ConnectionPanel extends StatelessWidget {
     final primaryActionLabel = switch (visualState) {
       _ConnectionVisualState.unavailable => t.selectProfile,
       _ConnectionVisualState.idle =>
-        connectionMode == ConnectionMode.proxyOnly
+        tunnel.connectionMode == ConnectionMode.proxyOnly
             ? t.startLocalProxy
             : t.connectVpn,
       _ConnectionVisualState.connected =>
-        connectionMode == ConnectionMode.proxyOnly
+        tunnel.connectionMode == ConnectionMode.proxyOnly
             ? t.stopLocalProxy
             : t.disconnectVpn,
       _ConnectionVisualState.connecting =>
-        locked ? connectButtonLabel : t.cancelConnection,
-      _ConnectionVisualState.disconnecting => connectButtonLabel,
+        locked ? tunnel.statusLabel : t.cancelConnection,
+      _ConnectionVisualState.disconnecting => tunnel.statusLabel,
     };
+
+    final buttonBg = switch (visualState) {
+      _ConnectionVisualState.idle => semanticColors.connectIdle,
+      _ConnectionVisualState.unavailable =>
+        widget.colorScheme.surfaceContainerHighest,
+      _ConnectionVisualState.connecting =>
+        widget.colorScheme.surfaceContainerHighest,
+      _ConnectionVisualState.connected => semanticColors.connected,
+      _ConnectionVisualState.disconnecting => semanticColors.disconnect,
+    };
+    final buttonFg = switch (visualState) {
+      _ConnectionVisualState.idle => semanticColors.onConnectIdle,
+      _ConnectionVisualState.unavailable => widget.colorScheme.onSurfaceVariant,
+      _ConnectionVisualState.connecting => widget.colorScheme.onSurfaceVariant,
+      _ConnectionVisualState.connected => semanticColors.onConnected,
+      _ConnectionVisualState.disconnecting => semanticColors.onDisconnect,
+    };
+    final statusColor = switch (visualState) {
+      _ConnectionVisualState.idle => widget.colorScheme.onSurfaceVariant,
+      _ConnectionVisualState.unavailable => widget.colorScheme.onSurfaceVariant,
+      _ConnectionVisualState.connecting => semanticColors.connecting,
+      _ConnectionVisualState.connected => semanticColors.connected,
+      _ConnectionVisualState.disconnecting => semanticColors.disconnect,
+    };
+    final ringColor = switch (visualState) {
+      _ConnectionVisualState.idle => widget.colorScheme.outline.withValues(
+        alpha: 0.28,
+      ),
+      _ConnectionVisualState.unavailable =>
+        widget.colorScheme.outline.withValues(alpha: 0.28),
+      _ConnectionVisualState.connecting => semanticColors.connecting.withValues(
+        alpha: 0.30,
+      ),
+      _ConnectionVisualState.connected => semanticColors.connected.withValues(
+        alpha: 0.32,
+      ),
+      _ConnectionVisualState.disconnecting =>
+        semanticColors.disconnect.withValues(alpha: 0.32),
+    };
+    final ringFillColor = switch (visualState) {
+      _ConnectionVisualState.idle => widget.colorScheme.surfaceContainerHigh,
+      _ConnectionVisualState.unavailable =>
+        widget.colorScheme.surfaceContainerHigh,
+      _ConnectionVisualState.connecting => semanticColors.connecting.withValues(
+        alpha: theme.brightness == Brightness.light ? 0.12 : 0.16,
+      ),
+      _ConnectionVisualState.connected => semanticColors.connected.withValues(
+        alpha: theme.brightness == Brightness.light ? 0.14 : 0.18,
+      ),
+      _ConnectionVisualState.disconnecting =>
+        semanticColors.disconnect.withValues(
+          alpha: theme.brightness == Brightness.light ? 0.14 : 0.18,
+        ),
+    };
+    final targetInnerRadius = switch (visualState) {
+      _ConnectionVisualState.idle || _ConnectionVisualState.unavailable => 38.0,
+      _ConnectionVisualState.connecting => 50.0,
+      _ConnectionVisualState.connected ||
+      _ConnectionVisualState.disconnecting => 68.0,
+    };
+    final highContrast = MediaQuery.highContrastOf(context);
+    _syncPulse(visualState == _ConnectionVisualState.connecting);
+    final badgeAlpha = theme.brightness == Brightness.light ? 0.12 : 0.16;
+    final statusBadgeBackground = switch (visualState) {
+      _ConnectionVisualState.idle => widget.colorScheme.surfaceContainerHighest,
+      _ConnectionVisualState.unavailable =>
+        widget.colorScheme.surfaceContainerHighest,
+      _ConnectionVisualState.connecting => semanticColors.connecting.withValues(
+        alpha: badgeAlpha,
+      ),
+      _ConnectionVisualState.connected => semanticColors.connected.withValues(
+        alpha: badgeAlpha,
+      ),
+      _ConnectionVisualState.disconnecting =>
+        semanticColors.disconnect.withValues(alpha: badgeAlpha),
+    };
+    final spinnerColor = switch (visualState) {
+      _ConnectionVisualState.unavailable => buttonFg,
+      _ConnectionVisualState.connecting => semanticColors.connecting,
+      _ConnectionVisualState.disconnecting => semanticColors.onDisconnect,
+      _ConnectionVisualState.idle => buttonFg,
+      _ConnectionVisualState.connected => semanticColors.onConnected,
+    };
+
+    final pickerTile = _ProfilePickerTile(
+      enabled: pickerEnabled,
+      title: profile.summaryTitle,
+      subtitle: profile.summarySubtitle,
+      protocol: profile.protocol,
+      activeProfileLabel: t.activeProfile,
+      onTap: actions.onOpenProfilePicker,
+      colorScheme: widget.colorScheme,
+      textTheme: widget.textTheme,
+    );
+
+    Widget? cardWidget = _showNetworkCard
+        ? (_cachedNetworkCard = _buildNetworkCheckCard(
+            t: t,
+            semanticColors: semanticColors,
+          ))
+        : _cachedNetworkCard;
+    if (!disableAnimations && cardWidget != null) {
+      cardWidget = AnimatedSize(
+        duration: _kCardResizeAnimationDuration,
+        curve: Curves.easeOutCubic,
+        alignment: Alignment.topCenter,
+        child: cardWidget,
+      );
+    }
 
     return LayoutBuilder(
       builder: (context, constraints) {
@@ -294,379 +618,523 @@ class ConnectionPanel extends StatelessWidget {
             constraints.hasBoundedHeight && constraints.maxHeight.isFinite
             ? constraints.maxHeight
             : 0.0;
-        final centerGap = (availableHeight * 0.16).clamp(30.0, 110.0);
-        final minHeight = (availableHeight - 28).clamp(0.0, double.infinity);
         return SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-          child: ConstrainedBox(
-            constraints: BoxConstraints(minHeight: minHeight),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                _ProfilePickerTile(
-                  enabled: pickerEnabled,
-                  title: profileSummaryTitle,
-                  subtitle: profileSummarySubtitle,
-                  protocol: activeProfileProtocol,
-                  activeProfileLabel: t.activeProfile,
-                  onTap: onOpenProfilePicker,
-                  colorScheme: colorScheme,
-                  textTheme: textTheme,
-                ),
-                SizedBox(height: centerGap),
-                Builder(
-                  builder: (context) {
-                    final buttonBg = switch (visualState) {
-                      _ConnectionVisualState.idle => semanticColors.connectIdle,
-                      _ConnectionVisualState.unavailable =>
-                        colorScheme.surfaceContainerHighest,
-                      _ConnectionVisualState.connecting =>
-                        colorScheme.surfaceContainerHighest,
-                      _ConnectionVisualState.connected =>
-                        semanticColors.connected,
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.disconnect,
-                    };
-                    final buttonFg = switch (visualState) {
-                      _ConnectionVisualState.idle =>
-                        semanticColors.onConnectIdle,
-                      _ConnectionVisualState.unavailable =>
-                        colorScheme.onSurfaceVariant,
-                      _ConnectionVisualState.connecting =>
-                        colorScheme.onSurfaceVariant,
-                      _ConnectionVisualState.connected =>
-                        semanticColors.onConnected,
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.onDisconnect,
-                    };
-                    final statusColor = switch (visualState) {
-                      _ConnectionVisualState.idle =>
-                        colorScheme.onSurfaceVariant,
-                      _ConnectionVisualState.unavailable =>
-                        colorScheme.onSurfaceVariant,
-                      _ConnectionVisualState.connecting =>
-                        semanticColors.connecting,
-                      _ConnectionVisualState.connected =>
-                        semanticColors.connected,
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.disconnect,
-                    };
-                    final ringColor = switch (visualState) {
-                      _ConnectionVisualState.idle =>
-                        colorScheme.outline.withValues(alpha: 0.28),
-                      _ConnectionVisualState.unavailable =>
-                        colorScheme.outline.withValues(alpha: 0.28),
-                      _ConnectionVisualState.connecting =>
-                        semanticColors.connecting.withValues(alpha: 0.30),
-                      _ConnectionVisualState.connected =>
-                        semanticColors.connected.withValues(alpha: 0.32),
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.disconnect.withValues(alpha: 0.32),
-                    };
-                    final badgeAlpha = theme.brightness == Brightness.light
-                        ? 0.12
-                        : 0.16;
-                    final statusBadgeBackground = switch (visualState) {
-                      _ConnectionVisualState.idle =>
-                        colorScheme.surfaceContainerHighest,
-                      _ConnectionVisualState.unavailable =>
-                        colorScheme.surfaceContainerHighest,
-                      _ConnectionVisualState.connecting =>
-                        semanticColors.connecting.withValues(alpha: badgeAlpha),
-                      _ConnectionVisualState.connected =>
-                        semanticColors.connected.withValues(alpha: badgeAlpha),
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.disconnect.withValues(alpha: badgeAlpha),
-                    };
-                    final spinnerColor = switch (visualState) {
-                      _ConnectionVisualState.unavailable => buttonFg,
-                      _ConnectionVisualState.connecting =>
-                        semanticColors.connecting,
-                      _ConnectionVisualState.disconnecting =>
-                        semanticColors.onDisconnect,
-                      _ConnectionVisualState.idle => buttonFg,
-                      _ConnectionVisualState.connected =>
-                        semanticColors.onConnected,
-                    };
-                    final showConnectivity =
-                        connectivityCheckEnabled &&
-                        tunnelUp &&
-                        !busy &&
-                        !stopRequested;
-                    final showIpCheck =
-                        ipCheckEnabled && tunnelUp && !busy && !stopRequested;
+          padding: const EdgeInsets.fromLTRB(
+            16,
+            _kPanelTopPadding,
+            16,
+            _kPanelBottomPadding,
+          ),
+          child: AnimatedBuilder(
+            animation: _cardAnimation,
+            child: pickerTile,
+            builder: (context, pickerChild) {
+              final progress = disableAnimations
+                  ? (_showNetworkCard ? 1.0 : 0.0)
+                  : _cardAnimation.value.clamp(0.0, 1.0);
+              final renderCard =
+                  cardWidget != null &&
+                  (_showNetworkCard || (!disableAnimations && progress > 0.0));
 
-                    return Column(
-                      children: [
-                        Center(
-                          child: AnimatedContainer(
-                            key: const Key('vpn_action_ring'),
-                            duration: animDuration,
-                            curve: _kConnectionAnimationCurve,
-                            width: 172,
-                            height: 172,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              border: Border.all(color: ringColor, width: 1.5),
-                            ),
-                            alignment: Alignment.center,
-                            child: Stack(
-                              alignment: Alignment.center,
-                              children: [
-                                TweenAnimationBuilder<Color?>(
-                                  tween: ColorTween(end: buttonFg),
-                                  duration: animDuration,
-                                  curve: _kConnectionAnimationCurve,
-                                  builder: (context, animatedFg, child) {
-                                    final effectiveFg = animatedFg ?? buttonFg;
-                                    final Widget primaryButton = FilledButton(
-                                      key: const Key('vpn_connect'),
-                                      onPressed: locked || profileMissing
-                                          ? null
-                                          : onPrimary,
-                                      style: ButtonStyle(
-                                        fixedSize: const WidgetStatePropertyAll(
-                                          Size.square(136),
-                                        ),
-                                        shape: const WidgetStatePropertyAll(
-                                          CircleBorder(),
-                                        ),
-                                        elevation: const WidgetStatePropertyAll(
-                                          0,
-                                        ),
-                                        backgroundColor:
-                                            WidgetStateProperty.resolveWith(
-                                              (_) => Colors.transparent,
-                                            ),
-                                        foregroundColor:
-                                            WidgetStateProperty.resolveWith(
-                                              (_) => effectiveFg,
-                                            ),
-                                        overlayColor: WidgetStatePropertyAll(
-                                          effectiveFg.withValues(alpha: 0.10),
-                                        ),
-                                        shadowColor:
-                                            const WidgetStatePropertyAll(
-                                              Colors.transparent,
-                                            ),
-                                        surfaceTintColor:
-                                            const WidgetStatePropertyAll(
-                                              Colors.transparent,
-                                            ),
-                                      ),
-                                      child: AnimatedSwitcher(
-                                        duration: animDuration,
-                                        switchInCurve:
-                                            _kConnectionAnimationCurve,
-                                        switchOutCurve: Curves.easeInCubic,
-                                        transitionBuilder: (child, animation) {
-                                          if (disableAnimations) return child;
-                                          final curved = CurvedAnimation(
-                                            parent: animation,
-                                            curve: _kConnectionAnimationCurve,
-                                          );
-                                          return FadeTransition(
-                                            opacity: curved,
-                                            child: ScaleTransition(
-                                              scale: Tween<double>(
-                                                begin: 0.88,
-                                                end: 1,
-                                              ).animate(curved),
-                                              child: child,
-                                            ),
-                                          );
-                                        },
-                                        child: showProgress
-                                            ? SizedBox(
-                                                key: const ValueKey(
-                                                  'vpn_progress',
-                                                ),
-                                                width: 32,
-                                                height: 32,
-                                                child:
-                                                    CircularProgressIndicator(
-                                                      strokeWidth: 2.6,
-                                                      color: spinnerColor,
-                                                    ),
-                                              )
-                                            : Icon(
-                                                Icons.power_settings_new,
-                                                key: const ValueKey(
-                                                  'vpn_power_icon',
-                                                ),
-                                                size: 44,
-                                                color: effectiveFg,
-                                              ),
-                                      ),
-                                    );
-                                    return Stack(
-                                      alignment: Alignment.center,
-                                      children: [
-                                        AnimatedContainer(
-                                          key: const Key('vpn_connect_fill'),
-                                          duration: animDuration,
-                                          curve: _kConnectionAnimationCurve,
-                                          width: 136,
-                                          height: 136,
-                                          decoration: BoxDecoration(
-                                            color: buttonBg,
-                                            shape: BoxShape.circle,
-                                          ),
-                                        ),
-                                        if (profileMissing)
-                                          ExcludeSemantics(child: primaryButton)
-                                        else
-                                          Semantics(
-                                            button: true,
-                                            enabled: !locked,
-                                            label: primaryActionLabel,
-                                            value: connectButtonLabel,
-                                            excludeSemantics: true,
-                                            child: primaryButton,
-                                          ),
-                                      ],
-                                    );
-                                  },
-                                ),
-                                if (profileMissing)
-                                  SizedBox(
-                                    width: 136,
-                                    height: 136,
-                                    child: Semantics(
-                                      button: true,
-                                      label: primaryActionLabel,
-                                      value: connectButtonLabel,
-                                      excludeSemantics: true,
-                                      child: Material(
-                                        color: Colors.transparent,
-                                        shape: const CircleBorder(),
-                                        child: InkWell(
-                                          key: const Key(
-                                            'vpn_connect_disabled_tap_target',
-                                          ),
-                                          customBorder: const CircleBorder(),
-                                          onTap: onUnavailablePrimaryTap,
-                                        ),
-                                      ),
+              Widget? cardSlot;
+              if (renderCard) {
+                cardSlot = Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [const SizedBox(height: 12), cardWidget],
+                );
+                if (!_showNetworkCard) {
+                  cardSlot = IgnorePointer(
+                    child: ExcludeSemantics(child: cardSlot),
+                  );
+                }
+                if (!disableAnimations) {
+                  cardSlot = ClipRect(
+                    child: Align(
+                      alignment: Alignment.topCenter,
+                      heightFactor: progress,
+                      child: FadeTransition(
+                        opacity: _cardAnimation,
+                        child: cardSlot,
+                      ),
+                    ),
+                  );
+                }
+              }
+
+              final heroSection = Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Center(
+                    child: TweenAnimationBuilder<double>(
+                      tween: Tween<double>(end: targetInnerRadius),
+                      duration: animDuration,
+                      curve: _kConnectionAnimationCurve,
+                      builder: (context, innerRadius, _) {
+                        final outerRadius = innerRadius + 18.0;
+                        final innerShape = RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(innerRadius),
+                        );
+                        return AnimatedBuilder(
+                          animation: _pulseController,
+                          builder: (context, child) {
+                            final pulseAlpha =
+                                visualState ==
+                                        _ConnectionVisualState.connecting &&
+                                    !disableAnimations
+                                ? (0.08 + 0.10 * _pulseController.value)
+                                : 0.0;
+                            final effectiveRingFill = pulseAlpha > 0
+                                ? Color.alphaBlend(
+                                    semanticColors.connecting.withValues(
+                                      alpha: pulseAlpha,
                                     ),
-                                  ),
-                              ],
-                            ),
-                          ),
-                        ),
-                        const SizedBox(height: 14),
-                        TweenAnimationBuilder<Color?>(
-                          key: const Key('vpn_status_badge'),
-                          tween: ColorTween(end: statusBadgeBackground),
-                          duration: animDuration,
-                          curve: _kConnectionAnimationCurve,
-                          builder: (context, animatedBadgeBackground, child) {
-                            final effectiveBadgeBackground =
-                                animatedBadgeBackground ??
-                                statusBadgeBackground;
-                            return TweenAnimationBuilder<Color?>(
-                              tween: ColorTween(end: statusColor),
+                                    ringFillColor,
+                                  )
+                                : ringFillColor;
+                            return AnimatedContainer(
+                              key: const Key('vpn_action_ring'),
                               duration: animDuration,
                               curve: _kConnectionAnimationCurve,
-                              builder: (context, animatedStatusColor, child) {
-                                final effectiveStatusColor =
-                                    animatedStatusColor ?? statusColor;
-                                return Semantics(
-                                  liveRegion: true,
-                                  container: true,
-                                  child: Material(
-                                    color: effectiveBadgeBackground,
-                                    borderRadius: BorderRadius.circular(999),
-                                    child: Padding(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 12,
-                                        vertical: 6,
+                              width: _kConnectRingSize,
+                              height: _kConnectRingSize,
+                              decoration: BoxDecoration(
+                                color: effectiveRingFill,
+                                borderRadius: BorderRadius.circular(
+                                  outerRadius,
+                                ),
+                                border: Border.all(
+                                  color: ringColor,
+                                  width: highContrast ? 2.0 : 1.5,
+                                ),
+                              ),
+                              alignment: Alignment.center,
+                              child: child,
+                            );
+                          },
+                          child: Stack(
+                            alignment: Alignment.center,
+                            children: [
+                              TweenAnimationBuilder<Color?>(
+                                tween: ColorTween(end: buttonFg),
+                                duration: animDuration,
+                                curve: _kConnectionAnimationCurve,
+                                builder: (context, animatedFg, child) {
+                                  final effectiveFg = animatedFg ?? buttonFg;
+                                  final Widget primaryButton = FilledButton(
+                                    key: const Key('vpn_connect'),
+                                    onPressed: locked || profileMissing
+                                        ? null
+                                        : actions.onPrimary,
+                                    style: ButtonStyle(
+                                      fixedSize: const WidgetStatePropertyAll(
+                                        Size.square(136),
                                       ),
-                                      child: Wrap(
-                                        crossAxisAlignment:
-                                            WrapCrossAlignment.center,
-                                        alignment: WrapAlignment.center,
-                                        runAlignment: WrapAlignment.center,
-                                        spacing: 8,
-                                        runSpacing: 4,
-                                        children: [
-                                          ExcludeSemantics(
-                                            child: AnimatedContainer(
-                                              duration: animDuration,
-                                              curve: _kConnectionAnimationCurve,
-                                              width: 8,
-                                              height: 8,
-                                              decoration: BoxDecoration(
-                                                color: effectiveStatusColor,
-                                                shape: BoxShape.circle,
+                                      shape: WidgetStatePropertyAll(innerShape),
+                                      elevation: const WidgetStatePropertyAll(
+                                        0,
+                                      ),
+                                      backgroundColor:
+                                          WidgetStateProperty.resolveWith(
+                                            (_) => Colors.transparent,
+                                          ),
+                                      foregroundColor:
+                                          WidgetStateProperty.resolveWith(
+                                            (_) => effectiveFg,
+                                          ),
+                                      overlayColor: WidgetStatePropertyAll(
+                                        effectiveFg.withValues(alpha: 0.10),
+                                      ),
+                                      shadowColor: const WidgetStatePropertyAll(
+                                        Colors.transparent,
+                                      ),
+                                      surfaceTintColor:
+                                          const WidgetStatePropertyAll(
+                                            Colors.transparent,
+                                          ),
+                                    ),
+                                    child: AnimatedSwitcher(
+                                      duration: animDuration,
+                                      switchInCurve: _kConnectionAnimationCurve,
+                                      switchOutCurve: Curves.easeInCubic,
+                                      transitionBuilder: (child, animation) {
+                                        if (disableAnimations) return child;
+                                        final curved = CurvedAnimation(
+                                          parent: animation,
+                                          curve: _kConnectionAnimationCurve,
+                                        );
+                                        return FadeTransition(
+                                          opacity: curved,
+                                          child: ScaleTransition(
+                                            scale: Tween<double>(
+                                              begin: 0.88,
+                                              end: 1,
+                                            ).animate(curved),
+                                            child: child,
+                                          ),
+                                        );
+                                      },
+                                      child: waitingForNetwork
+                                          ? _WaitingDotsIndicator(
+                                              key: const ValueKey(
+                                                'vpn_waiting_dots',
                                               ),
+                                              color: spinnerColor,
+                                              animate: !disableAnimations,
+                                            )
+                                          : showProgress
+                                          ? SizedBox(
+                                              key: const ValueKey(
+                                                'vpn_progress',
+                                              ),
+                                              width: 32,
+                                              height: 32,
+                                              child: CircularProgressIndicator(
+                                                strokeWidth: 2.6,
+                                                color: spinnerColor,
+                                              ),
+                                            )
+                                          : Icon(
+                                              Icons.power_settings_new,
+                                              key: const ValueKey(
+                                                'vpn_power_icon',
+                                              ),
+                                              size: 44,
+                                              color: effectiveFg,
                                             ),
+                                    ),
+                                  );
+                                  return Stack(
+                                    alignment: Alignment.center,
+                                    children: [
+                                      AnimatedContainer(
+                                        key: const Key('vpn_connect_fill'),
+                                        duration: animDuration,
+                                        curve: _kConnectionAnimationCurve,
+                                        width: 136,
+                                        height: 136,
+                                        decoration: BoxDecoration(
+                                          color: buttonBg,
+                                          borderRadius: BorderRadius.circular(
+                                            innerRadius,
                                           ),
-                                          AnimatedDefaultTextStyle(
-                                            duration: animDuration,
-                                            curve: _kConnectionAnimationCurve,
-                                            style:
-                                                textTheme.labelMedium?.copyWith(
-                                                  color: effectiveStatusColor,
-                                                  fontWeight: FontWeight.w700,
-                                                ) ??
-                                                TextStyle(
-                                                  color: effectiveStatusColor,
-                                                  fontWeight: FontWeight.w700,
-                                                ),
-                                            child: Text(
-                                              connectButtonLabel,
-                                              key: const Key('vpn_status'),
-                                              style: textTheme.labelMedium
-                                                  ?.copyWith(
-                                                    color: effectiveStatusColor,
-                                                    fontWeight: FontWeight.w700,
-                                                  ),
-                                            ),
-                                          ),
-                                        ],
+                                        ),
+                                      ),
+                                      if (profileMissing)
+                                        ExcludeSemantics(child: primaryButton)
+                                      else
+                                        Semantics(
+                                          button: true,
+                                          enabled: !locked,
+                                          label: primaryActionLabel,
+                                          value: tunnel.statusLabel,
+                                          excludeSemantics: true,
+                                          child: primaryButton,
+                                        ),
+                                    ],
+                                  );
+                                },
+                              ),
+                              if (profileMissing)
+                                SizedBox(
+                                  width: 136,
+                                  height: 136,
+                                  child: Semantics(
+                                    button: true,
+                                    label: primaryActionLabel,
+                                    value: tunnel.statusLabel,
+                                    excludeSemantics: true,
+                                    child: Material(
+                                      color: Colors.transparent,
+                                      shape: innerShape,
+                                      clipBehavior: Clip.antiAlias,
+                                      child: InkWell(
+                                        key: const Key(
+                                          'vpn_connect_disabled_tap_target',
+                                        ),
+                                        customBorder: innerShape,
+                                        onTap: actions.onUnavailablePrimaryTap,
                                       ),
                                     ),
                                   ),
-                                );
-                              },
-                            );
-                          },
-                        ),
-                        if (showConnectivity || showIpCheck) ...[
-                          const SizedBox(height: 12),
-                          _NetworkCheckCard(
-                            showConnectivity: showConnectivity,
-                            connectivityBadgeState: connectivityBadgeState,
-                            connectivityBadgeLabel: connectivityBadgeLabel,
-                            connectivityCheckRunId: connectivityCheckRunId,
-                            onConnectivityTap: onConnectivityTap,
-                            showIpCheck: showIpCheck,
-                            ipCheckBadgeState: ipCheckBadgeState,
-                            ipv4Address: ipv4Address,
-                            ipv6Address: ipv6Address,
-                            ipv4Probed: ipv4Probed,
-                            ipv6Probed: ipv6Probed,
-                            ipCheckRunId: ipCheckRunId,
-                            onIpCheckTap: onIpCheckTap,
-                            onCopyIp: onCopyIp,
-                            colorScheme: colorScheme,
-                            semanticColors: semanticColors,
-                            textTheme: textTheme,
-                            l10n: t,
+                                ),
+                            ],
                           ),
-                        ],
-                      ],
-                    );
-                  },
-                ),
-                SizedBox(height: centerGap),
-              ],
-            ),
+                        );
+                      },
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  TweenAnimationBuilder<Color?>(
+                    key: const Key('vpn_status_badge'),
+                    tween: ColorTween(end: statusBadgeBackground),
+                    duration: animDuration,
+                    curve: _kConnectionAnimationCurve,
+                    builder: (context, animatedBadgeBackground, child) {
+                      final effectiveBadgeBackground =
+                          animatedBadgeBackground ?? statusBadgeBackground;
+                      return TweenAnimationBuilder<Color?>(
+                        tween: ColorTween(end: statusColor),
+                        duration: animDuration,
+                        curve: _kConnectionAnimationCurve,
+                        builder: (context, animatedStatusColor, child) {
+                          final effectiveStatusColor =
+                              animatedStatusColor ?? statusColor;
+                          return Semantics(
+                            liveRegion: true,
+                            container: true,
+                            child: Material(
+                              color: effectiveBadgeBackground,
+                              borderRadius: BorderRadius.circular(999),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                  vertical: 6,
+                                ),
+                                child: Wrap(
+                                  crossAxisAlignment: WrapCrossAlignment.center,
+                                  alignment: WrapAlignment.center,
+                                  runAlignment: WrapAlignment.center,
+                                  spacing: 8,
+                                  runSpacing: 4,
+                                  children: [
+                                    ExcludeSemantics(
+                                      child: AnimatedContainer(
+                                        duration: animDuration,
+                                        curve: _kConnectionAnimationCurve,
+                                        width: 8,
+                                        height: 8,
+                                        decoration: BoxDecoration(
+                                          color: effectiveStatusColor,
+                                          shape: BoxShape.circle,
+                                        ),
+                                      ),
+                                    ),
+                                    AnimatedDefaultTextStyle(
+                                      duration: animDuration,
+                                      curve: _kConnectionAnimationCurve,
+                                      style:
+                                          widget.textTheme.labelMedium
+                                              ?.copyWith(
+                                                color: effectiveStatusColor,
+                                                fontWeight: FontWeight.w700,
+                                              ) ??
+                                          TextStyle(
+                                            color: effectiveStatusColor,
+                                            fontWeight: FontWeight.w700,
+                                          ),
+                                      child: Text(
+                                        tunnel.statusLabel,
+                                        key: const Key('vpn_status'),
+                                        style: widget.textTheme.labelMedium
+                                            ?.copyWith(
+                                              color: effectiveStatusColor,
+                                              fontWeight: FontWeight.w700,
+                                            ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          );
+                        },
+                      );
+                    },
+                  ),
+                  ?cardSlot,
+                ],
+              );
+
+              return _ConnectionPanelLayout(
+                viewportHeight: availableHeight,
+                topPadding: _kPanelTopPadding,
+                bottomPadding: _kPanelBottomPadding,
+                minGap: _kMinPickerToButtonGap,
+                ringSize: _kConnectRingSize,
+                groupCenterProgress: progress,
+                children: [pickerChild!, heroSection],
+              );
+            },
           ),
         );
       },
     );
+  }
+}
+
+/// Positions the profile picker at the top and vertically centers either the
+/// connect ring (progress = 0) or the full hero group (progress = 1) inside
+/// the tab viewport, clamping to a minimum gap on short or scaled screens.
+class _ConnectionPanelLayout extends MultiChildRenderObjectWidget {
+  const _ConnectionPanelLayout({
+    required this.viewportHeight,
+    required this.topPadding,
+    required this.bottomPadding,
+    required this.minGap,
+    required this.ringSize,
+    required this.groupCenterProgress,
+    required super.children,
+  });
+
+  final double viewportHeight;
+  final double topPadding;
+  final double bottomPadding;
+  final double minGap;
+  final double ringSize;
+  final double groupCenterProgress;
+
+  @override
+  RenderObject createRenderObject(BuildContext context) {
+    return _RenderConnectionPanelLayout(
+      viewportHeight: viewportHeight,
+      topPadding: topPadding,
+      bottomPadding: bottomPadding,
+      minGap: minGap,
+      ringSize: ringSize,
+      groupCenterProgress: groupCenterProgress,
+    );
+  }
+
+  @override
+  void updateRenderObject(
+    BuildContext context,
+    covariant _RenderConnectionPanelLayout renderObject,
+  ) {
+    renderObject
+      ..viewportHeight = viewportHeight
+      ..topPadding = topPadding
+      ..bottomPadding = bottomPadding
+      ..minGap = minGap
+      ..ringSize = ringSize
+      ..groupCenterProgress = groupCenterProgress;
+  }
+}
+
+class _ConnectionPanelParentData extends ContainerBoxParentData<RenderBox> {}
+
+class _RenderConnectionPanelLayout extends RenderBox
+    with
+        ContainerRenderObjectMixin<RenderBox, _ConnectionPanelParentData>,
+        RenderBoxContainerDefaultsMixin<RenderBox, _ConnectionPanelParentData> {
+  _RenderConnectionPanelLayout({
+    required double viewportHeight,
+    required double topPadding,
+    required double bottomPadding,
+    required double minGap,
+    required double ringSize,
+    required double groupCenterProgress,
+  }) : _viewportHeight = viewportHeight,
+       _topPadding = topPadding,
+       _bottomPadding = bottomPadding,
+       _minGap = minGap,
+       _ringSize = ringSize,
+       _groupCenterProgress = groupCenterProgress;
+
+  double _viewportHeight;
+  set viewportHeight(double value) {
+    if (_viewportHeight == value) return;
+    _viewportHeight = value;
+    markNeedsLayout();
+  }
+
+  double _topPadding;
+  set topPadding(double value) {
+    if (_topPadding == value) return;
+    _topPadding = value;
+    markNeedsLayout();
+  }
+
+  double _bottomPadding;
+  set bottomPadding(double value) {
+    if (_bottomPadding == value) return;
+    _bottomPadding = value;
+    markNeedsLayout();
+  }
+
+  double _minGap;
+  set minGap(double value) {
+    if (_minGap == value) return;
+    _minGap = value;
+    markNeedsLayout();
+  }
+
+  double _ringSize;
+  set ringSize(double value) {
+    if (_ringSize == value) return;
+    _ringSize = value;
+    markNeedsLayout();
+  }
+
+  double _groupCenterProgress;
+  set groupCenterProgress(double value) {
+    if (_groupCenterProgress == value) return;
+    _groupCenterProgress = value;
+    markNeedsLayout();
+  }
+
+  @override
+  void setupParentData(RenderBox child) {
+    if (child.parentData is! _ConnectionPanelParentData) {
+      child.parentData = _ConnectionPanelParentData();
+    }
+  }
+
+  @override
+  void performLayout() {
+    final picker = firstChild;
+    final hero = picker != null ? childAfter(picker) : null;
+    if (picker == null || hero == null) {
+      size = constraints.smallest;
+      return;
+    }
+
+    final maxWidth = constraints.maxWidth.isFinite
+        ? constraints.maxWidth
+        : constraints.minWidth;
+    final childConstraints = BoxConstraints(
+      minWidth: maxWidth,
+      maxWidth: maxWidth,
+    );
+
+    picker.layout(childConstraints, parentUsesSize: true);
+    hero.layout(childConstraints, parentUsesSize: true);
+
+    final pickerHeight = picker.size.height;
+    final heroHeight = hero.size.height;
+    final ringCenterOffset = _ringSize / 2;
+    final groupCenterOffset = heroHeight / 2;
+    final anchorOffset =
+        ringCenterOffset +
+        (groupCenterOffset - ringCenterOffset) * _groupCenterProgress;
+
+    final viewportCenterInLocal = (_viewportHeight / 2) - _topPadding;
+    final heroTop = math.max(
+      pickerHeight + _minGap,
+      viewportCenterInLocal - anchorOffset,
+    );
+
+    (picker.parentData! as _ConnectionPanelParentData).offset = Offset.zero;
+    (hero.parentData! as _ConnectionPanelParentData).offset = Offset(
+      0,
+      heroTop,
+    );
+
+    final minContentHeight = math.max(
+      0.0,
+      _viewportHeight - _topPadding - _bottomPadding,
+    );
+    final totalHeight = math.max(minContentHeight, heroTop + heroHeight);
+    size = constraints.constrain(Size(maxWidth, totalHeight));
+  }
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) {
+    return defaultHitTestChildren(result, position: position);
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    defaultPaint(context, offset);
   }
 }
 
@@ -694,12 +1162,12 @@ class _NetworkCheckCard extends StatelessWidget {
   });
 
   final bool showConnectivity;
-  final ConnectivityBadgeState connectivityBadgeState;
+  final ProbeBadgeState connectivityBadgeState;
   final String connectivityBadgeLabel;
   final int connectivityCheckRunId;
   final VoidCallback onConnectivityTap;
   final bool showIpCheck;
-  final IpCheckBadgeState ipCheckBadgeState;
+  final ProbeBadgeState ipCheckBadgeState;
   final String? ipv4Address;
   final String? ipv6Address;
   final bool ipv4Probed;
@@ -753,18 +1221,18 @@ class _NetworkCheckCard extends StatelessWidget {
 
   Widget _buildConnectivityRow() {
     final connectivityColor = switch (connectivityBadgeState) {
-      ConnectivityBadgeState.idle => colorScheme.onSurfaceVariant,
-      ConnectivityBadgeState.checking => semanticColors.connecting,
-      ConnectivityBadgeState.success => semanticColors.connected,
-      ConnectivityBadgeState.failure => semanticColors.disconnect,
+      ProbeBadgeState.idle => colorScheme.onSurfaceVariant,
+      ProbeBadgeState.checking => semanticColors.connecting,
+      ProbeBadgeState.success => semanticColors.connected,
+      ProbeBadgeState.failure => semanticColors.disconnect,
     };
     final connectivityIcon = switch (connectivityBadgeState) {
-      ConnectivityBadgeState.success => Icons.check_circle_outline_rounded,
-      ConnectivityBadgeState.failure => Icons.error_outline_rounded,
-      ConnectivityBadgeState.idle ||
-      ConnectivityBadgeState.checking => Icons.network_check_rounded,
+      ProbeBadgeState.success => Icons.check_circle_outline_rounded,
+      ProbeBadgeState.failure => Icons.error_outline_rounded,
+      ProbeBadgeState.idle ||
+      ProbeBadgeState.checking => Icons.network_check_rounded,
     };
-    final leading = connectivityBadgeState == ConnectivityBadgeState.checking
+    final leading = connectivityBadgeState == ProbeBadgeState.checking
         ? _buildSpinner(
             const Key('connectivity_status_spinner'),
             connectivityCheckRunId,
@@ -801,10 +1269,19 @@ class _NetworkCheckCard extends StatelessWidget {
                   ),
                   const SizedBox(width: 8),
                   ExcludeSemantics(
-                    child: Icon(
-                      Icons.refresh_rounded,
-                      size: 18,
-                      color: colorScheme.onSurfaceVariant,
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: BoxDecoration(
+                        color: colorScheme.surfaceContainerHigh,
+                        shape: BoxShape.circle,
+                      ),
+                      alignment: Alignment.center,
+                      child: Icon(
+                        Icons.refresh_rounded,
+                        size: 18,
+                        color: colorScheme.onSurfaceVariant,
+                      ),
                     ),
                   ),
                 ],
@@ -818,7 +1295,7 @@ class _NetworkCheckCard extends StatelessWidget {
 
   Widget _buildIpContent() {
     return switch (ipCheckBadgeState) {
-      IpCheckBadgeState.idle => _buildStatusLine(
+      ProbeBadgeState.idle => _buildStatusLine(
         leading: Icon(
           Icons.public,
           size: 16,
@@ -828,7 +1305,7 @@ class _NetworkCheckCard extends StatelessWidget {
         color: colorScheme.onSurfaceVariant,
         textKey: const Key('ip_check_status'),
       ),
-      IpCheckBadgeState.checking => _buildStatusLine(
+      ProbeBadgeState.checking => _buildStatusLine(
         leading: _buildSpinner(
           const Key('ip_check_spinner'),
           ipCheckRunId,
@@ -838,7 +1315,7 @@ class _NetworkCheckCard extends StatelessWidget {
         color: semanticColors.connecting,
         textKey: const Key('ip_check_status'),
       ),
-      IpCheckBadgeState.success || IpCheckBadgeState.failure => () {
+      ProbeBadgeState.success || ProbeBadgeState.failure => () {
         final showV4 = ipv4Probed;
         final showV6 = ipv6Probed;
         if (!showV4 && !showV6) {
@@ -912,9 +1389,34 @@ class _NetworkCheckCard extends StatelessWidget {
                       canCopy ? 8 : 14,
                       10,
                     ),
-                    child: Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: _buildIpContent(),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: Align(
+                            alignment: AlignmentDirectional.centerStart,
+                            child: _buildIpContent(),
+                          ),
+                        ),
+                        if (!canCopy && onIpCheckTap != null) ...[
+                          const SizedBox(width: 8),
+                          ExcludeSemantics(
+                            child: Container(
+                              width: 32,
+                              height: 32,
+                              decoration: BoxDecoration(
+                                color: colorScheme.surfaceContainerHigh,
+                                shape: BoxShape.circle,
+                              ),
+                              alignment: Alignment.center,
+                              child: Icon(
+                                Icons.refresh_rounded,
+                                size: 18,
+                                color: colorScheme.onSurfaceVariant,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ],
                     ),
                   ),
                 ),
@@ -923,59 +1425,38 @@ class _NetworkCheckCard extends StatelessWidget {
           ),
         ),
         if (canCopy) ...[
-          Container(
-            width: 1,
-            height: 24,
-            color: colorScheme.outlineVariant.withValues(alpha: 0.5),
-          ),
-          IconButton(
-            key: const Key('ip_check_copy_button'),
-            onPressed: () => onCopyIp!(ipsToCopy),
-            tooltip: l10n.copyIpAddress,
-            icon: Icon(
-              Icons.copy_rounded,
-              size: 18,
-              color: colorScheme.onSurfaceVariant,
-            ),
-          ),
-        ] else if (onIpCheckTap != null)
-          ExcludeSemantics(
-            child: Padding(
-              padding: const EdgeInsetsDirectional.only(end: 14),
-              child: Icon(
-                Icons.refresh_rounded,
-                size: 18,
-                color: colorScheme.onSurfaceVariant,
+          Padding(
+            padding: const EdgeInsetsDirectional.only(end: 6),
+            child: IconButton.filledTonal(
+              key: const Key('ip_check_copy_button'),
+              onPressed: () => onCopyIp!(ipsToCopy),
+              tooltip: l10n.copyIpAddress,
+              style: IconButton.styleFrom(
+                backgroundColor: colorScheme.surfaceContainerHigh,
+                foregroundColor: colorScheme.onSurfaceVariant,
               ),
+              icon: const Icon(Icons.copy_rounded, size: 18),
             ),
           ),
+        ],
       ],
     );
   }
 
   @override
   Widget build(BuildContext context) {
-    final borderColor = colorScheme.outlineVariant.withValues(alpha: 0.65);
+    final rows = <Widget>[
+      if (showConnectivity) _buildConnectivityRow(),
+      if (showIpCheck) _buildIpRow(),
+    ];
     return ConstrainedBox(
+      key: const Key('network_check_card'),
       constraints: const BoxConstraints(maxWidth: 336),
-      child: Material(
-        key: const Key('network_check_card'),
-        color: colorScheme.surfaceContainerLow,
-        shape: RoundedRectangleBorder(
-          borderRadius: BorderRadius.circular(16),
-          side: BorderSide(color: borderColor),
-        ),
-        clipBehavior: Clip.antiAlias,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (showConnectivity) _buildConnectivityRow(),
-            if (showConnectivity && showIpCheck)
-              Divider(height: 1, thickness: 1, color: borderColor),
-            if (showIpCheck) _buildIpRow(),
-          ],
-        ),
+      child: M3SurfaceGroup(
+        color: colorScheme.surfaceContainer,
+        outerRadius: 22,
+        innerRadius: 6,
+        children: rows,
       ),
     );
   }
@@ -1023,18 +1504,152 @@ class _IpFamilyRow extends StatelessWidget {
           ),
           const SizedBox(width: 8),
           Flexible(
-            child: Text(
-              ip ?? unavailableLabel,
-              maxLines: 2,
-              overflow: TextOverflow.ellipsis,
-              style: textTheme.bodySmall?.copyWith(
-                color: valueColor,
-                fontWeight: resolved ? FontWeight.w600 : FontWeight.w500,
-                fontFeatures: const [FontFeature.tabularFigures()],
-              ),
-            ),
+            child: resolved
+                ? Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      ip!,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: textTheme.bodySmall?.copyWith(
+                        color: valueColor,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
+                  )
+                : Text(
+                    unavailableLabel,
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodySmall?.copyWith(
+                      color: valueColor,
+                      fontWeight: FontWeight.w500,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                    ),
+                  ),
           ),
         ],
+      ),
+    );
+  }
+}
+
+class _WaitingDotsIndicator extends StatefulWidget {
+  const _WaitingDotsIndicator({
+    super.key,
+    required this.color,
+    required this.animate,
+  });
+
+  final Color color;
+  final bool animate;
+
+  @override
+  State<_WaitingDotsIndicator> createState() => _WaitingDotsIndicatorState();
+}
+
+class _WaitingDotsIndicatorState extends State<_WaitingDotsIndicator>
+    with SingleTickerProviderStateMixin {
+  static const _cycleDuration = Duration(milliseconds: 1380);
+  static const _dotCount = 3;
+  static const _dotSize = 10.0;
+  static const _dotGap = 8.0;
+  static const _stagger = 0.14;
+  static const _activeWindow = 0.66;
+  static const _peakPhase = 0.28;
+
+  late final AnimationController _controller;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = AnimationController(vsync: this, duration: _cycleDuration);
+    if (widget.animate) {
+      unawaited(_controller.repeat());
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _WaitingDotsIndicator oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.animate == oldWidget.animate) return;
+    if (widget.animate) {
+      unawaited(_controller.repeat());
+    } else {
+      _controller
+        ..stop()
+        ..value = 0.0;
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Widget _buildDot({required double scale, required double opacity}) {
+    return Transform.scale(
+      scale: scale,
+      child: Container(
+        width: _dotSize,
+        height: _dotSize,
+        decoration: BoxDecoration(
+          color: widget.color.withValues(alpha: opacity),
+          shape: BoxShape.circle,
+        ),
+      ),
+    );
+  }
+
+  double _pulseAmount(int index) {
+    final phase = (_controller.value - index * _stagger + 1.0) % 1.0;
+    if (phase >= _activeWindow) return 0.0;
+    final raw = phase < _peakPhase
+        ? Curves.easeInOutCubicEmphasized.transform(phase / _peakPhase)
+        : 1.0 -
+              Curves.easeInOutCubicEmphasized.transform(
+                (phase - _peakPhase) / (_activeWindow - _peakPhase),
+              );
+    return raw.clamp(0.0, 1.0);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (!widget.animate) {
+      return ExcludeSemantics(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (var i = 0; i < _dotCount; i++) ...[
+              if (i > 0) const SizedBox(width: _dotGap),
+              _buildDot(scale: 1.0, opacity: 0.9),
+            ],
+          ],
+        ),
+      );
+    }
+
+    return ExcludeSemantics(
+      child: AnimatedBuilder(
+        animation: _controller,
+        builder: (context, _) {
+          return Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (var i = 0; i < _dotCount; i++) ...[
+                if (i > 0) const SizedBox(width: _dotGap),
+                () {
+                  final pulse = _pulseAmount(i);
+                  final scale = 0.72 + (1.14 - 0.72) * pulse;
+                  final opacity = 0.36 + (1.0 - 0.36) * pulse;
+                  return _buildDot(scale: scale, opacity: opacity);
+                }(),
+              ],
+            ],
+          );
+        },
       ),
     );
   }

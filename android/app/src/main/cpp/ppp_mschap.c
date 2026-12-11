@@ -25,16 +25,13 @@ static int mschap_des_encrypt_block(const uint8_t clear[8], const uint8_t key7[7
   mschap_expand_des_key(key7, key8);
   mbedtls_des_context ctx;
   mbedtls_des_init(&ctx);
-  if (mbedtls_des_setkey_enc(&ctx, key8) != 0) {
-    mbedtls_des_free(&ctx);
-    return -1;
-  }
-  if (mbedtls_des_crypt_ecb(&ctx, clear, cypher) != 0) {
-    mbedtls_des_free(&ctx);
-    return -1;
-  }
+  int rc = -1;
+  if (mbedtls_des_setkey_enc(&ctx, key8) == 0 && mbedtls_des_crypt_ecb(&ctx, clear, cypher) == 0)
+    rc = 0;
   mbedtls_des_free(&ctx);
-  return 0;
+  mbedtls_platform_zeroize(&ctx, sizeof(ctx));
+  mbedtls_platform_zeroize(key8, sizeof(key8));
+  return rc;
 }
 
 static int challenge_response(const uint8_t challenge[8], const uint8_t password_hash[16], uint8_t response[24]) {
@@ -139,8 +136,8 @@ static int nt_password_hash(const char *password, uint8_t hash[16]) {
 
 static int challenge_hash(const uint8_t peer_chal[16], const uint8_t auth_chal[16], const char *username,
                           uint8_t chal8[8]) {
-  const char *user = username;
-  const char *bs = strrchr(username, '\\');
+  const char *user = (username != NULL) ? username : "";
+  const char *bs = strrchr(user, '\\');
   if (bs != NULL)
     user = bs + 1;
 
@@ -204,6 +201,6 @@ int ppp_mschapv2_nt_password_hash_hash(const char *password, uint8_t hash_hash_o
     rc = 0;
   }
   mbedtls_md4_free(&ctx);
-  memset(phash, 0, sizeof(phash));
+  mbedtls_platform_zeroize(phash, sizeof(phash));
   return rc;
 }

@@ -97,19 +97,37 @@ internal class NativeTunnelSessionCoordinator(
     }
 
     fun stopOwner(expectedOwner: NativeTunnelOwner?, reason: String): Boolean {
-        val current =
+        val target =
             lock.withLock {
-                owner
-            } ?: return false
-        if (expectedOwner != null && current != expectedOwner) {
-            logger(
-                Log.DEBUG,
-                "native owner stop ignored requestedMode=${expectedOwner.mode} requestedAttempt=${expectedOwner.attemptId} currentMode=${current.mode} currentAttempt=${current.attemptId} reason=$reason",
-            )
-            return false
+                val current = owner ?: return false
+                if (expectedOwner != null && current != expectedOwner) {
+                    logger(
+                        Log.DEBUG,
+                        "native owner stop ignored requestedMode=${expectedOwner.mode} requestedAttempt=${expectedOwner.attemptId} currentMode=${current.mode} currentAttempt=${current.attemptId} reason=$reason",
+                    )
+                    return false
+                }
+                if (stoppingOwner != null && stoppingOwner != current) {
+                    logger(
+                        Log.DEBUG,
+                        "native owner stop deferred stoppingMode=${stoppingOwner?.mode.orEmpty()} stoppingAttempt=${stoppingOwner?.attemptId.orEmpty()} currentMode=${current.mode} currentAttempt=${current.attemptId} reason=$reason",
+                    )
+                    return false
+                }
+                stoppingOwner = current
+                current
+            }
+        logger(Log.DEBUG, "native owner stop mode=${target.mode} attempt=${target.attemptId} reason=$reason")
+        try {
+            stopNativeTunnel()
+        } finally {
+            lock.withLock {
+                if (stoppingOwner == target) {
+                    stoppingOwner = null
+                    stateChanged.signalAll()
+                }
+            }
         }
-        logger(Log.DEBUG, "native owner stop mode=${current.mode} attempt=${current.attemptId} reason=$reason")
-        stopNativeTunnel()
         return true
     }
 

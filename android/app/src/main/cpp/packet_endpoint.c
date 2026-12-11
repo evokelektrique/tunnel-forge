@@ -103,10 +103,14 @@ static int create_notify_pipe(int fds[2]) {
 
 static int proxy_queue_signal(proxy_packet_queue_ctx_t *ctx) {
   uint8_t b = 1;
-  ssize_t n = write(ctx->notify_pipe[1], &b, sizeof(b));
-  if (n >= 0 || errno == EAGAIN || errno == EWOULDBLOCK)
-    return 0;
-  return -1;
+  for (;;) {
+    ssize_t n = write(ctx->notify_pipe[1], &b, sizeof(b));
+    if (n >= 0 || errno == EAGAIN || errno == EWOULDBLOCK)
+      return 0;
+    if (errno == EINTR)
+      continue;
+    return -1;
+  }
 }
 
 static void proxy_queue_consume_signal(proxy_packet_queue_ctx_t *ctx) {
@@ -121,7 +125,13 @@ static void proxy_queue_consume_signal(proxy_packet_queue_ctx_t *ctx) {
   }
 #else
   uint8_t drain[64];
-  while (read(ctx->notify_pipe[0], drain, sizeof(drain)) > 0) {
+  for (;;) {
+    ssize_t n = read(ctx->notify_pipe[0], drain, sizeof(drain));
+    if (n > 0)
+      continue;
+    if (n < 0 && errno == EINTR)
+      continue;
+    break;
   }
 #endif
 }

@@ -177,13 +177,13 @@ RegExp _logKeyValuePattern(
       : r'[^\s,;]+';
   final valueClass = '("[^"]*"|\'[^\']*\'|\\([^)]+\\)|$bareValueClass)';
   return RegExp(
-    '\\b($keyPattern)\\b(\\s*[=:]\\s*)$valueClass',
+    '("(?:$keyPattern)"|\\b(?:$keyPattern)\\b)(\\s*[=:]\\s*)$valueClass',
     caseSensitive: false,
   );
 }
 
 String? _logLocationPlaceholder(String key, String value) {
-  final lowerKey = key.toLowerCase();
+  final lowerKey = key.replaceAll('"', '').toLowerCase();
   final token = _trimLogWrappedToken(value);
   if (token.isEmpty) return null;
   if (_isLocalIpv4Endpoint(token) || _isLocalIpv6Endpoint(token)) return null;

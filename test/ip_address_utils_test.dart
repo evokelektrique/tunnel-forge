@@ -26,6 +26,10 @@ void main() {
       expect(isIpv6Literal('2606:4700:4700::1111'), isTrue);
       expect(isIpv6Literal('1.1.1.1'), isFalse);
       expect(isIpv4Literal('1.1.1.1'), isTrue);
+      expect(isIpv4Literal('1.0.0.1'), isTrue);
+      expect(parseIpv4Literal('01.1.1.1'), isNull);
+      expect(parseIpv4Literal('001.1.1.1'), isNull);
+      expect(parseIpv4Literal('00.0.0.1'), isNull);
       expect(formatHostForUri('2001:0db8::1'), '[2001:db8::1]');
       expect(formatHostPort('2001:0db8::1', 8080), '[2001:db8::1]:8080');
       expect(formatHostPort('127.0.0.1', 8080), '127.0.0.1:8080');
@@ -66,6 +70,49 @@ void main() {
           SsrfAddressClass.alwaysBlocked,
         );
         expect(classify('2001:db8::1'), SsrfAddressClass.alwaysBlocked);
+      },
+    );
+
+    test(
+      'isUsableDnsIpAddress allows public and private VPN ranges and blocks special ranges',
+      () {
+        for (final usable in [
+          '1.1.1.1',
+          '1.0.0.1',
+          '10.0.0.53',
+          '172.16.0.1',
+          '192.168.1.1',
+          '100.64.0.1',
+          '2606:4700:4700::1111',
+          'fd00::53',
+        ]) {
+          expect(
+            isUsableDnsIpAddress(InternetAddress(usable)),
+            isTrue,
+            reason: 'Expected usable DNS IP: $usable',
+          );
+        }
+
+        for (final blocked in [
+          '0.0.0.0',
+          '0.1.2.3',
+          '127.0.0.1',
+          '169.254.1.1',
+          '224.0.0.1',
+          '255.255.255.255',
+          '::',
+          '::1',
+          'fe80::1',
+          'ff02::1',
+          '::ffff:1.1.1.1',
+          '::1.1.1.1',
+        ]) {
+          expect(
+            isUsableDnsIpAddress(InternetAddress(blocked)),
+            isFalse,
+            reason: 'Expected blocked DNS IP: $blocked',
+          );
+        }
       },
     );
 

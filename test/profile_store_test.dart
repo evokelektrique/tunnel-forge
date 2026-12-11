@@ -4,9 +4,11 @@ import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/subscriptions/data/subscription_store.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 
@@ -195,6 +197,112 @@ void main() {
       );
       expect(
         Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverUdp),
+        'example.com',
+      );
+      expect(
+        Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverTcp),
+        'example.com',
+      );
+      expect(
+        Profile.invalidDnsServer('example.com', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('1.0.0.1', DnsProtocol.dnsOverUdp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('10.0.0.53', DnsProtocol.dnsOverTcp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('fd00::53', DnsProtocol.dnsOverUdp),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer(
+          '[2606:4700:4700::1111]',
+          DnsProtocol.dnsOverTcp,
+        ),
+        isNull,
+      );
+      for (final badUdpOrTcp in [
+        'abc',
+        'dns.google',
+        '1.2.3',
+        '1.2.3.4.5',
+        '256.1.1.1',
+        '999.999.999.999',
+        '01.1.1.1',
+        '0.0.0.0',
+        '127.0.0.1',
+        '169.254.1.1',
+        '224.0.0.1',
+        '255.255.255.255',
+        '::',
+        '::1',
+        'fe80::1',
+        'ff02::1',
+        '::ffff:1.1.1.1',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badUdpOrTcp, DnsProtocol.dnsOverUdp),
+          badUdpOrTcp,
+          reason: 'Expected UDP rejection for $badUdpOrTcp',
+        );
+        expect(
+          Profile.invalidDnsServer(badUdpOrTcp, DnsProtocol.dnsOverTcp),
+          badUdpOrTcp,
+          reason: 'Expected TCP rejection for $badUdpOrTcp',
+        );
+      }
+      expect(
+        Profile.invalidDnsServer('one.one.one.one', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      expect(
+        Profile.invalidDnsServer('dns.xn--mgba3a4f16a', DnsProtocol.dnsOverTls),
+        isNull,
+      );
+      for (final badTls in [
+        'dns',
+        'localhost',
+        'foo.123',
+        '1.2.3',
+        '999.999.999.999',
+        '127.0.0.1',
+        'https://dns.google',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badTls, DnsProtocol.dnsOverTls),
+          badTls,
+          reason: 'Expected TLS rejection for $badTls',
+        );
+      }
+      for (final badDoh in [
+        'https://dns/dns-query',
+        'https://foo.123/dns-query',
+        'https://dns.google:0/dns-query',
+        'https://dns.google:70000/dns-query',
+        'https://dns.google:/dns-query',
+        'https://127.0.0.1/dns-query',
+        'https://[::1]/dns-query',
+        'http://dns.google/dns-query',
+        'https://dns.google/dns query',
+        'dns.google/dns\nquery',
+        'dns.google/dns\x00query',
+      ]) {
+        expect(
+          Profile.invalidDnsServer(badDoh, DnsProtocol.dnsOverHttps),
+          badDoh.trim(),
+          reason: 'Expected DoH rejection for $badDoh',
+        );
+      }
+      expect(
+        Profile.invalidDnsServer(
+          'https://[2606:4700:4700::1111]:443/dns-query',
+          DnsProtocol.dnsOverHttps,
+        ),
         isNull,
       );
       expect(
@@ -266,6 +374,14 @@ void main() {
       expect(
         Profile.validationMessageForDnsServer(
           'DNS 1',
+          'dns.google',
+          DnsProtocol.dnsOverUdp,
+        ),
+        'DNS 1: use IPv4 or IPv6 address',
+      );
+      expect(
+        Profile.validationMessageForDnsServer(
+          'DNS 1',
           'ftp://bad.example/dns-query',
           DnsProtocol.dnsOverHttps,
         ),
@@ -290,12 +406,12 @@ void main() {
         expect(profile, isNotNull);
         expect(profile!.server, '2001:db8::1');
         expect(
-          ProfileStore.subscriptionMatchKey(
+          SubscriptionStore.subscriptionMatchKey(
             protocol: TunnelProtocol.l2tp,
             server: '[2001:0DB8::0001]',
             user: 'alice',
           ),
-          ProfileStore.subscriptionMatchKey(
+          SubscriptionStore.subscriptionMatchKey(
             protocol: TunnelProtocol.l2tp,
             server: '2001:db8::1',
             user: 'alice',
@@ -309,6 +425,7 @@ void main() {
     late SharedPreferences prefs;
     late MemorySecretStore secrets;
     late ProfileStore store;
+    late AppSettingsStore settingsStore;
 
     setUp(() async {
       SharedPreferences.setMockInitialValues({});
@@ -316,6 +433,10 @@ void main() {
       await prefs.clear();
       secrets = MemorySecretStore();
       store = ProfileStore(prefsOverride: prefs, secretsOverride: secrets);
+      settingsStore = AppSettingsStore(
+        prefsOverride: prefs,
+        secretsOverride: secrets,
+      );
     });
 
     test('upsert and load with secrets', () async {
@@ -349,8 +470,8 @@ void main() {
     });
 
     test('persists connection mode and proxy settings', () async {
-      await store.saveConnectionMode(ConnectionMode.proxyOnly);
-      await store.saveProxySettings(
+      await settingsStore.saveConnectionMode(ConnectionMode.proxyOnly);
+      await settingsStore.saveProxySettings(
         const ProxySettings(
           httpPort: 18080,
           socksPort: 11080,
@@ -358,8 +479,11 @@ void main() {
         ),
       );
 
-      expect(await store.loadConnectionMode(), ConnectionMode.proxyOnly);
-      final proxy = await store.loadProxySettings();
+      expect(
+        await settingsStore.loadConnectionMode(),
+        ConnectionMode.proxyOnly,
+      );
+      final proxy = await settingsStore.loadProxySettings();
       expect(proxy.httpPort, 18080);
       expect(proxy.socksPort, 11080);
       expect(proxy.allowLanConnections, isTrue);
@@ -403,7 +527,7 @@ void main() {
     );
 
     test('persists split-tunnel settings', () async {
-      await store.saveSplitTunnelSettings(
+      await settingsStore.saveSplitTunnelSettings(
         const SplitTunnelSettings(
           enabled: true,
           mode: SplitTunnelMode.exclusive,
@@ -412,7 +536,7 @@ void main() {
         ),
       );
 
-      final settings = await store.loadSplitTunnelSettings();
+      final settings = await settingsStore.loadSplitTunnelSettings();
       expect(settings.enabled, isTrue);
       expect(settings.mode, SplitTunnelMode.exclusive);
       expect(settings.inclusivePackages, ['com.example.alpha']);
@@ -420,12 +544,12 @@ void main() {
     });
 
     test('persists global connectivity check settings', () async {
-      final initial = await store.loadConnectivityCheckSettings();
+      final initial = await settingsStore.loadConnectivityCheckSettings();
       expect(initial.enabled, isTrue);
       expect(initial.url, ConnectivityCheckSettings.defaultUrl);
       expect(initial.timeoutMs, ConnectivityCheckSettings.defaultTimeoutMs);
 
-      await store.saveConnectivityCheckSettings(
+      await settingsStore.saveConnectivityCheckSettings(
         const ConnectivityCheckSettings(
           enabled: false,
           url: 'https://example.com/health',
@@ -433,19 +557,19 @@ void main() {
         ),
       );
 
-      final saved = await store.loadConnectivityCheckSettings();
+      final saved = await settingsStore.loadConnectivityCheckSettings();
       expect(saved.enabled, isFalse);
       expect(saved.url, 'https://example.com/health');
       expect(saved.timeoutMs, 3200);
     });
 
     test('persists global IP check settings', () async {
-      final initial = await store.loadIpCheckSettings();
+      final initial = await settingsStore.loadIpCheckSettings();
       expect(initial.enabled, isTrue);
       expect(initial.url, IpCheckSettings.defaultUrl);
       expect(initial.timeoutMs, IpCheckSettings.defaultTimeoutMs);
 
-      await store.saveIpCheckSettings(
+      await settingsStore.saveIpCheckSettings(
         const IpCheckSettings(
           enabled: false,
           url: 'https://icanhazip.com',
@@ -453,7 +577,7 @@ void main() {
         ),
       );
 
-      final saved = await store.loadIpCheckSettings();
+      final saved = await settingsStore.loadIpCheckSettings();
       expect(saved.enabled, isFalse);
       expect(saved.url, 'https://icanhazip.com');
       expect(saved.timeoutMs, 3600);
@@ -525,37 +649,56 @@ void main() {
     });
 
     test('defaults connection haptics on and persists updates', () async {
-      expect(await store.loadConnectionHapticsEnabled(), isTrue);
+      expect(await settingsStore.loadConnectionHapticsEnabled(), isTrue);
 
-      await store.saveConnectionHapticsEnabled(false);
+      await settingsStore.saveConnectionHapticsEnabled(false);
 
-      expect(await store.loadConnectionHapticsEnabled(), isFalse);
+      expect(await settingsStore.loadConnectionHapticsEnabled(), isFalse);
     });
 
     test('defaults log display level to info and persists updates', () async {
-      expect(await store.loadLogDisplayLevel(), LogDisplayLevel.info);
+      expect(await settingsStore.loadLogDisplayLevel(), LogDisplayLevel.info);
 
-      await store.saveLogDisplayLevel(LogDisplayLevel.warning);
-      expect(await store.loadLogDisplayLevel(), LogDisplayLevel.warning);
+      await settingsStore.saveLogDisplayLevel(LogDisplayLevel.warning);
+      expect(
+        await settingsStore.loadLogDisplayLevel(),
+        LogDisplayLevel.warning,
+      );
 
-      await store.saveLogDisplayLevel(LogDisplayLevel.error);
-      expect(await store.loadLogDisplayLevel(), LogDisplayLevel.error);
+      await settingsStore.saveLogDisplayLevel(LogDisplayLevel.error);
+      expect(await settingsStore.loadLogDisplayLevel(), LogDisplayLevel.error);
     });
 
     test('persists battery optimization connect prompt flag', () async {
-      expect(await store.loadBatteryOptimizationConnectPromptShown(), isFalse);
+      expect(
+        await settingsStore.loadBatteryOptimizationConnectPromptShown(),
+        isFalse,
+      );
 
-      await store.saveBatteryOptimizationConnectPromptShown(true);
+      await settingsStore.saveBatteryOptimizationConnectPromptShown(true);
 
-      expect(await store.loadBatteryOptimizationConnectPromptShown(), isTrue);
+      expect(
+        await settingsStore.loadBatteryOptimizationConnectPromptShown(),
+        isTrue,
+      );
     });
 
     test('persists update check consent flag', () async {
-      expect(await store.loadUpdateCheckConsentGranted(), isFalse);
+      expect(await settingsStore.loadUpdateCheckConsentGranted(), isFalse);
 
-      await store.saveUpdateCheckConsentGranted(true);
+      await settingsStore.saveUpdateCheckConsentGranted(true);
 
-      expect(await store.loadUpdateCheckConsentGranted(), isTrue);
+      expect(await settingsStore.loadUpdateCheckConsentGranted(), isTrue);
+    });
+
+    test('defaults allowDirectLan false and persists updates', () async {
+      expect(await settingsStore.loadAllowDirectLan(), isFalse);
+
+      await settingsStore.saveAllowDirectLan(true);
+      expect(await settingsStore.loadAllowDirectLan(), isTrue);
+
+      await settingsStore.saveAllowDirectLan(false);
+      expect(await settingsStore.loadAllowDirectLan(), isFalse);
     });
 
     test('loads v0.7.4 profile JSON fixture with equal fields', () async {
@@ -1124,12 +1267,16 @@ void main() {
           secretsOverride: secrets,
           onLog: (level, message) => logs.add((level, message)),
         );
+        final loggedSubStore = SubscriptionStore(
+          profileStore: loggedStore,
+          onLog: (level, message) => logs.add((level, message)),
+        );
         const sub = Subscription(
           id: 'sub-1',
           name: 'Secret Sub',
           url: 'https://secret.sub.example/list',
         );
-        await loggedStore.saveSubscription(sub);
+        await loggedSubStore.saveSubscription(sub);
 
         const initialV3 = ProfileTransferEnvelope(
           protocol: TunnelProtocol.l2tpv3,
@@ -1159,7 +1306,7 @@ void main() {
           dns2Protocol: DnsProtocol.dnsOverUdp,
         );
 
-        await loggedStore.applySubscriptionSync(
+        await loggedSubStore.applySubscriptionSync(
           subscription: sub,
           envelopes: const [initialV3, initialL2tp],
           trigger: SubscriptionSyncTrigger.manual,
@@ -1198,7 +1345,7 @@ void main() {
           dns2Host: '',
           dns2Protocol: DnsProtocol.dnsOverUdp,
         );
-        final updateSummary = await loggedStore.applySubscriptionSync(
+        final updateSummary = await loggedSubStore.applySubscriptionSync(
           subscription: sub,
           envelopes: const [updatedV3],
           trigger: SubscriptionSyncTrigger.manual,
@@ -1240,19 +1387,111 @@ void main() {
     );
 
     test('autoUpdateCheckEnabled defaults to false and persists', () async {
-      SharedPreferences.setMockInitialValues({});
-      final prefs = await SharedPreferences.getInstance();
-      final store = ProfileStore(
-        prefsOverride: prefs,
-        secretsOverride: MemorySecretStore(),
-      );
-
-      expect(await store.loadAutoUpdateCheckEnabled(), isFalse);
-      await store.saveAutoUpdateCheckEnabled(true);
-      expect(await store.loadAutoUpdateCheckEnabled(), isTrue);
-      await store.saveAutoUpdateCheckEnabled(false);
-      expect(await store.loadAutoUpdateCheckEnabled(), isFalse);
+      expect(await settingsStore.loadAutoUpdateCheckEnabled(), isFalse);
+      await settingsStore.saveAutoUpdateCheckEnabled(true);
+      expect(await settingsStore.loadAutoUpdateCheckEnabled(), isTrue);
+      await settingsStore.saveAutoUpdateCheckEnabled(false);
+      expect(await settingsStore.loadAutoUpdateCheckEnabled(), isFalse);
     });
+
+    test('blocks share link and export when secrets are missing', () async {
+      const profile = Profile(
+        id: 'missing-secret-share',
+        displayName: 'Office',
+        server: 'vpn.example',
+        user: 'alice',
+        dnsAutomatic: true,
+        dns1Host: '',
+        dns1Protocol: DnsProtocol.dnsOverUdp,
+        dns2Host: '',
+        dns2Protocol: DnsProtocol.dnsOverUdp,
+      );
+      await store.upsertProfile(profile, password: 'pw', psk: 'psk');
+      await secrets.delete(ProfileStore.passwordKey(profile.id));
+
+      await expectLater(
+        store.copyProfileShareLink(profile.id),
+        throwsA(isA<ProfileStoreException>()),
+      );
+      await expectLater(
+        store.exportProfileFile(profile.id),
+        throwsA(isA<ProfileStoreException>()),
+      );
+    });
+
+    test(
+      'copyProfileShareLinks writes one tf uri per line and fails fast on missing secrets',
+      () async {
+        await store.upsertProfile(
+          const Profile(
+            id: 'p1',
+            displayName: 'Alpha',
+            server: 'alpha.example',
+            user: 'alice',
+          ),
+          password: 'pw1',
+          psk: 'psk1',
+        );
+        await store.upsertProfile(
+          const Profile(
+            id: 'p2',
+            displayName: 'Beta',
+            server: 'beta.example',
+            user: 'bob',
+          ),
+          password: 'pw2',
+          psk: 'psk2',
+        );
+
+        String? clipboardText;
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+              if (call.method == 'Clipboard.setData') {
+                final args = Map<String, dynamic>.from(call.arguments as Map);
+                clipboardText = args['text'] as String?;
+              }
+              return null;
+            });
+        addTearDown(() {
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+              .setMockMethodCallHandler(SystemChannels.platform, null);
+        });
+
+        await store.copyProfileShareLinks(['p1', 'p2']);
+
+        final lines = clipboardText!.split('\n');
+        expect(lines, hasLength(2));
+        expect(
+          ProfileTransferEnvelope.fromTfUri(lines[0]).displayName,
+          'Alpha',
+        );
+        expect(ProfileTransferEnvelope.fromTfUri(lines[1]).displayName, 'Beta');
+
+        clipboardText = null;
+        await secrets.delete(ProfileStore.passwordKey('p2'));
+        await expectLater(
+          store.copyProfileShareLinks(['p1', 'p2']),
+          throwsA(
+            isA<ProfileStoreException>().having(
+              (e) => e.message,
+              'message',
+              contains('Beta'),
+            ),
+          ),
+        );
+        await expectLater(
+          store.exportProfileFiles(['p1', 'p2'], combined: true),
+          throwsA(
+            isA<ProfileStoreException>().having(
+              (e) => e.message,
+              'message',
+              contains('Beta'),
+            ),
+          ),
+        );
+        expect(clipboardText, isNull);
+      },
+    );
 
     test(
       'migrates legacy profiles without ipsecAuth based on stored PSK and persists certificate secrets',

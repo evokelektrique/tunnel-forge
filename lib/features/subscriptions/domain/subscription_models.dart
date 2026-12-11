@@ -66,6 +66,7 @@ enum SubscriptionSyncTrigger {
 
 enum SubscriptionErrorCode {
   noValidProfiles('noValidProfiles', retryable: false),
+  invalidUrl('invalidUrl', retryable: false),
   http('http', retryable: true),
   timeout('timeout', retryable: true),
   network('network', retryable: true),
@@ -113,6 +114,7 @@ class SubscriptionException implements Exception {
     return switch (code) {
       SubscriptionErrorCode.noValidProfiles =>
         t.subscriptionErrorNoValidProfiles,
+      SubscriptionErrorCode.invalidUrl => t.subscriptionUrlInvalid,
       SubscriptionErrorCode.http =>
         statusCode != null
             ? t.subscriptionErrorHttp(statusCode!)

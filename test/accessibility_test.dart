@@ -1,4 +1,5 @@
 import 'package:flutter/foundation.dart';
+import 'package:flutter/gestures.dart' show kLongPressTimeout;
 import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -7,68 +8,40 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tunnel_forge/app/theme/app_theme.dart';
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
 import 'package:tunnel_forge/core/logging/log_entry.dart';
 import 'package:tunnel_forge/core/platform/app_info_bridge.dart';
 import 'package:tunnel_forge/core/platform/app_info_contract.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/app_selector/presentation/pages/app_selector_page.dart';
 import 'package:tunnel_forge/features/app_theme/presentation/widgets/appearance_picker_sheet.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/ip_check_bloc.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/profiles_bloc.dart';
-import 'package:tunnel_forge/features/home/presentation/bloc/settings_bloc.dart';
-import 'package:tunnel_forge/features/home/presentation/widgets/app_update_dialog.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
+import 'package:tunnel_forge/features/app_update/presentation/bloc/app_update_bloc.dart';
+import 'package:tunnel_forge/features/app_update/presentation/widgets/app_update_dialog.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/network_probe_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/bloc/tunnel_bloc.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/battery_optimization_prompt_dialog.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/connection_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/logs_panel.dart';
 import 'package:tunnel_forge/features/home/presentation/widgets/settings_panel.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/features/home/presentation/widgets/tunnel_error_dialog.dart';
 import 'package:tunnel_forge/features/onboarding/presentation/bloc/onboarding_bloc.dart';
 import 'package:tunnel_forge/features/onboarding/presentation/pages/onboarding_page.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_transfer.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profiles_bloc.dart';
 import 'package:tunnel_forge/features/profiles/presentation/profile_editor_sheet.dart';
 import 'package:tunnel_forge/features/profiles/presentation/profile_picker_sheet.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/features/subscriptions/presentation/subscription_editor_view.dart';
-import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
-import 'package:tunnel_forge/features/tunnel/domain/tunnel_runtime_state.dart';
+import 'package:tunnel_forge/features/tunnel/domain/tunnel_failure.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
 
-class _FreshOnboardingRepository implements OnboardingRepository {
-  @override
-  Future<int?> loadAcknowledgedVersion() async => null;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
-
-class _NoopTransferRepo implements ProfileTransferRepository {
-  @override
-  Stream<IncomingProfileTransfer> get incomingTransfers => const Stream.empty();
-
-  @override
-  Future<void> dispose() async {}
-
-  @override
-  Future<List<IncomingProfileTransfer>> start() async => const [];
-}
-
-class _FakeAppInfoBridge extends AppInfoBridge {
-  _FakeAppInfoBridge(this._recommendedMs);
-
-  final int? _recommendedMs;
-
-  @override
-  Future<int?> getRecommendedTimeoutMillis(
-    int originalTimeoutMs, {
-    bool hasControls = false,
-  }) async {
-    return _recommendedMs;
-  }
-}
+import 'support/fake_app_info_bridge.dart';
+import 'support/fake_app_update_service.dart';
+import 'support/fake_diagnostics_bridge.dart';
+import 'support/fake_profile_transfer_bridge.dart';
 
 Widget _wrapScreen({
   required Widget child,
@@ -165,14 +138,14 @@ void main() {
         expect(
           await resolveToastAutoDismissDuration(
             accessibleNavigation: false,
-            bridge: _FakeAppInfoBridge(30000),
+            bridge: FakeAppInfoBridge(recommendedTimeoutMs: 30000),
           ),
           const Duration(seconds: 30),
         );
         expect(
           await resolveToastAutoDismissDuration(
             accessibleNavigation: false,
-            bridge: _FakeAppInfoBridge(1000),
+            bridge: FakeAppInfoBridge(recommendedTimeoutMs: 1000),
             baseTimeoutMs: 3000,
           ),
           const Duration(seconds: 3),
@@ -180,14 +153,14 @@ void main() {
         expect(
           await resolveToastAutoDismissDuration(
             accessibleNavigation: true,
-            bridge: _FakeAppInfoBridge(null),
+            bridge: FakeAppInfoBridge(recommendedTimeoutMs: null),
           ),
           const Duration(seconds: 8),
         );
         expect(
           await resolveToastAutoDismissDuration(
             accessibleNavigation: false,
-            bridge: _FakeAppInfoBridge(null),
+            bridge: FakeAppInfoBridge(recommendedTimeoutMs: null),
           ),
           const Duration(seconds: 3),
         );
@@ -249,31 +222,39 @@ void main() {
                   builder: (context) {
                     final t = Theme.of(context);
                     return ConnectionPanel(
-                      profilesLoading: false,
-                      profileSummaryTitle: 'Office VPN',
-                      profileSummarySubtitle: 'vpn.example.com',
-                      activeProfileProtocol: TunnelProtocol.l2tp,
-                      onOpenProfilePicker: () {},
-                      busy: false,
-                      tunnelUp: true,
-                      awaitingTunnel: false,
-                      stopRequested: false,
-                      canStartConnection: true,
-                      connectButtonLabel: 'Connected',
-                      onPrimary: () {},
-                      onUnavailablePrimaryTap: () {},
-                      connectivityBadgeState: ConnectivityBadgeState.success,
-                      connectivityBadgeLabel: '42 ms · IPv4',
-                      connectivityCheckEnabled: true,
-                      onConnectivityTap: () {},
-                      ipCheckEnabled: true,
-                      ipCheckBadgeState: IpCheckBadgeState.success,
-                      ipv4Address: '203.0.113.10',
-                      ipv6Address: '2001:db8::1',
-                      ipv4Probed: true,
-                      ipv6Probed: true,
-                      onIpCheckTap: () {},
-                      onCopyIp: (_) {},
+                      profile: const ConnectionProfileView(
+                        loading: false,
+                        summaryTitle: 'Office VPN',
+                        summarySubtitle: 'vpn.example.com',
+                        protocol: TunnelProtocol.l2tp,
+                        canStartConnection: true,
+                      ),
+                      tunnel: const ConnectionTunnelView(
+                        busy: false,
+                        tunnelUp: true,
+                        awaitingTunnel: false,
+                        stopRequested: false,
+                        statusLabel: 'Connected',
+                      ),
+                      probes: const ConnectionProbesView(
+                        connectivityEnabled: true,
+                        connectivityBadgeState: ProbeBadgeState.success,
+                        connectivityBadgeLabel: '42 ms · IPv4',
+                        ipCheckEnabled: true,
+                        ipBadgeState: ProbeBadgeState.success,
+                        ipv4Address: '203.0.113.10',
+                        ipv6Address: '2001:db8::1',
+                        ipv4Probed: true,
+                        ipv6Probed: true,
+                      ),
+                      actions: ConnectionPanelActions(
+                        onOpenProfilePicker: () {},
+                        onPrimary: () {},
+                        onUnavailablePrimaryTap: () {},
+                        onConnectivityTap: () {},
+                        onIpCheckTap: () {},
+                        onCopyIp: (_) {},
+                      ),
                       colorScheme: t.colorScheme,
                       textTheme: t.textTheme,
                     );
@@ -320,31 +301,39 @@ void main() {
                   builder: (context) {
                     final t = Theme.of(context);
                     return ConnectionPanel(
-                      profilesLoading: false,
-                      profileSummaryTitle: 'Office VPN',
-                      profileSummarySubtitle: 'vpn.example.com',
-                      activeProfileProtocol: TunnelProtocol.l2tp,
-                      onOpenProfilePicker: () {},
-                      busy: false,
-                      tunnelUp: true,
-                      awaitingTunnel: false,
-                      stopRequested: false,
-                      canStartConnection: true,
-                      connectButtonLabel: 'Connected',
-                      onPrimary: () {},
-                      onUnavailablePrimaryTap: () {},
-                      connectivityBadgeState: ConnectivityBadgeState.success,
-                      connectivityBadgeLabel: '1582 ms · v4',
-                      connectivityCheckEnabled: true,
-                      onConnectivityTap: () => connectivityTapped++,
-                      ipCheckEnabled: true,
-                      ipCheckBadgeState: IpCheckBadgeState.success,
-                      ipv4Address: '185.193.209.3',
-                      ipv6Address: '2001:db8::42',
-                      ipv4Probed: true,
-                      ipv6Probed: true,
-                      onIpCheckTap: () => ipTapped++,
-                      onCopyIp: (ip) => copiedIp = ip,
+                      profile: const ConnectionProfileView(
+                        loading: false,
+                        summaryTitle: 'Office VPN',
+                        summarySubtitle: 'vpn.example.com',
+                        protocol: TunnelProtocol.l2tp,
+                        canStartConnection: true,
+                      ),
+                      tunnel: const ConnectionTunnelView(
+                        busy: false,
+                        tunnelUp: true,
+                        awaitingTunnel: false,
+                        stopRequested: false,
+                        statusLabel: 'Connected',
+                      ),
+                      probes: const ConnectionProbesView(
+                        connectivityEnabled: true,
+                        connectivityBadgeState: ProbeBadgeState.success,
+                        connectivityBadgeLabel: '1582 ms · v4',
+                        ipCheckEnabled: true,
+                        ipBadgeState: ProbeBadgeState.success,
+                        ipv4Address: '185.193.209.3',
+                        ipv6Address: '2001:db8::42',
+                        ipv4Probed: true,
+                        ipv6Probed: true,
+                      ),
+                      actions: ConnectionPanelActions(
+                        onOpenProfilePicker: () {},
+                        onPrimary: () {},
+                        onUnavailablePrimaryTap: () {},
+                        onConnectivityTap: () => connectivityTapped++,
+                        onIpCheckTap: () => ipTapped++,
+                        onCopyIp: (ip) => copiedIp = ip,
+                      ),
                       colorScheme: t.colorScheme,
                       textTheme: t.textTheme,
                     );
@@ -381,21 +370,29 @@ void main() {
                 builder: (context) {
                   final t = Theme.of(context);
                   return ConnectionPanel(
-                    profilesLoading: false,
-                    profileSummaryTitle: 'No saved profile',
-                    profileSummarySubtitle: 'Create your first profile',
-                    onOpenProfilePicker: () {},
-                    busy: false,
-                    tunnelUp: false,
-                    awaitingTunnel: false,
-                    stopRequested: false,
-                    canStartConnection: false,
-                    connectButtonLabel: 'Select profile',
-                    onPrimary: () {},
-                    onUnavailablePrimaryTap: () {},
-                    connectivityBadgeState: ConnectivityBadgeState.idle,
-                    connectivityBadgeLabel: 'Tap to check',
-                    onConnectivityTap: () {},
+                    profile: const ConnectionProfileView(
+                      loading: false,
+                      summaryTitle: 'No saved profile',
+                      summarySubtitle: 'Create your first profile',
+                      canStartConnection: false,
+                    ),
+                    tunnel: const ConnectionTunnelView(
+                      busy: false,
+                      tunnelUp: false,
+                      awaitingTunnel: false,
+                      stopRequested: false,
+                      statusLabel: 'Select profile',
+                    ),
+                    probes: const ConnectionProbesView(
+                      connectivityBadgeState: ProbeBadgeState.idle,
+                      connectivityBadgeLabel: 'Tap to check',
+                    ),
+                    actions: ConnectionPanelActions(
+                      onOpenProfilePicker: () {},
+                      onPrimary: () {},
+                      onUnavailablePrimaryTap: () {},
+                      onConnectivityTap: () {},
+                    ),
                     colorScheme: t.colorScheme,
                     textTheme: t.textTheme,
                   );
@@ -414,12 +411,167 @@ void main() {
       });
     });
 
+    testWidgets(
+      'ConnectionPanel waitingForNetwork shows dots and meets guidelines',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final theme in [
+            appTheme(Brightness.light),
+            appTheme(Brightness.dark),
+            appTheme(Brightness.light, highContrast: true),
+            appTheme(Brightness.dark, highContrast: true),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                theme: theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: Scaffold(
+                  body: Builder(
+                    builder: (context) {
+                      final t = Theme.of(context);
+                      return ConnectionPanel(
+                        profile: const ConnectionProfileView(
+                          loading: false,
+                          summaryTitle: 'Office VPN',
+                          summarySubtitle: 'vpn.example.com',
+                          protocol: TunnelProtocol.l2tp,
+                          canStartConnection: true,
+                        ),
+                        tunnel: const ConnectionTunnelView(
+                          busy: false,
+                          tunnelUp: false,
+                          awaitingTunnel: true,
+                          stopRequested: false,
+                          recoveryPhase: TunnelRecoveryPhase.waitingForNetwork,
+                          statusLabel: 'Waiting for network',
+                        ),
+                        actions: ConnectionPanelActions(
+                          onOpenProfilePicker: () {},
+                          onPrimary: () {},
+                          onUnavailablePrimaryTap: () {},
+                          onConnectivityTap: () {},
+                        ),
+                        colorScheme: t.colorScheme,
+                        textTheme: t.textTheme,
+                      );
+                    },
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            expect(
+              find.byKey(const ValueKey('vpn_waiting_dots')),
+              findsOneWidget,
+            );
+            expect(find.byKey(const ValueKey('vpn_progress')), findsNothing);
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
+    testWidgets(
+      'BatteryOptimizationPromptDialog meets guidelines across themes, RTL, and 2.0x scale',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final config in [
+            (theme: appTheme(Brightness.light), locale: const Locale('en')),
+            (theme: appTheme(Brightness.dark), locale: const Locale('en')),
+            (
+              theme: appTheme(Brightness.light, highContrast: true),
+              locale: const Locale('en'),
+            ),
+            (
+              theme: appTheme(Brightness.dark, highContrast: true),
+              locale: const Locale('fa'),
+            ),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                locale: config.locale,
+                theme: config.theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: const Scaffold(body: BatteryOptimizationPromptDialog()),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            final confirmButton = find.byKey(
+              const Key('battery_optimization_prompt_confirm_button'),
+            );
+            final dismissButton = find.byKey(
+              const Key('battery_optimization_prompt_dismiss_button'),
+            );
+            expect(confirmButton, findsOneWidget);
+            expect(dismissButton, findsOneWidget);
+            expect(
+              tester.getSize(confirmButton).height,
+              greaterThanOrEqualTo(50),
+            );
+            expect(
+              tester.getSize(dismissButton).height,
+              greaterThanOrEqualTo(48),
+            );
+            expect(tester.takeException(), isNull);
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
+    testWidgets(
+      'TunnelErrorDialog pill Close button meets guidelines across themes and 2.0x scale',
+      (tester) async {
+        await _withSemantics(tester, () async {
+          for (final theme in [
+            appTheme(Brightness.light),
+            appTheme(Brightness.dark),
+            appTheme(Brightness.light, highContrast: true),
+            appTheme(Brightness.dark, highContrast: true),
+          ]) {
+            await tester.pumpWidget(
+              _wrapScreen(
+                theme: theme,
+                textScale: 2.0,
+                disableAnimations: true,
+                child: const Scaffold(
+                  body: TunnelErrorDialog(
+                    failure: TunnelFailure(
+                      namespace: 'engine',
+                      code: '1',
+                      detail: 'Negotiation timed out',
+                    ),
+                  ),
+                ),
+              ),
+            );
+            await tester.pumpAndSettle();
+
+            expect(find.byIcon(Icons.ios_share_rounded), findsNothing);
+            final closeButton = find.byKey(
+              const Key('tunnel_error_close_button'),
+            );
+            expect(closeButton, findsOneWidget);
+            expect(
+              tester.getSize(closeButton).height,
+              greaterThanOrEqualTo(50),
+            );
+            await _expectGuidelines(tester);
+          }
+        });
+      },
+    );
+
     testWidgets('OnboardingPage meets guidelines across steps and 2.0x scale', (
       tester,
     ) async {
       await _withSemantics(tester, () async {
         final bloc = OnboardingBloc(
-          _FreshOnboardingRepository(),
+          AppSettingsStore(secretsOverride: MemorySecretStore()),
           skipDisclosureSteps: false,
         )..add(const OnboardingStarted());
         addTearDown(bloc.close);
@@ -493,29 +645,40 @@ void main() {
           ),
         ];
 
-        await tester.pumpWidget(
-          _wrapScreen(
-            child: Scaffold(
-              body: Builder(
-                builder: (context) {
-                  final t = Theme.of(context);
-                  return LogsPanel(
-                    logs: logs,
-                    scrollController: controller,
-                    colorScheme: t.colorScheme,
-                    textTheme: t.textTheme,
-                    stickToBottom: false,
-                    onJumpToLatest: () {},
-                    wordWrap: true,
-                    hasAnyLogs: true,
-                  );
-                },
+        for (final variant in [
+          (theme: appTheme(Brightness.light), scale: 1.0),
+          (theme: appTheme(Brightness.dark), scale: 1.0),
+          (theme: appTheme(Brightness.light, highContrast: true), scale: 2.0),
+          (theme: appTheme(Brightness.dark, highContrast: true), scale: 2.0),
+        ]) {
+          await tester.pumpWidget(
+            _wrapScreen(
+              theme: variant.theme,
+              textScale: variant.scale,
+              child: Scaffold(
+                body: Builder(
+                  builder: (context) {
+                    final t = Theme.of(context);
+                    return LogsPanel(
+                      logs: logs,
+                      scrollController: controller,
+                      colorScheme: t.colorScheme,
+                      textTheme: t.textTheme,
+                      stickToBottom: false,
+                      onJumpToLatest: () {},
+                      wordWrap: true,
+                      hasAnyLogs: true,
+                      selectedLevel: LogDisplayLevel.info,
+                      onLevelChanged: (_) {},
+                    );
+                  },
+                ),
               ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
-        await _expectGuidelines(tester);
+          );
+          await tester.pumpAndSettle();
+          await _expectGuidelines(tester);
+        }
       });
     });
 
@@ -532,38 +695,45 @@ void main() {
                 builder: (context) {
                   final t = Theme.of(context);
                   return SettingsPanel(
-                    selectedLocale: null,
-                    onLocaleChanged: (_) {},
-                    themeMode: ThemeMode.system,
-                    onThemeModeChanged: (_) {},
-                    connectionMode: ConnectionMode.vpnTunnel,
-                    splitTunnelSettings: const SplitTunnelSettings(
-                      enabled: true,
+                    general: const SettingsGeneralView(
+                      selectedLocale: null,
+                      themeMode: ThemeMode.system,
+                      batteryOptimizationStatus: BatteryOptimizationStatus(
+                        state: BatteryOptimizationState.restricted,
+                      ),
+                      batteryOptimizationBusy: false,
                     ),
-                    proxySettings: const ProxySettings(authEnabled: true),
-                    connectivityCheckSettings: const ConnectivityCheckSettings(
-                      enabled: true,
+                    connection: const SettingsConnectionView(
+                      connectionMode: ConnectionMode.vpnTunnel,
+                      splitTunnelSettings: SplitTunnelSettings(enabled: true),
+                      proxySettings: ProxySettings(authEnabled: true),
+                      connectivityCheckSettings: ConnectivityCheckSettings(
+                        enabled: true,
+                      ),
+                      ipCheckSettings: IpCheckSettings(enabled: true),
+                      routingLocked: false,
                     ),
-                    ipCheckSettings: const IpCheckSettings(enabled: true),
-                    batteryOptimizationStatus: const BatteryOptimizationStatus(
-                      state: BatteryOptimizationState.restricted,
+                    about: const SettingsAboutView(
+                      installedVersion: '1.0.0+1',
+                      updateCheckConsentGranted: true,
+                      appUpdateStatus: AppUpdateStatus.idle,
                     ),
-                    batteryOptimizationBusy: false,
-                    onConnectionModeChanged: (_) {},
-                    onSplitTunnelSettingsChanged: (_) {},
-                    onProxySettingsChanged: (_) {},
-                    onConnectivityCheckSettingsChanged: (_) {},
-                    onIpCheckSettingsChanged: (_) {},
-                    onRequestBatteryOptimization: () {},
-                    onChooseApps: () {},
-                    onOpenL2tpSecurityNotice: () {},
-                    installedVersion: '1.0.0+1',
-                    updateCheckConsentGranted: true,
-                    appUpdateStatus: AppUpdateStatus.idle,
-                    onRefreshVersionCheck: () {},
-                    onOpenTelegram: () {},
-                    onOpenGithub: () {},
-                    routingLocked: false,
+                    actions: SettingsPanelActions(
+                      onLocaleChanged: (_) {},
+                      onThemeModeChanged: (_) {},
+                      onConnectionModeChanged: (_) {},
+                      onSplitTunnelSettingsChanged: (_) {},
+                      onProxySettingsChanged: (_) {},
+                      onAllowDirectLanChanged: (_) {},
+                      onConnectivityCheckSettingsChanged: (_) {},
+                      onIpCheckSettingsChanged: (_) {},
+                      onRequestBatteryOptimization: () {},
+                      onChooseApps: () {},
+                      onOpenL2tpSecurityNotice: () {},
+                      onRefreshVersionCheck: () {},
+                      onOpenTelegram: () {},
+                      onOpenGithub: () {},
+                    ),
                     colorScheme: t.colorScheme,
                     textTheme: t.textTheme,
                   );
@@ -695,10 +865,9 @@ void main() {
             password: 'pw',
             psk: 'psk',
           );
-          final repo = ProfilesRepositoryImpl(store);
           final profilesBloc = ProfilesBloc(
-            repo,
-            _NoopTransferRepo(),
+            store,
+            FakeProfileTransferBridge(),
             isRootDetected: () async => false,
           )..add(const ProfilesStarted());
           addTearDown(profilesBloc.close);
@@ -725,7 +894,7 @@ void main() {
           final gesture = await tester.startGesture(
             tester.getCenter(find.text('Primary VPN')),
           );
-          await tester.pump(const Duration(seconds: 1));
+          await tester.pump(kLongPressTimeout);
           await gesture.up();
           await tester.pumpAndSettle();
           expect(find.byTooltip('Add profile'), findsNothing);
@@ -760,6 +929,12 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+        await _expectGuidelines(tester);
+
+        await tester.tap(find.byKey(const Key('protocol_dropdown')));
+        await tester.pumpAndSettle();
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
         expect(tester.takeException(), isNull);
         await _expectGuidelines(tester);
       });
@@ -815,12 +990,28 @@ void main() {
             );
             await tester.pumpAndSettle();
             expect(tester.takeException(), isNull);
+            final securityScrollable = find.descendant(
+              of: find.byKey(const Key('profile_editor_tab_view')),
+              matching: find.byWidgetPredicate(
+                (w) => w is Scrollable && w.axisDirection == AxisDirection.down,
+              ),
+            );
+            await tester.scrollUntilVisible(
+              find.byKey(const Key('import_pkcs12_button')),
+              200,
+              scrollable: securityScrollable,
+            );
             expect(
               find.byKey(const Key('import_pkcs12_button')),
               findsOneWidget,
             );
             expect(find.byKey(const Key('client_cert_card')), findsOneWidget);
             expect(find.byKey(const Key('ca_cert_card')), findsOneWidget);
+            await tester.scrollUntilVisible(
+              find.byKey(const Key('verify_server_cert_switch')),
+              200,
+              scrollable: securityScrollable,
+            );
             expect(
               find.byKey(const Key('verify_server_cert_switch')),
               findsOneWidget,
@@ -869,21 +1060,31 @@ void main() {
           expect(tester.takeException(), isNull);
           await _expectGuidelines(tester);
 
-          final store = ProfileStore(secretsOverride: MemorySecretStore());
-          final settingsRepo = SettingsRepositoryImpl(store);
-          final settingsBloc = SettingsBloc(
-            settingsRepo,
-            _StubVersionRepo(),
-            _StubUpdateRepo(),
-            _NoopLogsRepo(),
-            _StubTunnelRepo(),
+          final settingsStore = AppSettingsStore(
+            secretsOverride: MemorySecretStore(),
           );
-          addTearDown(settingsBloc.close);
+          final appInfoBridge = FakeAppInfoBridge();
+          final updateService = FakeAppUpdateService();
+          final logStore = DiagnosticsLogStore(
+            bridgeOverride: FakeDiagnosticsBridge(),
+          );
+          addTearDown(() {
+            appInfoBridge.dispose();
+            updateService.dispose();
+            logStore.dispose();
+          });
+          final appUpdateBloc = AppUpdateBloc(
+            settingsStore: settingsStore,
+            appInfoBridge: appInfoBridge,
+            updateService: updateService,
+            logStore: logStore,
+          );
+          addTearDown(appUpdateBloc.close);
           await tester.pumpWidget(
             _wrapScreen(
               textScale: 2.0,
-              child: BlocProvider<SettingsBloc>.value(
-                value: settingsBloc,
+              child: BlocProvider<AppUpdateBloc>.value(
+                value: appUpdateBloc,
                 child: const Scaffold(body: AppUpdateDialog()),
               ),
             ),
@@ -984,127 +1185,62 @@ void main() {
         });
       },
     );
+
+    testWidgets(
+      'compact 360dp confirmation dialog and scaled Logs actions fit without overflow at 2.0x text scale',
+      (tester) async {
+        await tester.binding.setSurfaceSize(const Size(360, 640));
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await _withSemantics(tester, () async {
+          await tester.pumpWidget(
+            _wrapScreen(
+              locale: const Locale('fa'),
+              textScale: 2.0,
+              disableAnimations: true,
+              child: Builder(
+                builder: (context) {
+                  final t = AppL10n.of(context);
+                  return Scaffold(
+                    appBar: AppBar(
+                      title: Text(t.logs),
+                      actions: [
+                        PopupMenuButton<String>(
+                          tooltip: MaterialLocalizations.of(
+                            context,
+                          ).moreButtonTooltip,
+                          itemBuilder: (ctx) => [
+                            PopupMenuItem(
+                              value: 'wrap',
+                              child: Text(t.wordWrapOn),
+                            ),
+                            PopupMenuItem(
+                              value: 'share',
+                              child: Text(t.shareDebugLogs),
+                            ),
+                          ],
+                          icon: const Icon(Icons.more_vert),
+                        ),
+                      ],
+                    ),
+                    body: AlertDialog(
+                      scrollable: true,
+                      title: Text(t.includeNativeCrashDumpTitle),
+                      content: Text(t.includeNativeCrashDumpBody),
+                      actions: [
+                        TextButton(onPressed: () {}, child: Text(t.noLabel)),
+                        FilledButton(onPressed: () {}, child: Text(t.yesLabel)),
+                      ],
+                    ),
+                  );
+                },
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+          await _expectGuidelines(tester);
+        });
+      },
+    );
   });
-}
-
-class _StubVersionRepo implements AppVersionRepository {
-  @override
-  Future<AppVersionInfo> loadInstalledVersion() async => const AppVersionInfo(
-    displayVersion: '1.0.0+1',
-    semanticVersion: SemanticVersion(major: 1, minor: 0, patch: 0),
-  );
-}
-
-class _StubUpdateRepo extends AppUpdateRepository {
-  @override
-  Future<AppReleaseInfo> fetchLatestRelease() async {
-    throw UnimplementedError();
-  }
-}
-
-class _NoopLogsRepo implements LogsRepository {
-  @override
-  List<LogEntry> get entries => const [];
-
-  @override
-  Stream<List<LogEntry>> get entriesStream => const Stream.empty();
-
-  @override
-  void append(LogEntry entry) {}
-
-  @override
-  void clear() {}
-
-  @override
-  Future<void> loadPersisted() async {}
-}
-
-class _StubTunnelRepo implements TunnelRepository {
-  @override
-  Stream<TunnelHostUpdate> get tunnelStates => const Stream.empty();
-
-  @override
-  Stream<EngineLogMessage> get engineLogs => const Stream.empty();
-
-  @override
-  Stream<ProxyExposure> get proxyExposures => const Stream.empty();
-
-  @override
-  Stream<BatteryOptimizationStatus> get batteryOptimizationStatuses =>
-      const Stream.empty();
-
-  @override
-  Stream<void> get quickSettingsConnectRequests => const Stream.empty();
-
-  @override
-  Future<bool> prepareVpn() async => true;
-
-  @override
-  Future<TunnelRuntimeState> getRuntimeState() async =>
-      const TunnelRuntimeState(
-        state: VpnTunnelState.stopped,
-        connectionMode: ConnectionMode.vpnTunnel,
-        detail: '',
-        attemptId: '',
-      );
-
-  @override
-  Future<void> syncQuickSettingsProfile(
-    QuickSettingsProfileConfig? config,
-  ) async {}
-
-  @override
-  Future<bool> consumePendingQuickSettingsConnect() async => false;
-
-  @override
-  Future<void> connect(TunnelConnectRequest request) async {}
-
-  @override
-  Future<void> disconnect({
-    required ConnectionMode connectionMode,
-    String attemptId = '',
-  }) async {}
-
-  @override
-  Future<void> setLogLevel(LogDisplayLevel level) async {}
-
-  @override
-  Future<BatteryOptimizationStatus> getBatteryOptimizationStatus() async =>
-      const BatteryOptimizationStatus(state: BatteryOptimizationState.allowed);
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  requestIgnoreBatteryOptimizations() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.alreadyAllowed,
-      );
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  openBatteryOptimizationSettings() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      );
-
-  @override
-  Future<BatteryOptimizationRequestResult>
-  openManufacturerBackgroundSettings() async =>
-      const BatteryOptimizationRequestResult(
-        outcome: BatteryOptimizationRequestOutcome.settingsOpened,
-      );
-
-  @override
-  Future<List<CandidateApp>> listVpnCandidateApps() async => const [];
-
-  @override
-  Future<Uint8List?> getAppIcon(String packageName) async => null;
-
-  @override
-  Future<bool?> checkProxyPortAvailable(
-    int port, {
-    required bool allowLanConnections,
-  }) async => true;
-
-  @override
-  void dispose() {}
 }

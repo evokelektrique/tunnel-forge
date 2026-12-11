@@ -1,30 +1,29 @@
 import 'package:bloc_test/bloc_test.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/onboarding/presentation/bloc/onboarding_bloc.dart';
-
-class _FakeOnboardingRepository implements OnboardingRepository {
-  _FakeOnboardingRepository({this.version});
-
-  int? version;
-  int? savedVersion;
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => version;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {
-    savedVersion = version;
-    this.version = version;
-  }
-}
+import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
+  AppSettingsStore makeStore({int? acknowledgedVersion}) {
+    if (acknowledgedVersion != null) {
+      SharedPreferences.setMockInitialValues({
+        kL2tpDisclosureAcknowledgedVersionPrefsKey: acknowledgedVersion,
+      });
+    }
+    return AppSettingsStore(secretsOverride: MemorySecretStore());
+  }
+
   group('OnboardingBloc', () {
     blocTest<OnboardingBloc, OnboardingState>(
       'accepts immediately when the stored version matches',
       build: () => OnboardingBloc(
-        _FakeOnboardingRepository(version: kCurrentL2tpDisclosureVersion),
+        makeStore(acknowledgedVersion: kCurrentL2tpDisclosureVersion),
       ),
       act: (bloc) => bloc.add(const OnboardingStarted()),
       expect: () => [
@@ -34,10 +33,7 @@ void main() {
 
     blocTest<OnboardingBloc, OnboardingState>(
       'presents language choice on first launch',
-      build: () => OnboardingBloc(
-        _FakeOnboardingRepository(),
-        skipDisclosureSteps: false,
-      ),
+      build: () => OnboardingBloc(makeStore(), skipDisclosureSteps: false),
       act: (bloc) => bloc.add(const OnboardingStarted()),
       expect: () => [
         const OnboardingState(status: OnboardingFlowStatus.presenting),
@@ -47,8 +43,8 @@ void main() {
     test(
       'debug mode skips intro and security notice on continue from language',
       () async {
-        final repository = _FakeOnboardingRepository();
-        final bloc = OnboardingBloc(repository);
+        final store = makeStore();
+        final bloc = OnboardingBloc(store);
         addTearDown(bloc.close);
 
         bloc.add(const OnboardingStarted());
@@ -60,7 +56,10 @@ void main() {
         bloc.add(const OnboardingContinuePressed());
         await Future<void>.delayed(Duration.zero);
 
-        expect(repository.savedVersion, kCurrentL2tpDisclosureVersion);
+        expect(
+          await store.loadAcknowledgedDisclosureVersion(),
+          kCurrentL2tpDisclosureVersion,
+        );
         expect(bloc.state.status, OnboardingFlowStatus.accepted);
       },
     );
@@ -68,10 +67,7 @@ void main() {
     test(
       'continue moves through intro to acknowledgement and arms countdown',
       () async {
-        final bloc = OnboardingBloc(
-          _FakeOnboardingRepository(),
-          skipDisclosureSteps: false,
-        );
+        final bloc = OnboardingBloc(makeStore(), skipDisclosureSteps: false);
         addTearDown(bloc.close);
 
         bloc.add(const OnboardingStarted());
@@ -91,8 +87,8 @@ void main() {
     );
 
     test('agree requires both checkbox and completed timer', () async {
-      final repository = _FakeOnboardingRepository();
-      final bloc = OnboardingBloc(repository, skipDisclosureSteps: false);
+      final store = makeStore();
+      final bloc = OnboardingBloc(store, skipDisclosureSteps: false);
       addTearDown(bloc.close);
 
       bloc.add(const OnboardingStarted());
@@ -131,8 +127,8 @@ void main() {
     test(
       'agree saves the acknowledgement version and accepts the flow',
       () async {
-        final repository = _FakeOnboardingRepository();
-        final bloc = OnboardingBloc(repository, skipDisclosureSteps: false);
+        final store = makeStore();
+        final bloc = OnboardingBloc(store, skipDisclosureSteps: false);
         addTearDown(bloc.close);
 
         bloc.add(const OnboardingStarted());
@@ -152,7 +148,10 @@ void main() {
         bloc.add(const OnboardingAgreePressed());
         await Future<void>.delayed(Duration.zero);
 
-        expect(repository.savedVersion, kCurrentL2tpDisclosureVersion);
+        expect(
+          await store.loadAcknowledgedDisclosureVersion(),
+          kCurrentL2tpDisclosureVersion,
+        );
         expect(bloc.state.status, OnboardingFlowStatus.accepted);
       },
     );

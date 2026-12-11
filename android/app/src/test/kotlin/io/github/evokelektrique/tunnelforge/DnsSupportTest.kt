@@ -32,9 +32,22 @@ class DnsSupportTest {
             }
             for (ip in listOf("8.8.8.8", "172.15.0.1", "172.32.0.1", "100.63.0.1", "100.128.0.1")) {
                 val server = ResolvedDnsServerConfig(host = ip, protocol = protocol, resolvedIpv4 = ip)
-                assertEquals("Protected", (routes.invoke(client, server, ip) as List<*>).first().toString())
+                val expectedFirst =
+                    if (protocol == DnsProtocol.dnsOverTls || protocol == DnsProtocol.dnsOverHttps) {
+                        "UnprotectedFallback"
+                    } else {
+                        "Protected"
+                    }
+                val result = routes.invoke(client, server, ip) as List<*>
+                assertEquals(expectedFirst, result.first().toString())
+                if (protocol == DnsProtocol.dnsOverTls || protocol == DnsProtocol.dnsOverHttps) {
+                    assertEquals(1, result.size)
+                }
             }
         }
+        val v4OnlyClient = DirectDnsExchangeClient(emptyList(), { _, _ -> }, tunnelHasIpv4 = true, tunnelHasIpv6 = false)
+        val v6Doh = ResolvedDnsServerConfig(host = "2606:4700:4700::1111", protocol = DnsProtocol.dnsOverHttps, resolvedIp = "2606:4700:4700::1111")
+        assertTrue((routes.invoke(v4OnlyClient, v6Doh, "2606:4700:4700::1111") as List<*>).isEmpty())
     }
 
 
@@ -116,22 +129,63 @@ class DnsSupportTest {
     fun acceptsIpv4AndIpv6LiteralsAcrossAllDnsProtocols() {
         val validConfigs =
             listOf(
+                DnsServerConfig("1.0.0.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("10.0.0.53", DnsProtocol.dnsOverTcp),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("[2606:4700:4700::1111]", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("fd00::53", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverTls),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverTls),
+                DnsServerConfig("dns.google", DnsProtocol.dnsOverTls),
+                DnsServerConfig("dns.xn--mgba3a4f16a", DnsProtocol.dnsOverTls),
                 DnsServerConfig("1.1.1.1", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("2606:4700:4700::1111", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("https://[2606:4700:4700::1111]/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://[2606:4700:4700::1111]:443/dns-query", DnsProtocol.dnsOverHttps),
                 DnsServerConfig("https://1.1.1.1/dns-query", DnsProtocol.dnsOverHttps),
             )
         for (config in validConfigs) {
             assertTrue("Expected valid: $config", DnsConfigSupport.isValid(config))
         }
-        assertFalse(
-            DnsConfigSupport.isValid(
+
+        val invalidConfigs =
+            listOf(
+                DnsServerConfig("dns.google", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("abc", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("1.2.3", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("1.2.3.4.5", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("256.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("01.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("0.0.0.0", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("127.0.0.1", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("169.254.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("224.0.0.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("255.255.255.255", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::1", DnsProtocol.dnsOverTcp),
+                DnsServerConfig("fe80::1", DnsProtocol.dnsOverUdp),
                 DnsServerConfig("fe80::1%wlan0", DnsProtocol.dnsOverUdp),
-            ),
+                DnsServerConfig("ff02::1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("::ffff:1.1.1.1", DnsProtocol.dnsOverUdp),
+                DnsServerConfig("dns", DnsProtocol.dnsOverTls),
+                DnsServerConfig("localhost", DnsProtocol.dnsOverTls),
+                DnsServerConfig("foo.123", DnsProtocol.dnsOverTls),
+                DnsServerConfig("127.0.0.1", DnsProtocol.dnsOverTls),
+                DnsServerConfig("https://dns/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://foo.123/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:0/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:70000/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google:/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://127.0.0.1/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://[::1]/dns-query", DnsProtocol.dnsOverHttps),
+                DnsServerConfig("https://dns.google/dns query", DnsProtocol.dnsOverHttps),
+            )
+        for (config in invalidConfigs) {
+            assertFalse("Expected invalid: $config", DnsConfigSupport.isValid(config))
+        }
+        assertEquals(
+            "DNS 1 must be an IPv4 or IPv6 address for DNS-over-UDP",
+            DnsConfigSupport.validationMessage("DNS 1", DnsServerConfig("dns.google", DnsProtocol.dnsOverUdp)),
         )
     }
 
@@ -788,6 +842,47 @@ class DnsSupportTest {
             assertEquals(1, protectCalls.get())
             assertTrue(logs.any { it.contains("phase=exchange") })
             assertFalse(logs.any { it.contains("retrying route=vpn") })
+        }
+    }
+
+    @Test
+    fun `DoT and DoH never invoke socketProtector even for public IPs`() {
+        val protectCalls = AtomicInteger(0)
+        ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+            server.soTimeout = 2_000
+            val serverThread =
+                Thread {
+                    server.accept().close()
+                }.also { it.start() }
+
+            val client =
+                DirectDnsExchangeClient(
+                    servers =
+                        listOf(
+                            ResolvedDnsServerConfig(
+                                host = "1.1.1.1",
+                                protocol = DnsProtocol.dnsOverTls,
+                                resolvedIpv4 = "127.0.0.1",
+                                overridePort = server.localPort,
+                            ),
+                        ),
+                    logger = { _, _ -> },
+                    socketProtector =
+                        object : DnsSocketProtector {
+                            override fun protect(socket: Socket): Boolean {
+                                protectCalls.incrementAndGet()
+                                return true
+                            }
+
+                            override fun protect(socket: DatagramSocket): Boolean {
+                                protectCalls.incrementAndGet()
+                                return true
+                            }
+                        },
+                )
+            runCatching { client.exchange(byteArrayOf(0x01, 0x02)) }
+            serverThread.join(2_000)
+            assertEquals(0, protectCalls.get())
         }
     }
 

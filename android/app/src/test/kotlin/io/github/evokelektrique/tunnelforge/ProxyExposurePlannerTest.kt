@@ -191,4 +191,32 @@ class ProxyExposurePlannerTest {
         assertFalse(guaOnly.lanActive)
         assertEquals(null, guaOnly.lanIpv6Address)
     }
+
+    @Test
+    fun classifiesStackedAndVendorCellularInterfacesWithoutCapabilities() {
+        val cellularNames =
+            listOf(
+                "rmnet_data0",
+                "v4-rmnet_data0",
+                "ccmni0",
+                "v4-ccmni0",
+                "pdp0",
+                "v4-pdp0",
+                "seth_lte0",
+                "v4-seth_lte0",
+                "wwan0",
+                "v4-wwan0",
+                "epdg0",
+                "radio0",
+            )
+        for (iface in cellularNames) {
+            assertEquals(
+                "Expected $iface to classify as CELLULAR",
+                ProxyInterfaceTransport.CELLULAR,
+                resolveTransport(iface, capabilities = null),
+            )
+        }
+        assertEquals(ProxyInterfaceTransport.WIFI, resolveTransport("wlan0", capabilities = null))
+        assertEquals(ProxyInterfaceTransport.HOTSPOT, resolveTransport("ap0", capabilities = null))
+    }
 }

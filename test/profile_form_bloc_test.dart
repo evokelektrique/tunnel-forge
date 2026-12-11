@@ -1,20 +1,26 @@
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
+
+import 'support/fake_certificate_parser.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   late ProfileStore store;
+  late FakeCertificateParser certParser;
   late ProfileFormBloc bloc;
 
   setUp(() {
     SharedPreferences.setMockInitialValues({});
     store = ProfileStore(secretsOverride: MemorySecretStore());
-    bloc = ProfileFormBloc(ProfilesRepositoryImpl(store));
+    certParser = FakeCertificateParser();
+    bloc = ProfileFormBloc(store, certificateParser: certParser);
     addTearDown(bloc.close);
   });
 
@@ -43,12 +49,8 @@ void main() {
       (state) => !state.loading && state.profileId.isNotEmpty,
     );
     await dispatch(
-      const ProfileFormPskChanged('test-psk'),
-      (state) => state.psk == 'test-psk',
-    );
-    await dispatch(
-      const ProfileFormDnsAutomaticChanged(false),
-      (state) => !state.dnsAutomatic,
+      const ProfileFormDraftUpdated(psk: 'test-psk', dnsAutomatic: false),
+      (state) => state.psk == 'test-psk' && !state.dnsAutomatic,
     );
 
     Future<void> expectSaveError(String message) async {
@@ -63,14 +65,15 @@ void main() {
     }
 
     await expectSaveError(AppL10n.current.enterDnsOrEnableAutomatic);
-    await dispatch(
-      const ProfileFormDns1ProtocolChanged(DnsProtocol.dnsOverTls),
-      (state) => state.dns1Protocol == DnsProtocol.dnsOverTls,
-    );
     const invalidServer = 'https://example.com/path';
     await dispatch(
-      const ProfileFormDns1Changed(invalidServer),
-      (state) => state.dns1 == invalidServer,
+      const ProfileFormDraftUpdated(
+        dns1Protocol: DnsProtocol.dnsOverTls,
+        dns1: invalidServer,
+      ),
+      (state) =>
+          state.dns1Protocol == DnsProtocol.dnsOverTls &&
+          state.dns1 == invalidServer,
     );
     await expectSaveError(
       Profile.validationMessageForDnsServer(
@@ -81,16 +84,15 @@ void main() {
     );
 
     await dispatch(
-      const ProfileFormDns1Changed('dns.example.com'),
-      (state) => state.dns1 == 'dns.example.com',
-    );
-    await dispatch(
-      const ProfileFormDns2ProtocolChanged(DnsProtocol.dnsOverTls),
-      (state) => state.dns2Protocol == DnsProtocol.dnsOverTls,
-    );
-    await dispatch(
-      const ProfileFormDns2Changed(invalidServer),
-      (state) => state.dns2 == invalidServer,
+      const ProfileFormDraftUpdated(
+        dns1: 'dns.example.com',
+        dns2Protocol: DnsProtocol.dnsOverTls,
+        dns2: invalidServer,
+      ),
+      (state) =>
+          state.dns1 == 'dns.example.com' &&
+          state.dns2Protocol == DnsProtocol.dnsOverTls &&
+          state.dns2 == invalidServer,
     );
     await expectSaveError(
       Profile.validationMessageForDnsServer(
@@ -107,16 +109,15 @@ void main() {
       (state) => !state.loading && state.profileId.isNotEmpty,
     );
     await dispatch(
-      const ProfileFormProtocolChanged(TunnelProtocol.pptp),
-      (state) => state.protocol == TunnelProtocol.pptp,
-    );
-    await dispatch(
-      const ProfileFormPppAuthChanged(PppAuthMethod.chapMd5),
-      (state) => state.pppAuth == PppAuthMethod.chapMd5,
-    );
-    await dispatch(
-      const ProfileFormMppeModeChanged(MppeMode.on),
-      (state) => state.mppeMode == MppeMode.on,
+      const ProfileFormDraftUpdated(
+        protocol: TunnelProtocol.pptp,
+        pppAuth: PppAuthMethod.chapMd5,
+        mppeMode: MppeMode.on,
+      ),
+      (state) =>
+          state.protocol == TunnelProtocol.pptp &&
+          state.pppAuth == PppAuthMethod.chapMd5 &&
+          state.mppeMode == MppeMode.on,
     );
     expect(bloc.state.mppeErrorText, AppL10n.current.mppeRequiresMschapV2);
 
@@ -129,7 +130,7 @@ void main() {
     expect(blocked.message, AppL10n.current.mppeRequiresMschapV2);
 
     await dispatch(
-      const ProfileFormPppAuthChanged(PppAuthMethod.mschapV2),
+      const ProfileFormDraftUpdated(pppAuth: PppAuthMethod.mschapV2),
       (state) => state.pppAuth == PppAuthMethod.mschapV2,
     );
     expect(bloc.state.mppeErrorText, isNull);
@@ -149,7 +150,8 @@ void main() {
     'loads rootDetected and persists forceUserspaceVpn for L2TP only',
     () async {
       final rootedBloc = ProfileFormBloc(
-        ProfilesRepositoryImpl(store),
+        store,
+        certificateParser: certParser,
         isRootDetected: () async => true,
       );
       addTearDown(rootedBloc.close);
@@ -166,8 +168,9 @@ void main() {
       final toggledFuture = rootedBloc.stream.firstWhere(
         (state) => state.forceUserspaceVpn,
       );
-      rootedBloc.add(const ProfileFormPskChanged('test-psk'));
-      rootedBloc.add(const ProfileFormForceUserspaceVpnChanged(true));
+      rootedBloc.add(
+        const ProfileFormDraftUpdated(psk: 'test-psk', forceUserspaceVpn: true),
+      );
       await toggledFuture;
 
       final savedL2tpFuture = rootedBloc.stream.firstWhere(
@@ -181,7 +184,9 @@ void main() {
       final switchedPptpFuture = rootedBloc.stream.firstWhere(
         (state) => state.protocol == TunnelProtocol.pptp,
       );
-      rootedBloc.add(const ProfileFormProtocolChanged(TunnelProtocol.pptp));
+      rootedBloc.add(
+        const ProfileFormDraftUpdated(protocol: TunnelProtocol.pptp),
+      );
       await switchedPptpFuture;
 
       final savedPptpFuture = rootedBloc.stream.firstWhere(
@@ -206,20 +211,17 @@ void main() {
       expect(bloc.state.multilink, PppSettingMode.auto);
 
       await dispatch(
-        const ProfileFormPskChanged('test-psk'),
-        (state) => state.psk == 'test-psk',
-      );
-      await dispatch(
-        const ProfileFormLcpExtensionsChanged(LcpExtensionsMode.off),
-        (state) => state.lcpExtensions == LcpExtensionsMode.off,
-      );
-      await dispatch(
-        const ProfileFormSwCompressionChanged(PppSettingMode.on),
-        (state) => state.swCompression == PppSettingMode.on,
-      );
-      await dispatch(
-        const ProfileFormMultilinkChanged(PppSettingMode.off),
-        (state) => state.multilink == PppSettingMode.off,
+        const ProfileFormDraftUpdated(
+          psk: 'test-psk',
+          lcpExtensions: LcpExtensionsMode.off,
+          swCompression: PppSettingMode.on,
+          multilink: PppSettingMode.off,
+        ),
+        (state) =>
+            state.psk == 'test-psk' &&
+            state.lcpExtensions == LcpExtensionsMode.off &&
+            state.swCompression == PppSettingMode.on &&
+            state.multilink == PppSettingMode.off,
       );
       await dispatch(const ProfileFormSaveRequested(), (state) => state.saved);
 
@@ -231,7 +233,7 @@ void main() {
   );
 
   test(
-    'validates IPsec auth requirements and persists certificate auth settings',
+    'validates IPsec auth requirements and imports/persists certificate auth settings',
     () async {
       await dispatch(
         const ProfileFormStarted(null),
@@ -251,7 +253,7 @@ void main() {
 
       // Switching to Certificate mode requires both client cert and RSA key.
       await dispatch(
-        const ProfileFormIpsecAuthChanged(IpsecAuthMethod.certificate),
+        const ProfileFormDraftUpdated(ipsecAuth: IpsecAuthMethod.certificate),
         (state) => state.ipsecAuth == IpsecAuthMethod.certificate,
       );
       prevMsg = bloc.state.messageId;
@@ -262,12 +264,12 @@ void main() {
       expect(blocked.saved, isFalse);
       expect(blocked.message, AppL10n.current.ipsecClientCertRequired);
 
+      certParser.onParseX509Cert = (bytes) async => const ParsedX509CertResult(
+        certPem: '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
+        summary: 'client.example • 2030-01-01',
+      );
       await dispatch(
-        const ProfileFormClientCertImported(
-          clientCert:
-              '-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----',
-          summary: 'client.example • 2030-01-01',
-        ),
+        ProfileFormClientCertPicked(Uint8List.fromList([1, 2, 3])),
         (state) => state.clientCert.isNotEmpty,
       );
       prevMsg = bloc.state.messageId;
@@ -278,21 +280,24 @@ void main() {
       expect(blocked.saved, isFalse);
       expect(blocked.message, AppL10n.current.ipsecClientKeyRequired);
 
+      certParser.onParsePrivateKey =
+          (bytes, {String? password, String? expectedCertPem}) async =>
+              '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----';
       await dispatch(
-        const ProfileFormClientKeyImported(
-          '-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----',
-        ),
+        ProfileFormClientKeyPicked(Uint8List.fromList([4, 5, 6])),
         (state) => state.clientKey.isNotEmpty,
       );
+
+      certParser.onParseX509Cert = (bytes) async => const ParsedX509CertResult(
+        certPem: '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
+        summary: 'Root CA • 2035-01-01',
+      );
       await dispatch(
-        const ProfileFormCaCertImported(
-          caCert: '-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----',
-          summary: 'Root CA • 2035-01-01',
-        ),
+        ProfileFormCaCertPicked(Uint8List.fromList([7, 8, 9])),
         (state) => state.caCert.isNotEmpty,
       );
       await dispatch(
-        const ProfileFormVerifyServerCertChanged(false),
+        const ProfileFormDraftUpdated(verifyServerCert: false),
         (state) => !state.verifyServerCert,
       );
 
@@ -312,6 +317,175 @@ void main() {
       expect(loaded.clientKey, contains('BEGIN PRIVATE KEY'));
       expect(loaded.caCert, contains('CA'));
       expect(loaded.secretsMissing, isFalse);
+    },
+  );
+
+  test(
+    'PKCS#12 import prompts for passphrase on bad password and retries cleanly',
+    () async {
+      await dispatch(
+        const ProfileFormStarted(null),
+        (state) => !state.loading && state.profileId.isNotEmpty,
+      );
+      certParser.onParsePkcs12 = (bytes, {String? password}) async {
+        if (password == 'secret') {
+          return const ParsedPkcs12Result(
+            clientCertPem:
+                '-----BEGIN CERTIFICATE-----\nP12\n-----END CERTIFICATE-----',
+            clientKeyPem:
+                '-----BEGIN PRIVATE KEY-----\nP12KEY\n-----END PRIVATE KEY-----',
+            caCertPem:
+                '-----BEGIN CERTIFICATE-----\nP12CA\n-----END CERTIFICATE-----',
+            clientCertSummary: 'alice@corp • 2030-01-01',
+            caCertSummary: 'Corp CA • 2035-01-01',
+          );
+        }
+        throw const CertificateParseException(
+          CertificateParseException.wrongPassword,
+          'wrong password',
+        );
+      };
+
+      final prompt = await dispatch(
+        ProfileFormPkcs12Picked(Uint8List.fromList([0x30, 0x82])),
+        (state) => state.pendingPassphrase != null,
+      );
+      expect(prompt.pendingPassphrase?.target, CertPassphraseTarget.pkcs12);
+      expect(prompt.pendingPassphrase?.errorText, isNull);
+
+      final retryPrompt = await dispatch(
+        const ProfileFormCertPassphraseSubmitted('wrong'),
+        (state) => state.pendingPassphrase?.errorText != null,
+      );
+      expect(
+        retryPrompt.pendingPassphrase?.requestId,
+        greaterThan(prompt.pendingPassphrase!.requestId),
+      );
+
+      final imported = await dispatch(
+        const ProfileFormCertPassphraseSubmitted('secret'),
+        (state) =>
+            state.clientCert.isNotEmpty && state.pendingPassphrase == null,
+      );
+      expect(imported.clientCertSummary, 'alice@corp • 2030-01-01');
+      expect(imported.caCertSummary, 'Corp CA • 2035-01-01');
+      expect(imported.clientKey, contains('P12KEY'));
+
+      // Cancellation clears pending passphrase without mutating cert fields.
+      final cancelPrompt = await dispatch(
+        ProfileFormPkcs12Picked(Uint8List.fromList([0x30, 0x82])),
+        (state) => state.pendingPassphrase != null,
+      );
+      expect(cancelPrompt.pendingPassphrase, isNotNull);
+      final cancelled = await dispatch(
+        const ProfileFormCertPassphraseCancelled(),
+        (state) => state.pendingPassphrase == null,
+      );
+      expect(cancelled.clientCertSummary, 'alice@corp • 2030-01-01');
+    },
+  );
+
+  test(
+    'importing client cert after private key re-runs key match check and MethodChannelCertificateParser maps errors',
+    () async {
+      await dispatch(
+        const ProfileFormStarted(null),
+        (state) => !state.loading && state.profileId.isNotEmpty,
+      );
+      String? checkedCertPem;
+      certParser.onParsePrivateKey =
+          (bytes, {String? password, String? expectedCertPem}) async {
+            checkedCertPem = expectedCertPem;
+            if (expectedCertPem != null && expectedCertPem.contains('NEW')) {
+              throw const CertificateParseException(
+                CertificateParseException.keyMismatch,
+              );
+            }
+            return '-----BEGIN PRIVATE KEY-----\nEXISTING\n-----END PRIVATE KEY-----';
+          };
+      certParser.onParseX509Cert = (bytes) async => const ParsedX509CertResult(
+        certPem: '-----BEGIN CERTIFICATE-----\nNEW\n-----END CERTIFICATE-----',
+        summary: 'new-cert',
+      );
+
+      await dispatch(
+        ProfileFormClientKeyPicked(Uint8List.fromList([1, 2, 3])),
+        (state) => state.clientKey.contains('EXISTING'),
+      );
+      final prevMsg = bloc.state.messageId;
+      final afterMismatch = await dispatch(
+        ProfileFormClientCertPicked(Uint8List.fromList([4, 5, 6])),
+        (state) => state.messageId > prevMsg && !state.importingCert,
+      );
+      expect(checkedCertPem, contains('NEW'));
+      expect(afterMismatch.messageIsError, isTrue);
+      expect(afterMismatch.clientCert, isEmpty);
+
+      // MethodChannelCertificateParser preserves native error codes from PlatformException.
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(
+            const MethodChannel(VpnContract.channel),
+            (call) async => throw PlatformException(
+              code: CertificateParseException.noRsaKey,
+              message: 'RSA required',
+            ),
+          );
+      addTearDown(
+        () => TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+            .setMockMethodCallHandler(
+              const MethodChannel(VpnContract.channel),
+              null,
+            ),
+      );
+      const channelParser = MethodChannelCertificateParser();
+      await expectLater(
+        channelParser.parsePrivateKey(Uint8List.fromList([1])),
+        throwsA(
+          isA<CertificateParseException>().having(
+            (e) => e.code,
+            'code',
+            CertificateParseException.noRsaKey,
+          ),
+        ),
+      );
+    },
+  );
+
+  test(
+    'preserving existing L2TPv3 IP115 before async root check finishes does not downgrade to UDP1701',
+    () async {
+      await store.upsertProfile(
+        const Profile(
+          id: 'p-ip115',
+          displayName: 'IP115 Profile',
+          server: 'vpn.example.com',
+          user: 'alice',
+          protocol: TunnelProtocol.l2tpv3,
+          ipsecAuth: IpsecAuthMethod.psk,
+          l2tpv3Mode: L2tpv3Mode.ip115,
+        ),
+        password: 'pw',
+        psk: 'psk',
+      );
+      final slowRootBloc = ProfileFormBloc(
+        store,
+        certificateParser: certParser,
+        isRootDetected: () =>
+            Future<bool>.delayed(const Duration(milliseconds: 50), () => true),
+      );
+      addTearDown(slowRootBloc.close);
+
+      final loadedFuture = slowRootBloc.stream.firstWhere((s) => !s.loading);
+      slowRootBloc.add(const ProfileFormStarted('p-ip115'));
+      final loaded = await loadedFuture;
+      expect(loaded.rootDetectionLoaded, isFalse);
+
+      final savedFuture = slowRootBloc.stream.firstWhere((s) => s.saved);
+      slowRootBloc.add(const ProfileFormSaveRequested());
+      await savedFuture;
+
+      final persisted = (await store.loadProfiles()).single;
+      expect(persisted.l2tpv3Mode, L2tpv3Mode.ip115);
     },
   );
 }

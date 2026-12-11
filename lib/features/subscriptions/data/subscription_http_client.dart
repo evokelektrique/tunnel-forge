@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:tunnel_forge/core/network/connectivity_checker.dart';
+import 'package:tunnel_forge/core/network/dual_stack_http_probe.dart';
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/features/subscriptions/data/subscription_bridge.dart';
@@ -155,16 +155,21 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
 
       final builder = BytesBuilder(copy: false);
       var totalBytes = 0;
-      await for (final chunk in response.timeout(remainingBudget())) {
-        totalBytes += chunk.length;
-        if (totalBytes > maxResponseBytes) {
-          throw SubscriptionException(
-            'Subscription response exceeded $maxResponseBytes bytes',
-            code: SubscriptionErrorCode.tooLarge,
-          );
+      Future<void> readAllChunks() async {
+        await for (final chunk in response) {
+          remainingBudget();
+          totalBytes += chunk.length;
+          if (totalBytes > maxResponseBytes) {
+            throw SubscriptionException(
+              'Subscription response exceeded $maxResponseBytes bytes',
+              code: SubscriptionErrorCode.tooLarge,
+            );
+          }
+          builder.add(chunk);
         }
-        builder.add(chunk);
       }
+
+      await readAllChunks().timeout(remainingBudget());
 
       try {
         return utf8.decode(builder.takeBytes());
@@ -348,12 +353,14 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
         if (remaining <= Duration.zero) {
           throw TimeoutException('Subscription connection timed out');
         }
+        Socket? openedSocket;
         try {
           final rawSocket = await Socket.connect(
             addr,
             port,
             timeout: remaining,
           );
+          openedSocket = rawSocket;
           if (cancelled) {
             rawSocket.destroy();
             throw const SocketException('Connection cancelled');
@@ -369,11 +376,20 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
               rawSocket,
               host: cleanHost,
             ).timeout(tlsRemaining);
+            openedSocket = secure;
+            if (cancelled) {
+              secure.destroy();
+              throw const SocketException('Connection cancelled');
+            }
             activeSocket = secure;
             return secure;
           }
           return rawSocket;
         } catch (error) {
+          openedSocket?.destroy();
+          if (identical(activeSocket, openedSocket)) {
+            activeSocket = null;
+          }
           lastError = error;
           if (error is SubscriptionException) rethrow;
         }

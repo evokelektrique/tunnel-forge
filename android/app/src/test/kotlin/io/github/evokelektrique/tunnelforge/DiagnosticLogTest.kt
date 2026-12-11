@@ -190,4 +190,33 @@ class DiagnosticLogTest {
             cacheDir.deleteRecursively()
         }
     }
+
+    @Test
+    fun exportToPrunesOlderExportsAndRespectsAlreadySanitizedFlag() {
+        val dir = Files.createTempDirectory("diag_log_prune").toFile()
+        val cacheDir = Files.createTempDirectory("diag_prune_out").toFile()
+        try {
+            val stale = File(cacheDir, "tunnel_forge_logs_100.txt").apply { writeText("old") }
+            val store =
+                DiagnosticLogStore(
+                    logsDir = dir,
+                    clock = { 200L },
+                    zoneId = ZoneOffset.UTC,
+                )
+            store.write(
+                priority = Log.INFO,
+                source = "kotlin",
+                tag = "Test",
+                message = "server=[REDACTED_HOST]",
+                alreadySanitized = true,
+            )
+            val exported = store.exportTo(cacheDir)
+            assertNotNull(exported)
+            assertFalse(stale.exists())
+            assertTrue(exported!!.readText().contains("server=[REDACTED_HOST]"))
+        } finally {
+            dir.deleteRecursively()
+            cacheDir.deleteRecursively()
+        }
+    }
 }

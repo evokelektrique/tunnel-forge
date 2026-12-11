@@ -408,7 +408,6 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
       s->rx_toss = 1;
       return -1;
     }
-    s->rx_last_slot = slot_id;
   } else if (!s->rx_comp_slot_id) {
     s->rx_toss = 1;
     return -1;
@@ -431,8 +430,10 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
     return -1;
   }
 
-  uint8_t *ip_hdr = slot->hdr;
-  uint8_t *tcp_hdr = slot->hdr + ihl;
+  /* Decode into a local copy so truncated/malformed compressed frames never corrupt live slot headers. */
+  ppp_vj_slot_t work_slot = *slot;
+  uint8_t *ip_hdr = work_slot.hdr;
+  uint8_t *tcp_hdr = work_slot.hdr + ihl;
 
   /* TCP checksum (2 bytes). */
   tcp_hdr[16] = in[off++];
@@ -445,7 +446,7 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
   }
 
   /* The reserved masks use the previous segment's data length as the implicit delta. */
-  uint16_t old_data_len = (uint16_t)(util_read_be16(ip_hdr + 2u) - slot->hdr_len);
+  uint16_t old_data_len = (uint16_t)(util_read_be16(ip_hdr + 2u) - work_slot.hdr_len);
   uint8_t special = (uint8_t)(changes & (VJ_FLAG_NEW_S | VJ_FLAG_NEW_A | VJ_FLAG_NEW_W | VJ_FLAG_NEW_U));
   if (special == VJ_SPECIAL_I) {
     uint32_t seq = util_read_be32(tcp_hdr + 4u) + (uint32_t)old_data_len;
@@ -502,14 +503,14 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
       s->rx_toss = 1;
       return -1;
     }
-    slot->ip_id = (uint16_t)(slot->ip_id + di);
+    work_slot.ip_id = (uint16_t)(work_slot.ip_id + di);
   } else {
-    slot->ip_id = (uint16_t)(slot->ip_id + 1u);
+    work_slot.ip_id = (uint16_t)(work_slot.ip_id + 1u);
   }
-  util_write_be16(ip_hdr + 4u, slot->ip_id);
+  util_write_be16(ip_hdr + 4u, work_slot.ip_id);
 
   size_t payload_len = in_len - off;
-  size_t total_len = (size_t)slot->hdr_len + payload_len;
+  size_t total_len = (size_t)work_slot.hdr_len + payload_len;
   if (total_len > 65535u || total_len > cap) {
     s->rx_toss = 1;
     return -1;
@@ -518,6 +519,8 @@ int ppp_vj_decompress(ppp_vj_state_t *s, uint16_t proto, const uint8_t *in, size
   util_write_be16(ip_hdr + 2u, (uint16_t)total_len);
   vj_recompute_ipv4_checksum(ip_hdr, ihl);
 
+  *slot = work_slot;
+  s->rx_last_slot = slot_id;
   memcpy(out, slot->hdr, slot->hdr_len);
   if (payload_len > 0u)
     memcpy(out + slot->hdr_len, in + off, payload_len);

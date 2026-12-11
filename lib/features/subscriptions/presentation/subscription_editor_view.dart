@@ -1,6 +1,8 @@
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:tunnel_forge/app/theme/app_theme.dart';
+import 'package:tunnel_forge/app/ui/m3_dropdown_field.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/features/subscriptions/domain/subscription_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 
@@ -36,7 +38,6 @@ class SubscriptionEditorView extends StatefulWidget {
 
 class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
   static const int _kCustomFrequencyValue = -1;
-  static const double _kIntervalControlHeight = 56;
 
   late final TextEditingController _nameController;
   late final TextEditingController _urlController;
@@ -86,21 +87,7 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
   }
 
   InputDecoration _deco(BuildContext context, {String? label, String? hint}) {
-    final cs = Theme.of(context).colorScheme;
-    final radius = BorderRadius.circular(8);
-    final border = OutlineInputBorder(
-      borderRadius: radius,
-      borderSide: BorderSide(color: cs.outline),
-    );
-    return InputDecoration(
-      labelText: label,
-      hintText: hint,
-      border: border,
-      enabledBorder: border,
-      focusedBorder: border.copyWith(
-        borderSide: BorderSide(color: cs.primary, width: 2),
-      ),
-    );
+    return InputDecoration(labelText: label, hintText: hint);
   }
 
   String _presetLabel(int minutes, AppLocalizations t) {
@@ -231,24 +218,36 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
             title: Text(
               _isEditing ? t.editSubscription : t.subscriptionDetails,
             ),
-            leading: IconButton(
-              tooltip: t.close,
-              icon: const Icon(Icons.close),
-              onPressed: widget.submitting ? null : widget.onClose,
+            leading: Padding(
+              padding: const EdgeInsetsDirectional.only(start: 8),
+              child: Center(
+                child: IconButton.filledTonal(
+                  tooltip: t.close,
+                  style: IconButton.styleFrom(
+                    backgroundColor: cs.surfaceContainerHigh,
+                    foregroundColor: cs.onSurface,
+                  ),
+                  icon: const Icon(Icons.close),
+                  onPressed: widget.submitting ? null : widget.onClose,
+                ),
+              ),
             ),
             actions: [
-              TextButton(
-                key: const Key('subscription_save_button'),
-                onPressed: widget.submitting
-                    ? null
-                    : () => _handleSave(context),
-                child: Text(t.save),
+              Padding(
+                padding: const EdgeInsetsDirectional.only(end: 12),
+                child: FilledButton(
+                  key: const Key('subscription_save_button'),
+                  onPressed: widget.submitting
+                      ? null
+                      : () => _handleSave(context),
+                  child: Text(t.save),
+                ),
               ),
             ],
           ),
           body: SingleChildScrollView(
             keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-            padding: EdgeInsets.fromLTRB(16, 8, 16, 24 + safeBottom),
+            padding: EdgeInsets.fromLTRB(16, 10, 16, 24 + safeBottom),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
@@ -275,196 +274,210 @@ class _SubscriptionEditorViewState extends State<SubscriptionEditorView> {
                   ),
                   const SizedBox(height: 12),
                 ],
-                TextField(
-                  key: const Key('subscription_name_field'),
-                  controller: _nameController,
-                  enabled: !widget.submitting,
-                  textInputAction: TextInputAction.next,
-                  onChanged: (_) {
-                    if (_attemptedSubmit) setState(() {});
-                  },
-                  decoration: _deco(
-                    context,
-                    label: t.subscriptionName,
-                    hint: t.subscriptionNameHint,
-                  ).copyWith(errorText: nameError),
-                ),
-                const SizedBox(height: 12),
-                TextField(
-                  key: const Key('subscription_url_field'),
-                  controller: _urlController,
-                  enabled: !widget.submitting,
-                  keyboardType: TextInputType.url,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  onChanged: (_) => setState(() {}),
-                  decoration:
-                      _deco(
-                        context,
-                        label: t.subscriptionUrl,
-                        hint: t.subscriptionUrlHint,
-                      ).copyWith(
-                        errorText: urlError,
-                        helperText: showHttpWarning
-                            ? t.subscriptionHttpWarning
-                            : null,
-                        helperMaxLines: 2,
-                        helperStyle: showHttpWarning
-                            ? tt.bodySmall?.copyWith(
-                                color: semanticColors.connecting,
-                              )
-                            : null,
-                      ),
-                ),
-                const SizedBox(height: 12),
-                CheckboxListTile(
-                  key: const Key('subscription_auto_update_checkbox'),
-                  value: _autoUpdate,
-                  controlAffinity: ListTileControlAffinity.leading,
-                  contentPadding: EdgeInsets.zero,
-                  title: Text(t.autoUpdate),
-                  subtitle: Text(t.autoUpdateHelp),
-                  onChanged: widget.submitting
-                      ? null
-                      : (value) => setState(() => _autoUpdate = value ?? false),
-                ),
-                if (_autoUpdate) ...[
-                  const SizedBox(height: 12),
-                  InputDecorator(
-                    isEmpty: false,
-                    decoration: _deco(context, label: t.updateFrequency)
-                        .copyWith(
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 4,
+                M3SurfaceGroup(
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.all(16),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          TextField(
+                            key: const Key('subscription_name_field'),
+                            controller: _nameController,
+                            enabled: !widget.submitting,
+                            textInputAction: TextInputAction.next,
+                            onChanged: (_) {
+                              if (_attemptedSubmit) setState(() {});
+                            },
+                            decoration: _deco(
+                              context,
+                              label: t.subscriptionName,
+                              hint: t.subscriptionNameHint,
+                            ).copyWith(errorText: nameError),
                           ),
-                        ),
-                    child: DropdownButtonHideUnderline(
-                      child: DropdownButton<int>(
-                        key: const Key('subscription_frequency_dropdown'),
-                        value: _selectedFrequency,
-                        isExpanded: true,
-                        borderRadius: BorderRadius.circular(12),
-                        onChanged: widget.submitting
-                            ? null
-                            : (value) {
-                                if (value == null) return;
-                                setState(() {
-                                  _selectedFrequency = value;
-                                  if (value != _kCustomFrequencyValue) {
-                                    _customUnit = _unitForPreset(value);
-                                    _customValueController.text =
-                                        '${value ~/ _customUnit.minutesPerUnit}';
-                                  }
-                                });
-                              },
-                        items: [
-                          for (final preset
-                              in Subscription.presetIntervalsMinutes)
-                            DropdownMenuItem<int>(
-                              value: preset,
-                              child: Text(_presetLabel(preset, t)),
-                            ),
-                          DropdownMenuItem<int>(
-                            value: _kCustomFrequencyValue,
-                            child: Text(t.frequencyCustom),
+                          const SizedBox(height: 14),
+                          TextField(
+                            key: const Key('subscription_url_field'),
+                            controller: _urlController,
+                            enabled: !widget.submitting,
+                            keyboardType: TextInputType.url,
+                            autocorrect: false,
+                            enableSuggestions: false,
+                            onChanged: (_) => setState(() {}),
+                            decoration:
+                                _deco(
+                                  context,
+                                  label: t.subscriptionUrl,
+                                  hint: t.subscriptionUrlHint,
+                                ).copyWith(
+                                  errorText: urlError,
+                                  helperText: showHttpWarning
+                                      ? t.subscriptionHttpWarning
+                                      : null,
+                                  helperMaxLines: 2,
+                                  helperStyle: showHttpWarning
+                                      ? tt.bodySmall?.copyWith(
+                                          color: semanticColors.connecting,
+                                        )
+                                      : null,
+                                ),
                           ),
                         ],
                       ),
                     ),
-                  ),
-                  if (isCustom) ...[
-                    const SizedBox(height: 12),
-                    Builder(
-                      builder: (context) {
-                        final valueField = TextField(
-                          key: const Key('subscription_custom_interval_field'),
-                          controller: _customValueController,
-                          enabled: !widget.submitting,
-                          keyboardType: TextInputType.number,
-                          inputFormatters: <TextInputFormatter>[
-                            FilteringTextInputFormatter.digitsOnly,
-                          ],
-                          onChanged: (_) {
-                            if (_attemptedSubmit) setState(() {});
-                          },
-                          decoration: _deco(context, label: t.intervalValue)
-                              .copyWith(
-                                errorText: customError,
-                                errorMaxLines: 2,
-                                helperText: t.intervalHelperMinMinutes(
-                                  Subscription.minIntervalMinutes,
-                                ),
-                                helperMaxLines: 2,
-                              ),
-                        );
-                        final unitDropdown = ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minHeight: _kIntervalControlHeight,
+                  ],
+                ),
+                const SizedBox(height: 12),
+                M3SurfaceGroup(
+                  children: [
+                    Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        CheckboxListTile(
+                          key: const Key('subscription_auto_update_checkbox'),
+                          value: _autoUpdate,
+                          controlAffinity: ListTileControlAffinity.leading,
+                          contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 4,
                           ),
-                          child: InputDecorator(
-                            isEmpty: false,
-                            decoration: _deco(context, label: t.intervalUnit)
-                                .copyWith(
-                                  contentPadding: const EdgeInsets.symmetric(
-                                    horizontal: 12,
-                                    vertical: 4,
+                          title: Text(t.autoUpdate),
+                          subtitle: Text(t.autoUpdateHelp),
+                          onChanged: widget.submitting
+                              ? null
+                              : (value) => setState(
+                                  () => _autoUpdate = value ?? false,
+                                ),
+                        ),
+                        if (_autoUpdate) ...[
+                          Divider(
+                            height: 1,
+                            thickness: 1,
+                            color: MediaQuery.highContrastOf(context)
+                                ? cs.outline
+                                : cs.outlineVariant.withValues(alpha: 0.6),
+                          ),
+                          Padding(
+                            padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                M3DropdownField<int>(
+                                  key: const Key(
+                                    'subscription_frequency_dropdown',
                                   ),
+                                  label: t.updateFrequency,
+                                  value: _selectedFrequency,
+                                  items: [
+                                    ...Subscription.presetIntervalsMinutes,
+                                    _kCustomFrequencyValue,
+                                  ],
+                                  labelOf: (value) =>
+                                      value == _kCustomFrequencyValue
+                                      ? t.frequencyCustom
+                                      : _presetLabel(value, t),
+                                  enabled: !widget.submitting,
+                                  onChanged: (value) {
+                                    setState(() {
+                                      _selectedFrequency = value;
+                                      if (value != _kCustomFrequencyValue) {
+                                        _customUnit = _unitForPreset(value);
+                                        _customValueController.text =
+                                            '${value ~/ _customUnit.minutesPerUnit}';
+                                      }
+                                    });
+                                  },
                                 ),
-                            child: DropdownButtonHideUnderline(
-                              child: DropdownButton<SubscriptionIntervalUnit>(
-                                key: const Key(
-                                  'subscription_custom_unit_dropdown',
-                                ),
-                                value: _customUnit,
-                                isExpanded: true,
-                                borderRadius: BorderRadius.circular(12),
-                                onChanged: widget.submitting
-                                    ? null
-                                    : (value) {
-                                        if (value == null) return;
-                                        setState(() => _customUnit = value);
-                                      },
-                                items: SubscriptionIntervalUnit.orderedValues
-                                    .map(
-                                      (unit) => DropdownMenuItem(
-                                        value: unit,
-                                        child: Text(unit.localizedLabel(t)),
-                                      ),
-                                    )
-                                    .toList(growable: false),
-                              ),
+                                if (isCustom) ...[
+                                  const SizedBox(height: 12),
+                                  Builder(
+                                    builder: (context) {
+                                      final valueField = TextField(
+                                        key: const Key(
+                                          'subscription_custom_interval_field',
+                                        ),
+                                        controller: _customValueController,
+                                        enabled: !widget.submitting,
+                                        keyboardType: TextInputType.number,
+                                        inputFormatters: <TextInputFormatter>[
+                                          FilteringTextInputFormatter
+                                              .digitsOnly,
+                                        ],
+                                        onChanged: (_) {
+                                          if (_attemptedSubmit) setState(() {});
+                                        },
+                                        decoration:
+                                            _deco(
+                                              context,
+                                              label: t.intervalValue,
+                                            ).copyWith(
+                                              errorText: customError,
+                                              errorMaxLines: 2,
+                                              helperText: t
+                                                  .intervalHelperMinMinutes(
+                                                    Subscription
+                                                        .minIntervalMinutes,
+                                                  ),
+                                              helperMaxLines: 2,
+                                            ),
+                                      );
+                                      final unitDropdown =
+                                          M3DropdownField<
+                                            SubscriptionIntervalUnit
+                                          >(
+                                            key: const Key(
+                                              'subscription_custom_unit_dropdown',
+                                            ),
+                                            label: t.intervalUnit,
+                                            value: _customUnit,
+                                            items: SubscriptionIntervalUnit
+                                                .orderedValues,
+                                            labelOf: (unit) =>
+                                                unit.localizedLabel(t),
+                                            enabled: !widget.submitting,
+                                            onChanged: (value) => setState(
+                                              () => _customUnit = value,
+                                            ),
+                                          );
+                                      if (stackCustomInterval) {
+                                        return Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.stretch,
+                                          children: [
+                                            valueField,
+                                            const SizedBox(height: 12),
+                                            unitDropdown,
+                                          ],
+                                        );
+                                      }
+                                      return Row(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Expanded(child: valueField),
+                                          const SizedBox(width: 12),
+                                          ConstrainedBox(
+                                            constraints: const BoxConstraints(
+                                              minWidth: 132,
+                                              maxWidth: 164,
+                                            ),
+                                            child: IntrinsicWidth(
+                                              child: unitDropdown,
+                                            ),
+                                          ),
+                                        ],
+                                      );
+                                    },
+                                  ),
+                                ],
+                              ],
                             ),
                           ),
-                        );
-                        if (stackCustomInterval) {
-                          return Column(
-                            crossAxisAlignment: CrossAxisAlignment.stretch,
-                            children: [
-                              valueField,
-                              const SizedBox(height: 12),
-                              unitDropdown,
-                            ],
-                          );
-                        }
-                        return Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Expanded(child: valueField),
-                            const SizedBox(width: 12),
-                            ConstrainedBox(
-                              constraints: const BoxConstraints(
-                                minWidth: 132,
-                                maxWidth: 164,
-                              ),
-                              child: IntrinsicWidth(child: unitDropdown),
-                            ),
-                          ],
-                        );
-                      },
+                        ],
+                      ],
                     ),
                   ],
-                ],
+                ),
               ],
             ),
           ),

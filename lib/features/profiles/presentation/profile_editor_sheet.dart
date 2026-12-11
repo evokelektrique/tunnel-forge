@@ -4,13 +4,14 @@ import 'package:flutter/services.dart';
 import 'package:flutter_bloc/flutter_bloc.dart';
 
 import 'package:tunnel_forge/app/ui/app_scaffold_messenger.dart';
-import 'package:tunnel_forge/features/home/data/home_repositories_impl.dart';
-import 'package:tunnel_forge/features/home/domain/home_repositories.dart';
-import 'package:tunnel_forge/features/profile_form/presentation/bloc/profile_form_bloc.dart';
-import 'package:tunnel_forge/features/tunnel/data/vpn_client.dart';
-import 'package:tunnel_forge/l10n/app_localizations.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/app/ui/m3_dropdown_field.dart';
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
+import 'package:tunnel_forge/core/logging/diagnostics_log_store.dart';
+import 'package:tunnel_forge/features/profiles/data/certificate_parser.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
+import 'package:tunnel_forge/features/profiles/presentation/bloc/profile_form_bloc.dart';
+import 'package:tunnel_forge/l10n/app_localizations.dart';
 
 /// Modal sheet to view or edit one [Profile] and its stored secrets.
 class ProfileEditorSheet extends StatelessWidget {
@@ -23,18 +24,21 @@ class ProfileEditorSheet extends StatelessWidget {
     super.key,
     required this.profileId,
     required this.store,
-    this.logsRepository,
+    this.certificateParser,
+    this.logStore,
   });
 
   final String profileId;
   final ProfileStore store;
-  final LogsRepository? logsRepository;
+  final CertificateParser? certificateParser;
+  final DiagnosticsLogStore? logStore;
 
   static Future<bool> show(
     BuildContext context, {
     required String profileId,
     required ProfileStore store,
-    LogsRepository? logsRepository,
+    CertificateParser? certificateParser,
+    DiagnosticsLogStore? logStore,
   }) {
     final theme = Theme.of(context);
     final sheetColor =
@@ -53,7 +57,8 @@ class ProfileEditorSheet extends StatelessWidget {
       builder: (ctx) => ProfileEditorSheet(
         profileId: profileId,
         store: store,
-        logsRepository: logsRepository,
+        certificateParser: certificateParser,
+        logStore: logStore,
       ),
     ).then((value) => value ?? false);
   }
@@ -62,8 +67,9 @@ class ProfileEditorSheet extends StatelessWidget {
   Widget build(BuildContext context) {
     return BlocProvider(
       create: (_) => ProfileFormBloc(
-        ProfilesRepositoryImpl(store),
-        logsRepository: logsRepository,
+        store,
+        certificateParser: certificateParser,
+        logStore: logStore,
       )..add(ProfileFormStarted(profileId)),
       child: ProfileEditorView(
         onClose: () => Navigator.of(context).pop(false),
@@ -116,10 +122,11 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
   late final FocusNode _mtuFocusNode;
   late final List<FocusNode> _textInputFocusNodes;
   bool _anyTextInputFocused = false;
+  bool _pickingCert = false;
   bool _passwordVisible = false;
   bool _pskVisible = false;
-  bool _importingCert = false;
   int _lastMessageId = 0;
+  int _lastPassphraseRequestId = 0;
   String? _hydratedProfileId;
 
   @override
@@ -208,24 +215,40 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
 
   Widget _sectionHeader(BuildContext context, String text) {
     final theme = Theme.of(context);
-    return Semantics(
-      header: true,
-      child: Text(
-        text,
-        style: theme.textTheme.labelLarge?.copyWith(
-          color: theme.colorScheme.primary,
-          fontWeight: FontWeight.w600,
+    return Padding(
+      padding: const EdgeInsetsDirectional.fromSTEB(6, 2, 6, 8),
+      child: Semantics(
+        header: true,
+        child: Text(
+          text,
+          style: theme.textTheme.labelLarge?.copyWith(
+            color: theme.colorScheme.onSurfaceVariant,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
     );
   }
 
   Widget _sectionTitle(BuildContext context, String text) {
+    final theme = Theme.of(context);
     return Text(
       text,
-      style: Theme.of(
-        context,
-      ).textTheme.titleSmall?.copyWith(fontWeight: FontWeight.w600),
+      style: theme.textTheme.titleMedium?.copyWith(
+        fontWeight: FontWeight.w500,
+        color: theme.colorScheme.onSurface,
+      ),
+    );
+  }
+
+  Widget _hairlineDivider(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    return Divider(
+      height: 1,
+      thickness: 1,
+      color: MediaQuery.highContrastOf(context)
+          ? cs.outline
+          : cs.outlineVariant.withValues(alpha: 0.6),
     );
   }
 
@@ -298,37 +321,16 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required bool enabled,
     required ValueChanged<T> onChanged,
   }) {
-    return InputDecorator(
-      isEmpty: false,
-      decoration: InputDecoration(
-        labelText: label,
-        contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-        helperText: helperText,
-        helperMaxLines: 2,
-        errorText: errorText,
-        errorMaxLines: 2,
-      ),
-      child: DropdownButtonHideUnderline(
-        child: DropdownButton<T>(
-          key: dropdownKey,
-          value: value,
-          isExpanded: true,
-          borderRadius: BorderRadius.circular(12),
-          onChanged: enabled
-              ? (selected) {
-                  if (selected != null) onChanged(selected);
-                }
-              : null,
-          items: items
-              .map(
-                (item) => DropdownMenuItem<T>(
-                  value: item,
-                  child: Text(labelOf(item)),
-                ),
-              )
-              .toList(growable: false),
-        ),
-      ),
+    return M3DropdownField<T>(
+      key: dropdownKey,
+      label: label,
+      helperText: helperText,
+      errorText: errorText,
+      value: value,
+      items: items,
+      labelOf: labelOf,
+      enabled: enabled,
+      onChanged: onChanged,
     );
   }
 
@@ -353,74 +355,89 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         controller: controller,
         focusNode: focusNode,
         enabled: !dnsAutomatic,
-        keyboardType: TextInputType.text,
+        keyboardType: TextInputType.url,
+        autocorrect: false,
+        enableSuggestions: false,
         onChanged: onChanged,
         decoration: InputDecoration(
           labelText: label,
           hintText: hint,
           floatingLabelBehavior: FloatingLabelBehavior.always,
-          errorText: errorText,
-          errorMaxLines: 2,
+          error: errorText != null ? const SizedBox.shrink() : null,
         ),
       ),
     );
-    final protocolDropdown = Semantics(
-      label: t.dnsProtocolLabel(label),
-      child: InputDecorator(
-        key: ValueKey('dns_protocol_$label'),
-        isEmpty: false,
-        decoration: InputDecoration(
-          enabled: !dnsAutomatic,
-          labelText: stackVertically ? t.dnsProtocolLabel(label) : null,
-          contentPadding: const EdgeInsets.symmetric(
-            horizontal: 12,
-            vertical: 2,
-          ),
-        ),
-        child: DropdownButtonHideUnderline(
-          child: DropdownButton<DnsProtocol>(
-            value: protocol,
-            isExpanded: true,
-            alignment: AlignmentDirectional.centerStart,
-            borderRadius: BorderRadius.circular(12),
-            onChanged: dnsAutomatic ? null : onProtocolChanged,
-            items: DnsProtocol.orderedValues
-                .map(
-                  (value) => DropdownMenuItem<DnsProtocol>(
-                    value: value,
-                    child: Align(
-                      alignment: AlignmentDirectional.centerStart,
-                      child: Text(
-                        value.shortLabel,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
+    final protocolDropdown = M3DropdownField<DnsProtocol>(
+      key: ValueKey('dns_protocol_$label'),
+      label: stackVertically ? t.dnsProtocolLabel(label) : null,
+      sheetTitle: t.dnsProtocolLabel(label),
+      semanticsLabel: t.dnsProtocolLabel(label),
+      value: protocol,
+      items: DnsProtocol.orderedValues,
+      labelOf: (value) => value.shortLabel,
+      enabled: !dnsAutomatic,
+      expands: !stackVertically,
+      contentPadding: stackVertically
+          ? null
+          : const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      onChanged: onProtocolChanged,
+    );
+
+    final Widget controls = stackVertically
+        ? Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [hostField, const SizedBox(height: 10), protocolDropdown],
+          )
+        : IntrinsicHeight(
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Expanded(child: Center(child: hostField)),
+                const SizedBox(width: 12),
+                ConstrainedBox(
+                  constraints: const BoxConstraints(
+                    minWidth: 118,
+                    maxWidth: 148,
                   ),
-                )
-                .toList(growable: false),
-          ),
-        ),
-      ),
-    );
+                  child: IntrinsicWidth(child: protocolDropdown),
+                ),
+              ],
+            ),
+          );
 
-    if (stackVertically) {
-      return Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [hostField, const SizedBox(height: 10), protocolDropdown],
-      );
-    }
-
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
+    // Keep tree depth constant when errorText toggles so TextField never loses focus.
+    final theme = Theme.of(context);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Expanded(child: hostField),
-        const SizedBox(width: 12),
-        ConstrainedBox(
-          constraints: const BoxConstraints(minWidth: 118, maxWidth: 148),
-          child: IntrinsicWidth(child: protocolDropdown),
-        ),
+        controls,
+        if (errorText != null)
+          Padding(
+            padding: const EdgeInsetsDirectional.fromSTEB(12, 4, 12, 0),
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                errorText,
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: theme.colorScheme.error,
+                ),
+              ),
+            ),
+          ),
       ],
     );
+  }
+
+  String _dnsHint(DnsProtocol protocol, {required bool isPrimary}) {
+    return switch (protocol) {
+      DnsProtocol.dnsOverUdp ||
+      DnsProtocol.dnsOverTcp => isPrimary ? '1.1.1.1' : '8.8.8.8',
+      DnsProtocol.dnsOverTls => isPrimary ? 'dns.google' : 'one.one.one.one',
+      DnsProtocol.dnsOverHttps =>
+        isPrimary
+            ? 'https://dns.google/dns-query'
+            : 'https://cloudflare-dns.com/dns-query',
+    };
   }
 
   Widget _dnsSection(
@@ -429,18 +446,10 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     ThemeData theme,
     TextTheme tt,
   ) {
-    final t = AppL10n.of(context);
     return Column(
       key: const Key('dns_servers_section'),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          t.dnsHelp,
-          style: tt.bodySmall?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        const SizedBox(height: 12),
         _dnsRow(
           context: context,
           controller: _dns1Controller,
@@ -448,13 +457,15 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           protocol: state.dns1Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 1',
-          hint: t.dns1Hint,
+          hint: _dnsHint(state.dns1Protocol, isPrimary: true),
           errorText: state.dns1ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns1Changed(value),
+            ProfileFormDraftUpdated(dns1: value),
           ),
           onProtocolChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns1ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
+            ProfileFormDraftUpdated(
+              dns1Protocol: value ?? DnsProtocol.dnsOverUdp,
+            ),
           ),
         ),
         const SizedBox(height: 14),
@@ -465,13 +476,15 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
           protocol: state.dns2Protocol,
           dnsAutomatic: state.dnsAutomatic,
           label: 'DNS 2',
-          hint: t.dns2Hint,
+          hint: _dnsHint(state.dns2Protocol, isPrimary: false),
           errorText: state.dns2ErrorText,
           onChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns2Changed(value),
+            ProfileFormDraftUpdated(dns2: value),
           ),
           onProtocolChanged: (value) => context.read<ProfileFormBloc>().add(
-            ProfileFormDns2ProtocolChanged(value ?? DnsProtocol.dnsOverUdp),
+            ProfileFormDraftUpdated(
+              dns2Protocol: value ?? DnsProtocol.dnsOverUdp,
+            ),
           ),
         ),
       ],
@@ -535,25 +548,18 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     );
   }
 
-  Widget _buildTabList({
-    required List<Widget> items,
+  Widget _buildSectionsList({
+    required List<Widget> sections,
     required double safeBottom,
   }) {
-    final children = <Widget>[];
-    for (var i = 0; i < items.length; i++) {
-      if (i > 0) {
-        children.add(const Divider(height: 1, indent: 16, endIndent: 16));
-      }
-      children.add(items[i]);
-    }
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       excludeFromSemantics: true,
       onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
       child: ListView(
         keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
-        padding: EdgeInsets.only(top: 4, bottom: 24 + safeBottom),
-        children: children,
+        padding: EdgeInsets.fromLTRB(16, 10, 16, 24 + safeBottom),
+        children: sections,
       ),
     );
   }
@@ -565,93 +571,85 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required double safeBottom,
   }) {
     final enabled = !(state.loading || state.saving);
-    return _buildTabList(
+    return _buildSectionsList(
       safeBottom: safeBottom,
-      items: [
-        Padding(
-          padding: _kSectionPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _guardTextFieldFromTabSwipe(
-                focusNode: _displayNameFocusNode,
-                child: TextField(
-                  controller: _displayNameController,
-                  focusNode: _displayNameFocusNode,
-                  textInputAction: TextInputAction.next,
-                  onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormDisplayNameChanged(value),
+      sections: [
+        M3SurfaceGroup(
+          children: [
+            Padding(
+              padding: _kSectionPadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _guardTextFieldFromTabSwipe(
+                    focusNode: _displayNameFocusNode,
+                    child: TextField(
+                      controller: _displayNameController,
+                      focusNode: _displayNameFocusNode,
+                      textInputAction: TextInputAction.next,
+                      onChanged: (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(displayName: value),
+                      ),
+                      decoration: InputDecoration(
+                        labelText: t.name,
+                        hintText: t.nameHint,
+                      ),
+                    ),
                   ),
-                  decoration: InputDecoration(
-                    labelText: t.name,
-                    hintText: t.nameHint,
+                  const SizedBox(height: 14),
+                  _settingDropdown<TunnelProtocol>(
+                    dropdownKey: const Key('protocol_dropdown'),
+                    label: t.protocol,
+                    value: state.protocol,
+                    items: TunnelProtocol.orderedValues,
+                    labelOf: (value) => value.localizedDropdownLabel(t),
+                    enabled: enabled,
+                    onChanged: (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormDraftUpdated(protocol: value),
+                    ),
                   ),
-                ),
+                  if (state.protocol == TunnelProtocol.l2tpv3 &&
+                      state.rootDetected) ...[
+                    const SizedBox(height: 14),
+                    _settingDropdown<L2tpv3Mode>(
+                      dropdownKey: const Key('l2tpv3_mode_dropdown'),
+                      label: t.l2tpv3Mode,
+                      helperText: t.l2tpv3ModeHelp,
+                      value: state.l2tpv3Mode,
+                      items: L2tpv3Mode.orderedValues,
+                      labelOf: (value) => value.localizedDropdownLabel(t),
+                      enabled: enabled,
+                      onChanged: (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(l2tpv3Mode: value),
+                      ),
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  _guardTextFieldFromTabSwipe(
+                    focusNode: _serverFocusNode,
+                    child: TextField(
+                      controller: _serverController,
+                      focusNode: _serverFocusNode,
+                      textInputAction: TextInputAction.next,
+                      keyboardType: TextInputType.url,
+                      onChanged: (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(server: value),
+                      ),
+                      decoration: InputDecoration(
+                        labelText: t.server,
+                        hintText: t.serverHint,
+                        errorText: state.serverErrorText,
+                        errorMaxLines: 2,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              const SizedBox(height: 14),
-              _settingDropdown<TunnelProtocol>(
-                dropdownKey: const Key('protocol_dropdown'),
-                label: t.protocol,
-                value: state.protocol,
-                items: TunnelProtocol.orderedValues,
-                labelOf: (value) => value.localizedDropdownLabel(t),
-                enabled: enabled,
-                onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormProtocolChanged(value),
-                ),
-              ),
-              if (state.protocol == TunnelProtocol.l2tpv3 &&
-                  state.rootDetected) ...[
-                const SizedBox(height: 14),
-                _settingDropdown<L2tpv3Mode>(
-                  dropdownKey: const Key('l2tpv3_mode_dropdown'),
-                  label: t.l2tpv3Mode,
-                  helperText: t.l2tpv3ModeHelp,
-                  value: state.l2tpv3Mode,
-                  items: L2tpv3Mode.orderedValues,
-                  labelOf: (value) => value.localizedDropdownLabel(t),
-                  enabled: enabled,
-                  onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormL2tpv3ModeChanged(value),
-                  ),
-                ),
-              ],
-              const SizedBox(height: 14),
-              _guardTextFieldFromTabSwipe(
-                focusNode: _serverFocusNode,
-                child: TextField(
-                  controller: _serverController,
-                  focusNode: _serverFocusNode,
-                  textInputAction: TextInputAction.next,
-                  keyboardType: TextInputType.url,
-                  onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormServerChanged(value),
-                  ),
-                  decoration: InputDecoration(
-                    labelText: t.server,
-                    hintText: t.serverHint,
-                    errorText: state.serverErrorText,
-                    errorMaxLines: 2,
-                  ),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
       ],
     );
-  }
-
-  String _localizedCertParseError(
-    AppLocalizations t,
-    CertificateParseException error,
-  ) {
-    return switch (error.code) {
-      CertificateParseException.wrongPassword => t.certImportWrongPassword,
-      CertificateParseException.noRsaKey => t.certImportNoRsaKey,
-      CertificateParseException.keyMismatch => t.certImportKeyMismatch,
-      _ => t.certImportInvalidFormat,
-    };
   }
 
   Future<String?> _promptCertPassphrase(
@@ -730,125 +728,45 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     }
   }
 
-  Future<Uint8List?> _pickCertFileBytes(BuildContext context) async {
-    final file = await FilePicker.pickFile(type: FileType.any);
-    if (!mounted || file == null) return null;
-    final bytes = await file.readAsBytes();
-    if (!mounted) return null;
-    if (bytes.isEmpty) {
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).couldNotReadSelectedFile,
-        error: true,
-      );
-      return null;
-    }
-    return bytes;
-  }
-
-  Future<void> _importPkcs12(BuildContext context) async {
-    if (_importingCert) return;
+  Future<void> _handlePassphrasePrompt(
+    BuildContext context,
+    PendingCertPassphrase prompt,
+  ) async {
     final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
-    try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      String? password = '';
-      String? dialogError;
-      while (mounted) {
-        try {
-          final parsed = await VpnClient.parsePkcs12(bytes, password: password);
-          if (!mounted) return;
-          bloc.add(
-            ProfileFormPkcs12Imported(
-              clientCert: parsed.clientCertPem,
-              clientKey: parsed.clientKeyPem,
-              caCert: parsed.caCertPem,
-              clientCertSummary: parsed.clientCertSummary,
-              caCertSummary: parsed.caCertSummary,
-            ),
-          );
-          showAppSnackBar(
-            this.context,
-            AppL10n.of(this.context).certImportSuccess,
-          );
-          return;
-        } on CertificateParseException catch (error) {
-          if (!mounted) return;
-          final t = AppL10n.of(this.context);
-          if (error.code == CertificateParseException.wrongPassword) {
-            final nextPassword = await _promptCertPassphrase(
-              this.context,
-              errorText: dialogError,
-            );
-            if (nextPassword == null) return;
-            password = nextPassword;
-            dialogError = t.certImportWrongPassword;
-            continue;
-          }
-          showAppSnackBar(
-            this.context,
-            _localizedCertParseError(t, error),
-            error: true,
-          );
-          return;
-        }
-      }
-    } catch (_) {
-      if (!mounted) return;
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).certImportInvalidFormat,
-        error: true,
-      );
-    } finally {
-      if (mounted) setState(() => _importingCert = false);
+    final password = await _promptCertPassphrase(
+      context,
+      errorText: prompt.errorText,
+    );
+    if (!mounted) return;
+    if (password == null) {
+      bloc.add(const ProfileFormCertPassphraseCancelled());
+    } else {
+      bloc.add(ProfileFormCertPassphraseSubmitted(password));
     }
   }
 
-  Future<void> _importX509Cert(
-    BuildContext context, {
-    required bool isCa,
-  }) async {
-    if (_importingCert) return;
+  Future<void> _pickAndDispatchCert(
+    BuildContext context,
+    ProfileFormEvent Function(Uint8List bytes) eventBuilder,
+  ) async {
     final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
+    if (_pickingCert || bloc.state.importingCert) return;
+    _pickingCert = true;
     try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      final parsed = await VpnClient.parseX509Cert(bytes);
-      if (!mounted) return;
-      if (isCa) {
-        bloc.add(
-          ProfileFormCaCertImported(
-            caCert: parsed.certPem,
-            summary: parsed.summary,
-          ),
-        );
+      final file = await FilePicker.pickFile(type: FileType.any);
+      if (!mounted || file == null) return;
+      final knownSize = file.lengthSync();
+      if (knownSize != null && knownSize > 128 * 1024) {
         showAppSnackBar(
           this.context,
-          AppL10n.of(this.context).caCertImportSuccess,
+          AppL10n.of(this.context).certImportInvalidFormat,
+          error: true,
         );
-      } else {
-        bloc.add(
-          ProfileFormClientCertImported(
-            clientCert: parsed.certPem,
-            summary: parsed.summary,
-          ),
-        );
-        showAppSnackBar(
-          this.context,
-          AppL10n.of(this.context).certImportSuccess,
-        );
+        return;
       }
-    } on CertificateParseException catch (error) {
+      final bytes = await file.readAsBytes();
       if (!mounted) return;
-      final t = AppL10n.of(this.context);
-      showAppSnackBar(
-        this.context,
-        _localizedCertParseError(t, error),
-        error: true,
-      );
+      bloc.add(eventBuilder(bytes));
     } catch (_) {
       if (!mounted) return;
       showAppSnackBar(
@@ -857,64 +775,7 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
         error: true,
       );
     } finally {
-      if (mounted) setState(() => _importingCert = false);
-    }
-  }
-
-  Future<void> _importPrivateKey(BuildContext context) async {
-    if (_importingCert) return;
-    final bloc = context.read<ProfileFormBloc>();
-    setState(() => _importingCert = true);
-    try {
-      final bytes = await _pickCertFileBytes(context);
-      if (bytes == null || !mounted) return;
-      final expectedCertPem = bloc.state.clientCert;
-      String? password;
-      String? dialogError;
-      while (mounted) {
-        try {
-          final keyPem = await VpnClient.parsePrivateKey(
-            bytes,
-            password: password,
-            expectedCertPem: expectedCertPem.isEmpty ? null : expectedCertPem,
-          );
-          if (!mounted) return;
-          bloc.add(ProfileFormClientKeyImported(keyPem));
-          showAppSnackBar(
-            this.context,
-            AppL10n.of(this.context).certKeyImportSuccess,
-          );
-          return;
-        } on CertificateParseException catch (error) {
-          if (!mounted) return;
-          final t = AppL10n.of(this.context);
-          if (error.code == CertificateParseException.wrongPassword) {
-            final nextPassword = await _promptCertPassphrase(
-              this.context,
-              errorText: dialogError,
-            );
-            if (nextPassword == null) return;
-            password = nextPassword;
-            dialogError = t.certImportWrongPassword;
-            continue;
-          }
-          showAppSnackBar(
-            this.context,
-            _localizedCertParseError(t, error),
-            error: true,
-          );
-          return;
-        }
-      }
-    } catch (_) {
-      if (!mounted) return;
-      showAppSnackBar(
-        this.context,
-        AppL10n.of(this.context).certImportInvalidFormat,
-        error: true,
-      );
-    } finally {
-      if (mounted) setState(() => _importingCert = false);
+      _pickingCert = false;
     }
   }
 
@@ -1009,192 +870,239 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     final hasClientCert = state.clientCert.trim().isNotEmpty;
     final hasClientKey = state.clientKey.trim().isNotEmpty;
     final hasCaCert = state.caCert.trim().isNotEmpty;
-    final buttonsEnabled = enabled && !_importingCert;
+    final buttonsEnabled = enabled && !state.importingCert;
 
-    return Padding(
-      padding: _kSectionPadding,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          _sectionHeader(context, 'IPsec'),
-          const SizedBox(height: 12),
-          _settingDropdown<IpsecAuthMethod>(
-            dropdownKey: const Key('ipsec_auth_dropdown'),
-            label: t.ipsecAuthentication,
-            helperText: state.ipsecAuth.localizedHelperText(t),
-            value: state.ipsecAuth,
-            items: IpsecAuthMethod.orderedValues,
-            labelOf: (value) => value.localizedDropdownLabel(t),
-            enabled: enabled,
-            onChanged: (value) => context.read<ProfileFormBloc>().add(
-              ProfileFormIpsecAuthChanged(value),
-            ),
-          ),
-          if (state.ipsecAuth == IpsecAuthMethod.psk) ...[
-            const SizedBox(height: 14),
-            _secretField(
-              fieldKey: const Key('ipsec_psk_field'),
-              controller: _pskController,
-              focusNode: _pskFocusNode,
-              label: t.ipsecPsk,
-              hint: t.ipsecPskHint,
-              errorText: state.pskErrorText,
-              visible: _pskVisible,
-              showTooltip: t.showIpsecPsk,
-              hideTooltip: t.hideIpsecPsk,
-              onToggle: () => setState(() => _pskVisible = !_pskVisible),
-              onChanged: (value) => context.read<ProfileFormBloc>().add(
-                ProfileFormPskChanged(value),
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _sectionHeader(context, 'IPsec'),
+        M3SurfaceGroup(
+          children: [
+            Padding(
+              padding: _kSectionPadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _settingDropdown<IpsecAuthMethod>(
+                    dropdownKey: const Key('ipsec_auth_dropdown'),
+                    label: t.ipsecAuthentication,
+                    helperText: state.ipsecAuth.localizedHelperText(t),
+                    value: state.ipsecAuth,
+                    items: IpsecAuthMethod.orderedValues,
+                    labelOf: (value) => value.localizedDropdownLabel(t),
+                    enabled: enabled,
+                    onChanged: (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormDraftUpdated(ipsecAuth: value),
+                    ),
+                  ),
+                  if (state.ipsecAuth == IpsecAuthMethod.psk) ...[
+                    const SizedBox(height: 14),
+                    _hairlineDivider(context),
+                    const SizedBox(height: 14),
+                    _secretField(
+                      fieldKey: const Key('ipsec_psk_field'),
+                      controller: _pskController,
+                      focusNode: _pskFocusNode,
+                      label: t.ipsecPsk,
+                      hint: t.ipsecPskHint,
+                      errorText: state.pskErrorText,
+                      visible: _pskVisible,
+                      showTooltip: t.showIpsecPsk,
+                      hideTooltip: t.hideIpsecPsk,
+                      onToggle: () =>
+                          setState(() => _pskVisible = !_pskVisible),
+                      onChanged: (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(psk: value),
+                      ),
+                    ),
+                  ] else if (state.ipsecAuth ==
+                      IpsecAuthMethod.certificate) ...[
+                    const SizedBox(height: 14),
+                    _hairlineDivider(context),
+                    const SizedBox(height: 14),
+                    FilledButton.tonalIcon(
+                      key: const Key('import_pkcs12_button'),
+                      style: FilledButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                      ),
+                      onPressed: buttonsEnabled
+                          ? () => _pickAndDispatchCert(
+                              context,
+                              ProfileFormPkcs12Picked.new,
+                            )
+                          : null,
+                      icon: const Icon(Icons.file_open_outlined),
+                      label: Text(t.importPkcs12Bundle),
+                    ),
+                    _sectionSubtitle(context, t.importPkcs12BundleHelp),
+                    const SizedBox(height: 14),
+                    _buildCertificateCard(
+                      context,
+                      cardKey: const Key('client_cert_card'),
+                      title: t.clientCertificateTitle,
+                      errorText: state.certErrorText,
+                      statusRows: [
+                        _buildCertStatusRow(
+                          context,
+                          icon: hasClientCert
+                              ? Icons.verified_user_outlined
+                              : Icons.badge_outlined,
+                          iconColor: hasClientCert
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                          text: hasClientCert
+                              ? (state.clientCertSummary.isNotEmpty
+                                    ? state.clientCertSummary
+                                    : t.clientCertificateImportedFallback)
+                              : t.clientCertificateNotImported,
+                          textStyle: theme.textTheme.bodyMedium?.copyWith(
+                            color: hasClientCert
+                                ? cs.onSurface
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        _buildCertStatusRow(
+                          context,
+                          icon: hasClientKey
+                              ? Icons.key_outlined
+                              : Icons.key_off_outlined,
+                          iconColor: hasClientKey
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                          text: hasClientKey
+                              ? t.clientKeyPresent
+                              : t.clientKeyMissing,
+                          textStyle: theme.textTheme.bodySmall?.copyWith(
+                            color: hasClientKey
+                                ? cs.onSurface
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      actions: [
+                        OutlinedButton.icon(
+                          key: const Key('import_client_cert_button'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                          ),
+                          onPressed: buttonsEnabled
+                              ? () => _pickAndDispatchCert(
+                                  context,
+                                  ProfileFormClientCertPicked.new,
+                                )
+                              : null,
+                          icon: const Icon(
+                            Icons.description_outlined,
+                            size: 18,
+                          ),
+                          label: Text(t.importClientCert),
+                        ),
+                        OutlinedButton.icon(
+                          key: const Key('import_client_key_button'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                          ),
+                          onPressed: buttonsEnabled
+                              ? () => _pickAndDispatchCert(
+                                  context,
+                                  ProfileFormClientKeyPicked.new,
+                                )
+                              : null,
+                          icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                          label: Text(t.importPrivateKey),
+                        ),
+                        if (hasClientCert || hasClientKey)
+                          TextButton(
+                            key: const Key('clear_client_cert_button'),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                            ),
+                            onPressed: buttonsEnabled
+                                ? () => context.read<ProfileFormBloc>().add(
+                                    const ProfileFormClientCertCleared(),
+                                  )
+                                : null,
+                            child: Text(t.clearAction),
+                          ),
+                      ],
+                    ),
+                    const SizedBox(height: 12),
+                    _buildCertificateCard(
+                      context,
+                      cardKey: const Key('ca_cert_card'),
+                      title: t.caCertificateTitle,
+                      statusRows: [
+                        _buildCertStatusRow(
+                          context,
+                          icon: hasCaCert
+                              ? Icons.account_balance_outlined
+                              : Icons.shield_outlined,
+                          iconColor: hasCaCert
+                              ? cs.primary
+                              : cs.onSurfaceVariant,
+                          text: hasCaCert
+                              ? (state.caCertSummary.isNotEmpty
+                                    ? state.caCertSummary
+                                    : t.caCertificateImportedFallback)
+                              : t.caCertificateSystemFallback,
+                          textStyle: theme.textTheme.bodyMedium?.copyWith(
+                            color: hasCaCert
+                                ? cs.onSurface
+                                : cs.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                      actions: [
+                        OutlinedButton.icon(
+                          key: const Key('import_ca_cert_button'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                          ),
+                          onPressed: buttonsEnabled
+                              ? () => _pickAndDispatchCert(
+                                  context,
+                                  ProfileFormCaCertPicked.new,
+                                )
+                              : null,
+                          icon: const Icon(Icons.verified_outlined, size: 18),
+                          label: Text(t.importCaCert),
+                        ),
+                        if (hasCaCert)
+                          TextButton(
+                            key: const Key('clear_ca_cert_button'),
+                            style: TextButton.styleFrom(
+                              minimumSize: const Size(48, 48),
+                            ),
+                            onPressed: buttonsEnabled
+                                ? () => context.read<ProfileFormBloc>().add(
+                                    const ProfileFormCaCertCleared(),
+                                  )
+                                : null,
+                            child: Text(t.clearAction),
+                          ),
+                      ],
+                    ),
+                  ],
+                ],
               ),
             ),
-          ] else if (state.ipsecAuth == IpsecAuthMethod.certificate) ...[
-            const SizedBox(height: 14),
-            FilledButton.tonalIcon(
-              key: const Key('import_pkcs12_button'),
-              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
-              onPressed: buttonsEnabled ? () => _importPkcs12(context) : null,
-              icon: const Icon(Icons.file_open_outlined),
-              label: Text(t.importPkcs12Bundle),
-            ),
-            _sectionSubtitle(context, t.importPkcs12BundleHelp),
-            const SizedBox(height: 14),
-            _buildCertificateCard(
-              context,
-              cardKey: const Key('client_cert_card'),
-              title: t.clientCertificateTitle,
-              errorText: state.certErrorText,
-              statusRows: [
-                _buildCertStatusRow(
-                  context,
-                  icon: hasClientCert
-                      ? Icons.verified_user_outlined
-                      : Icons.badge_outlined,
-                  iconColor: hasClientCert ? cs.primary : cs.onSurfaceVariant,
-                  text: hasClientCert
-                      ? (state.clientCertSummary.isNotEmpty
-                            ? state.clientCertSummary
-                            : t.clientCertificateImportedFallback)
-                      : t.clientCertificateNotImported,
-                  textStyle: theme.textTheme.bodyMedium?.copyWith(
-                    color: hasClientCert ? cs.onSurface : cs.onSurfaceVariant,
-                  ),
-                ),
-                const SizedBox(height: 6),
-                _buildCertStatusRow(
-                  context,
-                  icon: hasClientKey
-                      ? Icons.key_outlined
-                      : Icons.key_off_outlined,
-                  iconColor: hasClientKey ? cs.primary : cs.onSurfaceVariant,
-                  text: hasClientKey ? t.clientKeyPresent : t.clientKeyMissing,
-                  textStyle: theme.textTheme.bodySmall?.copyWith(
-                    color: hasClientKey ? cs.onSurface : cs.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              actions: [
-                OutlinedButton.icon(
-                  key: const Key('import_client_cert_button'),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                  ),
-                  onPressed: buttonsEnabled
-                      ? () => _importX509Cert(context, isCa: false)
-                      : null,
-                  icon: const Icon(Icons.description_outlined, size: 18),
-                  label: Text(t.importClientCert),
-                ),
-                OutlinedButton.icon(
-                  key: const Key('import_client_key_button'),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                  ),
-                  onPressed: buttonsEnabled
-                      ? () => _importPrivateKey(context)
-                      : null,
-                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
-                  label: Text(t.importPrivateKey),
-                ),
-                if (hasClientCert || hasClientKey)
-                  TextButton(
-                    key: const Key('clear_client_cert_button'),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                    ),
-                    onPressed: buttonsEnabled
-                        ? () => context.read<ProfileFormBloc>().add(
-                            const ProfileFormClientCertCleared(),
-                          )
-                        : null,
-                    child: Text(t.clearAction),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 12),
-            _buildCertificateCard(
-              context,
-              cardKey: const Key('ca_cert_card'),
-              title: t.caCertificateTitle,
-              statusRows: [
-                _buildCertStatusRow(
-                  context,
-                  icon: hasCaCert
-                      ? Icons.account_balance_outlined
-                      : Icons.shield_outlined,
-                  iconColor: hasCaCert ? cs.primary : cs.onSurfaceVariant,
-                  text: hasCaCert
-                      ? (state.caCertSummary.isNotEmpty
-                            ? state.caCertSummary
-                            : t.caCertificateImportedFallback)
-                      : t.caCertificateSystemFallback,
-                  textStyle: theme.textTheme.bodyMedium?.copyWith(
-                    color: hasCaCert ? cs.onSurface : cs.onSurfaceVariant,
-                  ),
-                ),
-              ],
-              actions: [
-                OutlinedButton.icon(
-                  key: const Key('import_ca_cert_button'),
-                  style: OutlinedButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                  ),
-                  onPressed: buttonsEnabled
-                      ? () => _importX509Cert(context, isCa: true)
-                      : null,
-                  icon: const Icon(Icons.verified_outlined, size: 18),
-                  label: Text(t.importCaCert),
-                ),
-                if (hasCaCert)
-                  TextButton(
-                    key: const Key('clear_ca_cert_button'),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                    ),
-                    onPressed: buttonsEnabled
-                        ? () => context.read<ProfileFormBloc>().add(
-                            const ProfileFormCaCertCleared(),
-                          )
-                        : null,
-                    child: Text(t.clearAction),
-                  ),
-              ],
-            ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              key: const Key('verify_server_cert_switch'),
-              value: state.verifyServerCert,
-              contentPadding: EdgeInsets.zero,
-              title: _sectionTitle(context, t.verifyServerCertTitle),
-              subtitle: _sectionSubtitle(context, t.verifyServerCertHelp),
-              onChanged: !enabled
-                  ? null
-                  : (value) => context.read<ProfileFormBloc>().add(
-                      ProfileFormVerifyServerCertChanged(value),
-                    ),
-            ),
+            if (state.ipsecAuth == IpsecAuthMethod.certificate)
+              SwitchListTile(
+                key: const Key('verify_server_cert_switch'),
+                value: state.verifyServerCert,
+                contentPadding: _kTilePadding,
+                title: _sectionTitle(context, t.verifyServerCertTitle),
+                subtitle: _sectionSubtitle(context, t.verifyServerCertHelp),
+                onChanged: !enabled
+                    ? null
+                    : (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(verifyServerCert: value),
+                      ),
+              ),
           ],
-        ],
-      ),
+        ),
+      ],
     );
   }
 
@@ -1205,85 +1113,95 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required double safeBottom,
   }) {
     final enabled = !(state.loading || state.saving);
-    return _buildTabList(
+    return _buildSectionsList(
       safeBottom: safeBottom,
-      items: [
-        Padding(
-          padding: _kSectionPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
+      sections: [
+        _sectionHeader(context, t.authentication),
+        M3SurfaceGroup(
+          children: [
+            Padding(
+              padding: _kSectionPadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  _guardTextFieldFromTabSwipe(
+                    focusNode: _userFocusNode,
+                    child: TextField(
+                      key: const Key('username_field'),
+                      controller: _userController,
+                      focusNode: _userFocusNode,
+                      textInputAction: TextInputAction.next,
+                      onChanged: (value) => context.read<ProfileFormBloc>().add(
+                        ProfileFormDraftUpdated(user: value),
+                      ),
+                      decoration: InputDecoration(
+                        labelText: t.username,
+                        errorText: state.userErrorText,
+                        errorMaxLines: 2,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  _secretField(
+                    fieldKey: const Key('password_field'),
+                    controller: _passwordController,
+                    focusNode: _passwordFocusNode,
+                    label: t.password,
+                    errorText: state.passwordErrorText,
+                    helperText: state.passwordHelperText,
+                    visible: _passwordVisible,
+                    showTooltip: t.showPassword,
+                    hideTooltip: t.hidePassword,
+                    onToggle: () =>
+                        setState(() => _passwordVisible = !_passwordVisible),
+                    onChanged: (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormDraftUpdated(password: value),
+                    ),
+                  ),
+                  const SizedBox(height: 14),
+                  _settingDropdown<PppAuthMethod>(
+                    dropdownKey: const Key('ppp_auth_dropdown'),
+                    label: t.pppAuthentication,
+                    helperText: state.pppAuth.localizedHelperText(t),
+                    value: state.pppAuth,
+                    items: PppAuthMethod.orderedValues,
+                    labelOf: (value) => value.localizedDropdownLabel(t),
+                    enabled: enabled,
+                    onChanged: (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormDraftUpdated(pppAuth: value),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        if (!state.protocol.isPptp)
+          _buildIpsecSection(context, state, t, enabled: enabled)
+        else ...[
+          _sectionHeader(context, t.mppe),
+          M3SurfaceGroup(
             children: [
-              _sectionHeader(context, t.authentication),
-              const SizedBox(height: 12),
-              _guardTextFieldFromTabSwipe(
-                focusNode: _userFocusNode,
-                child: TextField(
-                  key: const Key('username_field'),
-                  controller: _userController,
-                  focusNode: _userFocusNode,
-                  textInputAction: TextInputAction.next,
+              Padding(
+                padding: _kSectionPadding,
+                child: _settingDropdown<MppeMode>(
+                  dropdownKey: const Key('mppe_dropdown'),
+                  label: t.mppe,
+                  helperText: state.mppeMode.localizedHelperText(t),
+                  errorText: state.mppeErrorText,
+                  value: state.mppeMode,
+                  items: MppeMode.orderedValues,
+                  labelOf: (value) => value.localizedDropdownLabel(t),
+                  enabled: enabled,
                   onChanged: (value) => context.read<ProfileFormBloc>().add(
-                    ProfileFormUserChanged(value),
+                    ProfileFormDraftUpdated(mppeMode: value),
                   ),
-                  decoration: InputDecoration(
-                    labelText: t.username,
-                    errorText: state.userErrorText,
-                    errorMaxLines: 2,
-                  ),
-                ),
-              ),
-              const SizedBox(height: 14),
-              _secretField(
-                fieldKey: const Key('password_field'),
-                controller: _passwordController,
-                focusNode: _passwordFocusNode,
-                label: t.password,
-                errorText: state.passwordErrorText,
-                helperText: state.passwordHelperText,
-                visible: _passwordVisible,
-                showTooltip: t.showPassword,
-                hideTooltip: t.hidePassword,
-                onToggle: () =>
-                    setState(() => _passwordVisible = !_passwordVisible),
-                onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormPasswordChanged(value),
-                ),
-              ),
-              const SizedBox(height: 14),
-              _settingDropdown<PppAuthMethod>(
-                dropdownKey: const Key('ppp_auth_dropdown'),
-                label: t.pppAuthentication,
-                helperText: state.pppAuth.localizedHelperText(t),
-                value: state.pppAuth,
-                items: PppAuthMethod.orderedValues,
-                labelOf: (value) => value.localizedDropdownLabel(t),
-                enabled: enabled,
-                onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormPppAuthChanged(value),
                 ),
               ),
             ],
           ),
-        ),
-        if (!state.protocol.isPptp)
-          _buildIpsecSection(context, state, t, enabled: enabled)
-        else
-          Padding(
-            padding: _kSectionPadding,
-            child: _settingDropdown<MppeMode>(
-              dropdownKey: const Key('mppe_dropdown'),
-              label: t.mppe,
-              helperText: state.mppeMode.localizedHelperText(t),
-              errorText: state.mppeErrorText,
-              value: state.mppeMode,
-              items: MppeMode.orderedValues,
-              labelOf: (value) => value.localizedDropdownLabel(t),
-              enabled: enabled,
-              onChanged: (value) => context.read<ProfileFormBloc>().add(
-                ProfileFormMppeModeChanged(value),
-              ),
-            ),
-          ),
+        ],
       ],
     );
   }
@@ -1298,108 +1216,103 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
     required double safeBottom,
   }) {
     final enabled = !(state.loading || state.saving);
-    return _buildTabList(
+    return _buildSectionsList(
       safeBottom: safeBottom,
-      items: [
-        Padding(
-          padding: _kSectionPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _sectionHeader(context, 'DNS'),
-              const SizedBox(height: 4),
-              SwitchListTile(
-                key: const Key('dns_automatic_switch'),
-                value: state.dnsAutomatic,
-                contentPadding: EdgeInsets.zero,
-                title: _sectionTitle(context, t.automaticDns),
-                subtitle: _sectionSubtitle(context, t.automaticDnsHelp),
-                onChanged: state.loading || state.saving
-                    ? null
-                    : (value) => context.read<ProfileFormBloc>().add(
-                        ProfileFormDnsAutomaticChanged(value),
-                      ),
-              ),
-              if (!state.dnsAutomatic) ...[
-                const SizedBox(height: 12),
-                _dnsSection(context, state, theme, tt),
+      sections: [
+        _sectionHeader(context, 'DNS'),
+        M3SurfaceGroup(
+          children: [
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                SwitchListTile(
+                  key: const Key('dns_automatic_switch'),
+                  value: state.dnsAutomatic,
+                  contentPadding: _kTilePadding,
+                  title: _sectionTitle(context, t.automaticDns),
+                  subtitle: _sectionSubtitle(context, t.automaticDnsHelp),
+                  onChanged: state.loading || state.saving
+                      ? null
+                      : (value) => context.read<ProfileFormBloc>().add(
+                          ProfileFormDraftUpdated(dnsAutomatic: value),
+                        ),
+                ),
+                if (!state.dnsAutomatic) ...[
+                  _hairlineDivider(context),
+                  Padding(
+                    padding: _kSectionPadding,
+                    child: _dnsSection(context, state, theme, tt),
+                  ),
+                ],
               ],
-            ],
-          ),
+            ),
+          ],
         ),
-        Padding(
-          padding: const EdgeInsets.only(top: 16, bottom: 20),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: _sectionHeader(context, t.tunnel),
-              ),
-              const SizedBox(height: 4),
+        const SizedBox(height: 16),
+        _sectionHeader(context, t.tunnel),
+        M3SurfaceGroup(
+          children: [
+            SwitchListTile(
+              key: const Key('disable_ipv6_switch'),
+              value: state.disableIpv6,
+              contentPadding: _kTilePadding,
+              title: _sectionTitle(context, t.disableIpv6Title),
+              subtitle: _sectionSubtitle(context, t.disableIpv6Help),
+              onChanged: !enabled
+                  ? null
+                  : (value) => context.read<ProfileFormBloc>().add(
+                      ProfileFormDraftUpdated(disableIpv6: value),
+                    ),
+            ),
+            if (!state.protocol.isPptp && state.rootDetected)
               SwitchListTile(
-                key: const Key('disable_ipv6_switch'),
-                value: state.disableIpv6,
+                key: const Key('force_userspace_vpn_switch'),
+                value: state.forceUserspaceVpn,
                 contentPadding: _kTilePadding,
-                title: _sectionTitle(context, t.disableIpv6Title),
-                subtitle: _sectionSubtitle(context, t.disableIpv6Help),
+                title: _sectionTitle(context, t.forceUserspaceVpnTitle),
+                subtitle: _sectionSubtitle(context, t.forceUserspaceVpnHelp),
                 onChanged: !enabled
                     ? null
                     : (value) => context.read<ProfileFormBloc>().add(
-                        ProfileFormDisableIpv6Changed(value),
+                        ProfileFormDraftUpdated(forceUserspaceVpn: value),
                       ),
               ),
-              if (!state.protocol.isPptp && state.rootDetected)
-                SwitchListTile(
-                  key: const Key('force_userspace_vpn_switch'),
-                  value: state.forceUserspaceVpn,
-                  contentPadding: _kTilePadding,
-                  title: _sectionTitle(context, t.forceUserspaceVpnTitle),
-                  subtitle: _sectionSubtitle(context, t.forceUserspaceVpnHelp),
-                  onChanged: !enabled
-                      ? null
-                      : (value) => context.read<ProfileFormBloc>().add(
-                          ProfileFormForceUserspaceVpnChanged(value),
-                        ),
-                ),
-              Padding(
-                padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
-                child: _guardTextFieldFromTabSwipe(
+            Padding(
+              padding: _kSectionPadding,
+              child: _guardTextFieldFromTabSwipe(
+                focusNode: _mtuFocusNode,
+                child: TextField(
+                  key: const Key('mtu_field'),
+                  controller: _mtuController,
                   focusNode: _mtuFocusNode,
-                  child: TextField(
-                    key: const Key('mtu_field'),
-                    controller: _mtuController,
-                    focusNode: _mtuFocusNode,
-                    keyboardType: TextInputType.number,
-                    inputFormatters: <TextInputFormatter>[
-                      FilteringTextInputFormatter.digitsOnly,
-                    ],
-                    onChanged: (value) => context.read<ProfileFormBloc>().add(
-                      ProfileFormMtuChanged(value),
-                    ),
-                    decoration: InputDecoration(
-                      labelText: 'MTU',
-                      hintText: t.mtuHint,
-                      errorText: state.mtuErrorText,
-                      errorMaxLines: 2,
-                      helperText: mtuHelper,
-                      helperMaxLines: 2,
-                    ),
+                  keyboardType: TextInputType.number,
+                  inputFormatters: <TextInputFormatter>[
+                    FilteringTextInputFormatter.digitsOnly,
+                  ],
+                  onChanged: (value) => context.read<ProfileFormBloc>().add(
+                    ProfileFormDraftUpdated(mtu: value),
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'MTU',
+                    hintText: t.mtuHint,
+                    errorText: state.mtuErrorText,
+                    errorMaxLines: 2,
+                    helperText: mtuHelper,
+                    helperMaxLines: 2,
                   ),
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-        Padding(
+        const SizedBox(height: 16),
+        _sectionHeader(context, t.pppSettings),
+        M3SurfaceGroup(
           key: const Key('ppp_settings_card'),
-          padding: _kSectionPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              _sectionHeader(context, t.pppSettings),
-              const SizedBox(height: 14),
-              _settingDropdown<LcpExtensionsMode>(
+          children: [
+            Padding(
+              padding: _kSectionPadding,
+              child: _settingDropdown<LcpExtensionsMode>(
                 dropdownKey: const Key('lcp_extensions_dropdown'),
                 label: t.lcpExtensionsTitle,
                 helperText: state.lcpExtensions.localizedHelperText(t),
@@ -1408,11 +1321,13 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormLcpExtensionsChanged(value),
+                  ProfileFormDraftUpdated(lcpExtensions: value),
                 ),
               ),
-              const SizedBox(height: 20),
-              _settingDropdown<PppSettingMode>(
+            ),
+            Padding(
+              padding: _kSectionPadding,
+              child: _settingDropdown<PppSettingMode>(
                 dropdownKey: const Key('sw_compression_dropdown'),
                 label: t.swCompressionTitle,
                 helperText: state.swCompression
@@ -1422,11 +1337,13 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormSwCompressionChanged(value),
+                  ProfileFormDraftUpdated(swCompression: value),
                 ),
               ),
-              const SizedBox(height: 20),
-              _settingDropdown<PppSettingMode>(
+            ),
+            Padding(
+              padding: _kSectionPadding,
+              child: _settingDropdown<PppSettingMode>(
                 dropdownKey: const Key('multilink_dropdown'),
                 label: t.multilinkTitle,
                 helperText: state.multilink.localizedMultilinkHelperText(t),
@@ -1435,11 +1352,11 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 labelOf: (v) => v.localizedDropdownLabel(t),
                 enabled: enabled,
                 onChanged: (value) => context.read<ProfileFormBloc>().add(
-                  ProfileFormMultilinkChanged(value),
+                  ProfileFormDraftUpdated(multilink: value),
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
       ],
     );
@@ -1493,18 +1410,28 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
       listenWhen: (previous, current) =>
           previous.messageId != current.messageId ||
           previous.saved != current.saved ||
-          previous.secureStorageWriteFailed != current.secureStorageWriteFailed,
+          previous.secureStorageWriteFailed !=
+              current.secureStorageWriteFailed ||
+          previous.pendingPassphrase?.requestId !=
+              current.pendingPassphrase?.requestId,
       listener: (context, state) {
         if (state.message != null && state.messageId != _lastMessageId) {
           _lastMessageId = state.messageId;
-          showAppSnackBar(context, state.message!, error: true);
-          if (!state.secureStorageWriteFailed) {
+          showAppSnackBar(context, state.message!, error: state.messageIsError);
+          if (state.messageIsError &&
+              state.focusErrorTab &&
+              !state.secureStorageWriteFailed) {
             final errorTab = _firstSaveErrorTabIndex(state);
             if (errorTab != _tabController.index) {
               FocusManager.instance.primaryFocus?.unfocus();
               _tabController.animateTo(errorTab);
             }
           }
+        }
+        final prompt = state.pendingPassphrase;
+        if (prompt != null && prompt.requestId != _lastPassphraseRequestId) {
+          _lastPassphraseRequestId = prompt.requestId;
+          _handlePassphrasePrompt(context, prompt);
         }
         if (state.secureStorageWriteFailed) {
           _confirmResetSecureStorage(context);
@@ -1570,19 +1497,32 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                 backgroundColor: sheetColor,
                 surfaceTintColor: Colors.transparent,
                 title: Text(t.profileDetails),
-                leading: IconButton(
-                  tooltip: t.close,
-                  icon: const Icon(Icons.close),
-                  onPressed: widget.onClose,
+                leading: Padding(
+                  padding: const EdgeInsetsDirectional.only(start: 8),
+                  child: Center(
+                    child: IconButton.filledTonal(
+                      tooltip: t.close,
+                      style: IconButton.styleFrom(
+                        backgroundColor: theme.colorScheme.surfaceContainerHigh,
+                        foregroundColor: theme.colorScheme.onSurface,
+                      ),
+                      icon: const Icon(Icons.close),
+                      onPressed: widget.onClose,
+                    ),
+                  ),
                 ),
                 actions: [
-                  TextButton(
-                    onPressed: state.loading || state.saving
-                        ? null
-                        : () => context.read<ProfileFormBloc>().add(
-                            const ProfileFormSaveRequested(),
-                          ),
-                    child: Text(t.save),
+                  Padding(
+                    padding: const EdgeInsetsDirectional.only(end: 12),
+                    child: FilledButton(
+                      onPressed:
+                          state.loading || state.saving || state.importingCert
+                          ? null
+                          : () => context.read<ProfileFormBloc>().add(
+                              const ProfileFormSaveRequested(),
+                            ),
+                      child: Text(t.save),
+                    ),
                   ),
                 ],
               ),
@@ -1595,40 +1535,47 @@ class _ProfileEditorViewState extends State<ProfileEditorView>
                     )
                   : Column(
                       children: [
-                        TabBar(
-                          key: const Key('profile_editor_tab_bar'),
-                          controller: _tabController,
-                          onTap: (_) =>
-                              FocusManager.instance.primaryFocus?.unfocus(),
-                          tabs: [
-                            _buildTab(
-                              key: const Key('profile_editor_tab_general'),
-                              icon: Icons.tune_outlined,
-                              label: t.general,
-                              hasError: generalHasError,
-                              errorColor: theme.colorScheme.error,
-                              onErrorColor: theme.colorScheme.onError,
-                              t: t,
+                        Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 12),
+                          child: TabBar(
+                            key: const Key('profile_editor_tab_bar'),
+                            controller: _tabController,
+                            indicatorPadding: const EdgeInsets.symmetric(
+                              horizontal: 2,
+                              vertical: 4,
                             ),
-                            _buildTab(
-                              key: const Key('profile_editor_tab_security'),
-                              icon: Icons.shield_outlined,
-                              label: t.security,
-                              hasError: securityHasError,
-                              errorColor: theme.colorScheme.error,
-                              onErrorColor: theme.colorScheme.onError,
-                              t: t,
-                            ),
-                            _buildTab(
-                              key: const Key('profile_editor_tab_network'),
-                              icon: Icons.settings_ethernet_rounded,
-                              label: t.network,
-                              hasError: networkHasError,
-                              errorColor: theme.colorScheme.error,
-                              onErrorColor: theme.colorScheme.onError,
-                              t: t,
-                            ),
-                          ],
+                            onTap: (_) =>
+                                FocusManager.instance.primaryFocus?.unfocus(),
+                            tabs: [
+                              _buildTab(
+                                key: const Key('profile_editor_tab_general'),
+                                icon: Icons.tune_outlined,
+                                label: t.general,
+                                hasError: generalHasError,
+                                errorColor: theme.colorScheme.error,
+                                onErrorColor: theme.colorScheme.onError,
+                                t: t,
+                              ),
+                              _buildTab(
+                                key: const Key('profile_editor_tab_security'),
+                                icon: Icons.shield_outlined,
+                                label: t.security,
+                                hasError: securityHasError,
+                                errorColor: theme.colorScheme.error,
+                                onErrorColor: theme.colorScheme.onError,
+                                t: t,
+                              ),
+                              _buildTab(
+                                key: const Key('profile_editor_tab_network'),
+                                icon: Icons.settings_ethernet_rounded,
+                                label: t.network,
+                                hasError: networkHasError,
+                                errorColor: theme.colorScheme.error,
+                                onErrorColor: theme.colorScheme.onError,
+                                t: t,
+                              ),
+                            ],
+                          ),
                         ),
                         Expanded(
                           child: TabBarView(

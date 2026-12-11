@@ -40,7 +40,7 @@ tf_l4_checksum_result_t tf_ipv4_l4_checksum_status(const uint8_t *packet, size_t
   if (packet == 0 || info == 0 || len < info->total_len || info->total_len < info->ihl)
     return TF_L4_CHECKSUM_NOT_CHECKED;
   uint16_t frag = util_read_be16(packet + 6u);
-  if ((frag & 0x1fffu) != 0u)
+  if ((frag & 0x3fffu) != 0u)
     return TF_L4_CHECKSUM_NOT_CHECKED;
   size_t l4_len = info->total_len - info->ihl;
   const uint8_t *l4 = packet + info->ihl;

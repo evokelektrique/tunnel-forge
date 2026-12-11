@@ -2,87 +2,116 @@ import 'dart:async';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:flutter/semantics.dart';
 import 'package:flutter/services.dart';
 
+import 'package:tunnel_forge/app/ui/m3_surface_group.dart';
 import 'package:tunnel_forge/core/network/ip_address_utils.dart';
 import 'package:tunnel_forge/features/app_theme/presentation/widgets/appearance_picker_sheet.dart';
-import 'package:tunnel_forge/features/home/domain/home_models.dart';
+import 'package:tunnel_forge/features/app_update/domain/app_update_models.dart';
+import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 import 'package:tunnel_forge/l10n/app_localizations.dart';
 import 'package:tunnel_forge/l10n/language_picker_sheet.dart';
-import 'package:tunnel_forge/features/profiles/domain/profile_models.dart';
 
 typedef ProxyPortAvailabilityChecker =
     Future<bool?> Function(int port, {required bool allowLan});
 
-/// Tabbed application settings (General, Connection, About).
-class SettingsPanel extends StatefulWidget {
-  const SettingsPanel({
-    super.key,
-    required this.selectedLocale,
-    required this.onLocaleChanged,
+class SettingsGeneralView {
+  const SettingsGeneralView({
+    this.selectedLocale,
     this.themeMode,
-    this.onThemeModeChanged,
+    this.connectionHapticsEnabled = true,
+    required this.batteryOptimizationStatus,
+    this.batteryOptimizationBusy = false,
+  });
+
+  final Locale? selectedLocale;
+  final ThemeMode? themeMode;
+  final bool connectionHapticsEnabled;
+  final BatteryOptimizationStatus batteryOptimizationStatus;
+  final bool batteryOptimizationBusy;
+}
+
+class SettingsConnectionView {
+  const SettingsConnectionView({
     required this.connectionMode,
     required this.splitTunnelSettings,
     required this.proxySettings,
+    this.allowDirectLan = false,
     this.proxyExposure,
     required this.connectivityCheckSettings,
     this.ipCheckSettings = const IpCheckSettings(),
-    this.connectionHapticsEnabled = true,
-    this.onConnectionHapticsChanged,
+    this.routingLocked = false,
+  });
+
+  final ConnectionMode connectionMode;
+  final SplitTunnelSettings splitTunnelSettings;
+  final ProxySettings proxySettings;
+  final bool allowDirectLan;
+  final ProxyExposure? proxyExposure;
+  final ConnectivityCheckSettings connectivityCheckSettings;
+  final IpCheckSettings ipCheckSettings;
+  final bool routingLocked;
+}
+
+class SettingsAboutView {
+  const SettingsAboutView({
+    this.installedVersion,
+    this.installedVersionError,
     this.updaterEnabled = true,
     this.autoUpdateCheckEnabled = false,
+    this.updateCheckConsentGranted = false,
+    this.appUpdateStatus = AppUpdateStatus.idle,
+    this.latestReleaseVersion,
+    this.updateErrorMessage,
+    this.updateErrorKind,
+    this.updateErrorStatusCode,
+  });
+
+  final String? installedVersion;
+  final String? installedVersionError;
+  final bool updaterEnabled;
+  final bool autoUpdateCheckEnabled;
+  final bool updateCheckConsentGranted;
+  final AppUpdateStatus appUpdateStatus;
+  final String? latestReleaseVersion;
+  final String? updateErrorMessage;
+  final AppUpdateErrorKind? updateErrorKind;
+  final int? updateErrorStatusCode;
+}
+
+class SettingsPanelActions {
+  const SettingsPanelActions({
+    required this.onLocaleChanged,
+    this.onThemeModeChanged,
+    this.onConnectionHapticsChanged,
     this.onAutoUpdateCheckChanged,
     this.onDebugUpdateTest,
-    required this.batteryOptimizationStatus,
-    required this.batteryOptimizationBusy,
     required this.onConnectionModeChanged,
     required this.onSplitTunnelSettingsChanged,
     required this.onProxySettingsChanged,
+    this.onAllowDirectLanChanged,
     this.onCheckProxyPortAvailable,
     required this.onConnectivityCheckSettingsChanged,
     this.onIpCheckSettingsChanged,
     required this.onRequestBatteryOptimization,
     required this.onChooseApps,
     this.onOpenL2tpSecurityNotice,
-    this.installedVersion,
-    this.installedVersionError,
-    required this.updateCheckConsentGranted,
-    required this.appUpdateStatus,
-    this.latestReleaseVersion,
-    this.updateErrorMessage,
-    this.updateErrorKind,
-    this.updateErrorStatusCode,
     required this.onRefreshVersionCheck,
     required this.onOpenTelegram,
     required this.onOpenGithub,
-    required this.routingLocked,
-    required this.colorScheme,
-    required this.textTheme,
   });
 
-  final Locale? selectedLocale;
   final ValueChanged<Locale?> onLocaleChanged;
-  final ThemeMode? themeMode;
   final ValueChanged<ThemeMode>? onThemeModeChanged;
-  final ConnectionMode connectionMode;
-  final SplitTunnelSettings splitTunnelSettings;
-  final ProxySettings proxySettings;
-  final ProxyExposure? proxyExposure;
-  final ConnectivityCheckSettings connectivityCheckSettings;
-  final IpCheckSettings ipCheckSettings;
-  final bool connectionHapticsEnabled;
   final ValueChanged<bool>? onConnectionHapticsChanged;
-  final bool updaterEnabled;
-  final bool autoUpdateCheckEnabled;
   final void Function(bool enabled, {bool grantConsent})?
   onAutoUpdateCheckChanged;
   final VoidCallback? onDebugUpdateTest;
-  final BatteryOptimizationStatus batteryOptimizationStatus;
-  final bool batteryOptimizationBusy;
   final ValueChanged<ConnectionMode> onConnectionModeChanged;
   final ValueChanged<SplitTunnelSettings> onSplitTunnelSettingsChanged;
   final ValueChanged<ProxySettings> onProxySettingsChanged;
+  final ValueChanged<bool>? onAllowDirectLanChanged;
   final ProxyPortAvailabilityChecker? onCheckProxyPortAvailable;
   final ValueChanged<ConnectivityCheckSettings>
   onConnectivityCheckSettingsChanged;
@@ -90,18 +119,27 @@ class SettingsPanel extends StatefulWidget {
   final VoidCallback onRequestBatteryOptimization;
   final VoidCallback onChooseApps;
   final VoidCallback? onOpenL2tpSecurityNotice;
-  final String? installedVersion;
-  final String? installedVersionError;
-  final bool updateCheckConsentGranted;
-  final AppUpdateStatus appUpdateStatus;
-  final String? latestReleaseVersion;
-  final String? updateErrorMessage;
-  final AppUpdateErrorKind? updateErrorKind;
-  final int? updateErrorStatusCode;
   final VoidCallback onRefreshVersionCheck;
   final VoidCallback onOpenTelegram;
   final VoidCallback onOpenGithub;
-  final bool routingLocked;
+}
+
+/// Tabbed application settings (General, Connection, About).
+class SettingsPanel extends StatefulWidget {
+  const SettingsPanel({
+    super.key,
+    required this.general,
+    required this.connection,
+    required this.about,
+    required this.actions,
+    required this.colorScheme,
+    required this.textTheme,
+  });
+
+  final SettingsGeneralView general;
+  final SettingsConnectionView connection;
+  final SettingsAboutView about;
+  final SettingsPanelActions actions;
   final ColorScheme colorScheme;
   final TextTheme textTheme;
 
@@ -124,10 +162,19 @@ class _SettingsPanelState extends State<SettingsPanel>
     20,
   );
 
+  static const int _kTabCount = 3;
   static const Duration _kPortCheckDebounce = Duration(milliseconds: 500);
   static const Duration _kPortCheckTimeout = Duration(seconds: 3);
+  static const Duration _kTabBarSettleDuration = Duration(milliseconds: 200);
 
   late final TabController _tabController;
+  late final PageController _pageController;
+  int _currentTabIndex = 0;
+  bool _isTabBarDragging = false;
+  double? _lastTabBarDragPage;
+  int _tabBarSettleGeneration = 0;
+  int _warpUnderwayCount = 0;
+  int _scrollUnderwayCount = 0;
   late final _ProxyPortSlot _httpPortSlot;
   late final _ProxyPortSlot _socksPortSlot;
   late final TextEditingController _proxyAuthUsernameController;
@@ -153,39 +200,44 @@ class _SettingsPanelState extends State<SettingsPanel>
   @override
   void initState() {
     super.initState();
-    _tabController = TabController(length: 3, vsync: this);
+    _tabController = TabController(length: _kTabCount, vsync: this);
+    _tabController.animation!.addListener(_handleTabControllerAnimationTick);
+    _pageController = PageController(initialPage: _tabController.index);
+    _currentTabIndex = _tabController.index;
     _httpPortSlot = _ProxyPortSlot(
-      initialPort: widget.proxySettings.httpPort,
+      initialPort: widget.connection.proxySettings.httpPort,
       onBlur: () => _handlePortFieldBlur(_httpPortSlot),
     );
     _socksPortSlot = _ProxyPortSlot(
-      initialPort: widget.proxySettings.socksPort,
+      initialPort: widget.connection.proxySettings.socksPort,
       onBlur: () => _handlePortFieldBlur(_socksPortSlot),
     );
     _syncProxyFieldValidation(allowCheck: false);
     _proxyAuthUsernameController = TextEditingController(
-      text: widget.proxySettings.authUsername,
+      text: widget.connection.proxySettings.authUsername,
     );
     _proxyAuthPasswordController = TextEditingController(
-      text: widget.proxySettings.authPassword,
+      text: widget.connection.proxySettings.authPassword,
     );
-    _proxyAuthUsernameFocusNode = FocusNode();
-    _proxyAuthPasswordFocusNode = FocusNode();
+    _proxyAuthUsernameFocusNode = FocusNode()
+      ..addListener(_handleProxyAuthFocusChanged);
+    _proxyAuthPasswordFocusNode = FocusNode()
+      ..addListener(_handleProxyAuthFocusChanged);
     _connectivityUrlController = TextEditingController(
-      text: widget.connectivityCheckSettings.url,
+      text: widget.connection.connectivityCheckSettings.url,
     );
     _connectivityTimeoutController = TextEditingController(
-      text: '${widget.connectivityCheckSettings.timeoutMs}',
+      text: '${widget.connection.connectivityCheckSettings.timeoutMs}',
     );
     _connectivityUrlFocusNode = FocusNode()
       ..addListener(_handleConnectivityUrlFocusChanged);
     _connectivityTimeoutFocusNode = FocusNode()
       ..addListener(_handleConnectivityTimeoutFocusChanged);
     _ipCheckUrlController = TextEditingController(
-      text: widget.ipCheckSettings.url,
+      text: widget.connection.ipCheckSettings.url,
     );
     _ipCheckTimeoutController = TextEditingController(
-      text: '${widget.ipCheckSettings.timeoutMs}',
+      text: '${widget.connection.ipCheckSettings.timeoutMs}',
     );
     _ipCheckUrlFocusNode = FocusNode()
       ..addListener(_handleIpCheckUrlFocusChanged);
@@ -209,53 +261,53 @@ class _SettingsPanelState extends State<SettingsPanel>
   @override
   void didUpdateWidget(covariant SettingsPanel oldWidget) {
     super.didUpdateWidget(oldWidget);
+    final oldConn = oldWidget.connection;
+    final conn = widget.connection;
     final httpUpdated = _syncSlotWithExternalPort(
       _httpPortSlot,
-      oldPort: oldWidget.proxySettings.httpPort,
-      newPort: widget.proxySettings.httpPort,
+      oldPort: oldConn.proxySettings.httpPort,
+      newPort: conn.proxySettings.httpPort,
     );
     final socksUpdated = _syncSlotWithExternalPort(
       _socksPortSlot,
-      oldPort: oldWidget.proxySettings.socksPort,
-      newPort: widget.proxySettings.socksPort,
+      oldPort: oldConn.proxySettings.socksPort,
+      newPort: conn.proxySettings.socksPort,
     );
     final allowLanChanged =
-        oldWidget.proxySettings.allowLanConnections !=
-        widget.proxySettings.allowLanConnections;
+        oldConn.proxySettings.allowLanConnections !=
+        conn.proxySettings.allowLanConnections;
     if (allowLanChanged) {
       _httpPortSlot.resetAvailability();
       _socksPortSlot.resetAvailability();
     }
     if (httpUpdated || socksUpdated || allowLanChanged) {
       _syncProxyFieldValidation(
-        allowCheck: allowLanChanged && !widget.routingLocked,
+        allowCheck: allowLanChanged && !conn.routingLocked,
         immediateCheck: allowLanChanged,
       );
     }
-    if (oldWidget.proxySettings.authUsername !=
-            widget.proxySettings.authUsername &&
-        _proxyAuthUsernameController.text !=
-            widget.proxySettings.authUsername) {
-      _proxyAuthUsernameController.text = widget.proxySettings.authUsername;
+    if (oldConn.proxySettings.authUsername != conn.proxySettings.authUsername &&
+        !_proxyAuthUsernameFocusNode.hasFocus &&
+        _proxyAuthUsernameController.text != conn.proxySettings.authUsername) {
+      _proxyAuthUsernameController.text = conn.proxySettings.authUsername;
     }
-    if (oldWidget.proxySettings.authPassword !=
-            widget.proxySettings.authPassword &&
-        _proxyAuthPasswordController.text !=
-            widget.proxySettings.authPassword) {
-      _proxyAuthPasswordController.text = widget.proxySettings.authPassword;
+    if (oldConn.proxySettings.authPassword != conn.proxySettings.authPassword &&
+        !_proxyAuthPasswordFocusNode.hasFocus &&
+        _proxyAuthPasswordController.text != conn.proxySettings.authPassword) {
+      _proxyAuthPasswordController.text = conn.proxySettings.authPassword;
     }
-    if (oldWidget.connectivityCheckSettings.enabled !=
-        widget.connectivityCheckSettings.enabled) {
-      _connectivityUrlController.text = widget.connectivityCheckSettings.url;
+    if (oldConn.connectivityCheckSettings.enabled !=
+        conn.connectivityCheckSettings.enabled) {
+      _connectivityUrlController.text = conn.connectivityCheckSettings.url;
       _connectivityTimeoutController.text =
-          '${widget.connectivityCheckSettings.timeoutMs}';
+          '${conn.connectivityCheckSettings.timeoutMs}';
       _connectivityUrlError = null;
       _connectivityTimeoutError = null;
     } else {
-      if (oldWidget.connectivityCheckSettings.url !=
-              widget.connectivityCheckSettings.url &&
+      if (oldConn.connectivityCheckSettings.url !=
+              conn.connectivityCheckSettings.url &&
           !_connectivityUrlFocusNode.hasFocus) {
-        final nextText = widget.connectivityCheckSettings.url;
+        final nextText = conn.connectivityCheckSettings.url;
         if (_connectivityUrlController.text != nextText) {
           _connectivityUrlController.text = nextText;
         }
@@ -263,10 +315,10 @@ class _SettingsPanelState extends State<SettingsPanel>
           _connectivityUrlError = null;
         }
       }
-      if (oldWidget.connectivityCheckSettings.timeoutMs !=
-              widget.connectivityCheckSettings.timeoutMs &&
+      if (oldConn.connectivityCheckSettings.timeoutMs !=
+              conn.connectivityCheckSettings.timeoutMs &&
           !_connectivityTimeoutFocusNode.hasFocus) {
-        final nextText = '${widget.connectivityCheckSettings.timeoutMs}';
+        final nextText = '${conn.connectivityCheckSettings.timeoutMs}';
         if (_connectivityTimeoutController.text != nextText) {
           _connectivityTimeoutController.text = nextText;
         }
@@ -275,15 +327,15 @@ class _SettingsPanelState extends State<SettingsPanel>
         }
       }
     }
-    if (oldWidget.ipCheckSettings.enabled != widget.ipCheckSettings.enabled) {
-      _ipCheckUrlController.text = widget.ipCheckSettings.url;
-      _ipCheckTimeoutController.text = '${widget.ipCheckSettings.timeoutMs}';
+    if (oldConn.ipCheckSettings.enabled != conn.ipCheckSettings.enabled) {
+      _ipCheckUrlController.text = conn.ipCheckSettings.url;
+      _ipCheckTimeoutController.text = '${conn.ipCheckSettings.timeoutMs}';
       _ipCheckUrlError = null;
       _ipCheckTimeoutError = null;
     } else {
-      if (oldWidget.ipCheckSettings.url != widget.ipCheckSettings.url &&
+      if (oldConn.ipCheckSettings.url != conn.ipCheckSettings.url &&
           !_ipCheckUrlFocusNode.hasFocus) {
-        final nextText = widget.ipCheckSettings.url;
+        final nextText = conn.ipCheckSettings.url;
         if (_ipCheckUrlController.text != nextText) {
           _ipCheckUrlController.text = nextText;
         }
@@ -291,10 +343,9 @@ class _SettingsPanelState extends State<SettingsPanel>
           _ipCheckUrlError = null;
         }
       }
-      if (oldWidget.ipCheckSettings.timeoutMs !=
-              widget.ipCheckSettings.timeoutMs &&
+      if (oldConn.ipCheckSettings.timeoutMs != conn.ipCheckSettings.timeoutMs &&
           !_ipCheckTimeoutFocusNode.hasFocus) {
-        final nextText = '${widget.ipCheckSettings.timeoutMs}';
+        final nextText = '${conn.ipCheckSettings.timeoutMs}';
         if (_ipCheckTimeoutController.text != nextText) {
           _ipCheckTimeoutController.text = nextText;
         }
@@ -307,14 +358,22 @@ class _SettingsPanelState extends State<SettingsPanel>
 
   @override
   void dispose() {
+    _commitProxyPortsOnDispose();
+    _commitProxyAuth();
     _commitConnectivitySettingsIfValid();
     _commitIpCheckSettingsIfValid();
     for (final node in _textInputFocusNodes) {
       node.removeListener(_handleAnyTextInputFocusChanged);
     }
+    _tabController.animation?.removeListener(_handleTabControllerAnimationTick);
     _tabController.dispose();
-    _proxyAuthUsernameFocusNode.dispose();
-    _proxyAuthPasswordFocusNode.dispose();
+    _pageController.dispose();
+    _proxyAuthUsernameFocusNode
+      ..removeListener(_handleProxyAuthFocusChanged)
+      ..dispose();
+    _proxyAuthPasswordFocusNode
+      ..removeListener(_handleProxyAuthFocusChanged)
+      ..dispose();
     _connectivityUrlFocusNode
       ..removeListener(_handleConnectivityUrlFocusChanged)
       ..dispose();
@@ -344,11 +403,248 @@ class _SettingsPanelState extends State<SettingsPanel>
     setState(() => _anyTextInputFocused = focused);
   }
 
+  double _tabBarDragPageForDx(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    if (barWidth <= 0) return _tabController.index.toDouble();
+    final directedDx = isRtl ? (barWidth - localDx) : localDx;
+    final tabWidth = barWidth / _kTabCount;
+    return clampDouble((directedDx / tabWidth) - 0.5, 0.0, _kTabCount - 1.0);
+  }
+
+  void _handleTabBarDragStart(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    FocusManager.instance.primaryFocus?.unfocus();
+    _tabBarSettleGeneration += 1;
+    _isTabBarDragging = true;
+    // Cancel any in-flight tap animation so direct drag takes over cleanly.
+    if (_tabController.indexIsChanging) {
+      final current = _tabController.index;
+      _tabController.index = current == 0 ? 1 : 0;
+      _tabController.index = current;
+    }
+    _applyTabBarDragPage(
+      _tabBarDragPageForDx(localDx, barWidth: barWidth, isRtl: isRtl),
+    );
+  }
+
+  void _handleTabBarDragUpdate(
+    double localDx, {
+    required double barWidth,
+    required bool isRtl,
+  }) {
+    if (!_isTabBarDragging) return;
+    _applyTabBarDragPage(
+      _tabBarDragPageForDx(localDx, barWidth: barWidth, isRtl: isRtl),
+    );
+  }
+
+  void _applyTabBarDragPage(double targetPage) {
+    _lastTabBarDragPage = targetPage;
+    if (_pageController.hasClients &&
+        _pageController.position.hasViewportDimension) {
+      final position = _pageController.position;
+      final targetPixels = clampDouble(
+        targetPage * position.viewportDimension,
+        position.minScrollExtent,
+        position.maxScrollExtent,
+      );
+      _warpUnderwayCount += 1;
+      try {
+        _pageController.jumpTo(targetPixels);
+      } finally {
+        _warpUnderwayCount -= 1;
+      }
+    }
+    _syncControllerToPage(targetPage);
+  }
+
+  void _syncControllerToPage(double page) {
+    if (_tabController.indexIsChanging) return;
+    if ((page - _tabController.index).abs() > 1.0) {
+      _tabController.index = page.round().clamp(0, _kTabCount - 1);
+      _currentTabIndex = _tabController.index;
+    }
+    _tabController.offset = clampDouble(page - _tabController.index, -1.0, 1.0);
+  }
+
+  void _finishTabBarDrag() {
+    if (!_isTabBarDragging) return;
+    _isTabBarDragging = false;
+    final currentPage =
+        (_pageController.hasClients &&
+            _pageController.position.hasViewportDimension &&
+            _pageController.page != null)
+        ? _pageController.page!
+        : (_lastTabBarDragPage ?? _tabController.index.toDouble());
+    _lastTabBarDragPage = null;
+
+    final targetIndex = currentPage.round().clamp(0, _kTabCount - 1);
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    if (disableAnimations || (currentPage - targetIndex).abs() <= 0.001) {
+      if (_pageController.hasClients) {
+        _jumpToPage(targetIndex);
+      }
+      _syncSettledTabIndex(targetIndex);
+      return;
+    }
+
+    final generation = ++_tabBarSettleGeneration;
+    if (!_tabController.indexIsChanging &&
+        (targetIndex - _tabController.index).abs() > 1) {
+      _tabController.index = targetIndex;
+      _currentTabIndex = targetIndex;
+    }
+    unawaited(
+      _pageController
+          .animateToPage(
+            targetIndex,
+            duration: _kTabBarSettleDuration,
+            curve: Curves.easeOutCubic,
+          )
+          .whenComplete(() {
+            if (!mounted ||
+                _isTabBarDragging ||
+                generation != _tabBarSettleGeneration) {
+              return;
+            }
+            _syncSettledTabIndex(targetIndex);
+          }),
+    );
+  }
+
+  void _syncSettledTabIndex(int targetIndex) {
+    if (!_tabController.indexIsChanging) {
+      if (_tabController.index != targetIndex) {
+        _tabController.index = targetIndex;
+      } else if (_tabController.offset != 0.0) {
+        _tabController.offset = 0.0;
+      }
+    }
+    _currentTabIndex = targetIndex;
+  }
+
+  void _handleTabControllerAnimationTick() {
+    if (_isTabBarDragging &&
+        !_tabController.indexIsChanging &&
+        _lastTabBarDragPage != null) {
+      _syncControllerToPage(_lastTabBarDragPage!);
+      return;
+    }
+    if (_isTabBarDragging ||
+        _scrollUnderwayCount > 0 ||
+        !_tabController.indexIsChanging) {
+      return;
+    }
+    if (_tabController.index != _currentTabIndex) {
+      _currentTabIndex = _tabController.index;
+      _warpToCurrentIndex();
+    }
+  }
+
+  void _jumpToPage(int page) {
+    _warpUnderwayCount += 1;
+    try {
+      _pageController.jumpToPage(page);
+    } finally {
+      _warpUnderwayCount -= 1;
+    }
+  }
+
+  Future<void> _animateToPage(
+    int page, {
+    required Duration duration,
+    required Curve curve,
+  }) async {
+    _warpUnderwayCount += 1;
+    try {
+      await _pageController.animateToPage(
+        page,
+        duration: duration,
+        curve: curve,
+      );
+    } finally {
+      _warpUnderwayCount -= 1;
+    }
+  }
+
+  void _warpToCurrentIndex() {
+    if (!mounted ||
+        !_pageController.hasClients ||
+        _pageController.page == _currentTabIndex.toDouble()) {
+      return;
+    }
+    final disableAnimations = MediaQuery.disableAnimationsOf(context);
+    final duration = disableAnimations
+        ? Duration.zero
+        : _tabController.animationDuration;
+    if (duration == Duration.zero) {
+      _jumpToPage(_currentTabIndex);
+    } else {
+      unawaited(
+        _animateToPage(
+          _currentTabIndex,
+          duration: duration,
+          curve: Curves.ease,
+        ),
+      );
+    }
+  }
+
+  bool _handlePageScrollNotification(ScrollNotification notification) {
+    if (_isTabBarDragging ||
+        _warpUnderwayCount > 0 ||
+        _scrollUnderwayCount > 0) {
+      return false;
+    }
+    if (notification.depth != 0 || !_pageController.hasClients) {
+      return false;
+    }
+    final page = _pageController.page;
+    if (page == null) return false;
+
+    _scrollUnderwayCount += 1;
+    try {
+      if (notification is ScrollUpdateNotification &&
+          !_tabController.indexIsChanging) {
+        if ((page - _tabController.index).abs() > 1.0) {
+          _tabController.index = page.round().clamp(0, _kTabCount - 1);
+          _currentTabIndex = _tabController.index;
+        }
+        _tabController.offset = clampDouble(
+          page - _tabController.index,
+          -1.0,
+          1.0,
+        );
+      } else if (notification is ScrollEndNotification) {
+        final settledIndex = page.round().clamp(0, _kTabCount - 1);
+        _tabController.index = settledIndex;
+        _currentTabIndex = settledIndex;
+        if (!_tabController.indexIsChanging) {
+          _tabController.offset = clampDouble(
+            page - _tabController.index,
+            -1.0,
+            1.0,
+          );
+        }
+      }
+    } finally {
+      _scrollUnderwayCount -= 1;
+    }
+    return false;
+  }
+
   @override
   Widget build(BuildContext context) {
-    final splitTunnelSettings = widget.splitTunnelSettings;
+    final conn = widget.connection;
+    final splitTunnelSettings = conn.splitTunnelSettings;
     final t = AppL10n.of(context);
-    final selectedLocale = widget.selectedLocale;
+    final selectedLocale = widget.general.selectedLocale;
     final languageSummary = selectedLocale == null
         ? t.systemDefaultLanguageSummary(
             AppLanguageController.nativeNameFor(
@@ -368,75 +664,120 @@ class _SettingsPanelState extends State<SettingsPanel>
       SplitTunnelMode.exclusive when activePackagesEmpty => t.noAppsBypassVpn,
       SplitTunnelMode.exclusive => t.appsWillBypassVpn(activePackages.length),
     };
-    final proxyMode = widget.connectionMode == ConnectionMode.proxyOnly;
-    final activeProxyExposure = widget.proxyExposure?.active == true
-        ? widget.proxyExposure
+    final proxyMode = conn.connectionMode == ConnectionMode.proxyOnly;
+    final activeProxyExposure = conn.proxyExposure?.active == true
+        ? conn.proxyExposure
         : null;
     final proxyDisplayHosts =
         activeProxyExposure?.displayAddresses ??
         const [ProxyExposure.loopbackAddress];
     final proxyHttpPort =
-        activeProxyExposure?.httpPort ?? widget.proxySettings.httpPort;
+        activeProxyExposure?.httpPort ?? conn.proxySettings.httpPort;
     final proxySocksPort =
-        activeProxyExposure?.socksPort ?? widget.proxySettings.socksPort;
+        activeProxyExposure?.socksPort ?? conn.proxySettings.socksPort;
     final proxyEndpointStatus = switch (activeProxyExposure) {
       ProxyExposure exposure when exposure.hasWarning => exposure.warning!,
       ProxyExposure exposure when exposure.lanActive => t.lanClientsCanUse,
       ProxyExposure exposure when exposure.lanRequested => t.lanSharingEnabled,
-      _ when widget.proxySettings.allowLanConnections => t.connectToDetectLan,
+      _ when conn.proxySettings.allowLanConnections => t.connectToDetectLan,
       _ => t.lanDisabled,
     };
 
     return Column(
       children: [
-        TabBar(
-          key: const Key('settings_tab_bar'),
-          controller: _tabController,
-          onTap: (_) => FocusManager.instance.primaryFocus?.unfocus(),
-          tabs: [
-            Tab(
-              key: const Key('settings_tab_general'),
-              icon: const Icon(Icons.tune_outlined),
-              text: t.general,
-            ),
-            Tab(
-              key: const Key('settings_tab_connection'),
-              icon: const Icon(Icons.settings_ethernet_rounded),
-              text: t.connection,
-            ),
-            Tab(
-              key: const Key('settings_tab_about'),
-              icon: const Icon(Icons.info_outline),
-              text: t.about,
-            ),
-          ],
-        ),
-        Expanded(
-          child: TabBarView(
-            key: const Key('settings_tab_view'),
-            controller: _tabController,
-            // Lock horizontal tab swipes while any text field is focused or selecting text.
-            physics: _anyTextInputFocused
-                ? const NeverScrollableScrollPhysics()
-                : null,
-            children: [
-              _KeepAliveTabPage(child: _buildGeneralTab(t, languageSummary)),
-              _KeepAliveTabPage(
-                child: _buildConnectionTab(
-                  t,
-                  proxyMode: proxyMode,
-                  splitTunnelSettings: splitTunnelSettings,
-                  isInclusive: isInclusive,
-                  activePackagesEmpty: activePackagesEmpty,
-                  splitTunnelSubtitle: splitTunnelSubtitle,
-                  proxyDisplayHosts: proxyDisplayHosts,
-                  proxyHttpPort: proxyHttpPort,
-                  proxySocksPort: proxySocksPort,
-                  proxyEndpointStatus: proxyEndpointStatus,
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final barWidth = constraints.maxWidth;
+            final isRtl = Directionality.of(context) == TextDirection.rtl;
+            return GestureDetector(
+              behavior: HitTestBehavior.translucent,
+              excludeFromSemantics: true,
+              onHorizontalDragStart: (details) => _handleTabBarDragStart(
+                details.localPosition.dx,
+                barWidth: barWidth,
+                isRtl: isRtl,
+              ),
+              onHorizontalDragUpdate: (details) => _handleTabBarDragUpdate(
+                details.localPosition.dx,
+                barWidth: barWidth,
+                isRtl: isRtl,
+              ),
+              onHorizontalDragEnd: (_) => _finishTabBarDrag(),
+              onHorizontalDragCancel: _finishTabBarDrag,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 12),
+                child: TabBar(
+                  key: const Key('settings_tab_bar'),
+                  controller: _tabController,
+                  indicatorPadding: const EdgeInsets.symmetric(
+                    horizontal: 2,
+                    vertical: 4,
+                  ),
+                  onTap: (_) => FocusManager.instance.primaryFocus?.unfocus(),
+                  tabs: [
+                    Tab(
+                      key: const Key('settings_tab_general'),
+                      icon: const Icon(Icons.tune_outlined),
+                      text: t.general,
+                    ),
+                    Tab(
+                      key: const Key('settings_tab_connection'),
+                      icon: const Icon(Icons.settings_ethernet_rounded),
+                      text: t.connection,
+                    ),
+                    Tab(
+                      key: const Key('settings_tab_about'),
+                      icon: const Icon(Icons.info_outline),
+                      text: t.about,
+                    ),
+                  ],
                 ),
               ),
-              _KeepAliveTabPage(child: _buildAboutTab(t)),
-            ],
+            );
+          },
+        ),
+        Expanded(
+          child: NotificationListener<ScrollNotification>(
+            onNotification: _handlePageScrollNotification,
+            child: PageView(
+              key: const Key('settings_tab_view'),
+              controller: _pageController,
+              // Lock horizontal tab swipes while any text field is focused or selecting text.
+              physics: _anyTextInputFocused
+                  ? const NeverScrollableScrollPhysics()
+                  : const PageScrollPhysics().applyTo(
+                      const ClampingScrollPhysics(),
+                    ),
+              children: [
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(
+                    child: _buildGeneralTab(t, languageSummary),
+                  ),
+                ),
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(
+                    child: _buildConnectionTab(
+                      t,
+                      proxyMode: proxyMode,
+                      splitTunnelSettings: splitTunnelSettings,
+                      isInclusive: isInclusive,
+                      activePackagesEmpty: activePackagesEmpty,
+                      splitTunnelSubtitle: splitTunnelSubtitle,
+                      proxyDisplayHosts: proxyDisplayHosts,
+                      proxyHttpPort: proxyHttpPort,
+                      proxySocksPort: proxySocksPort,
+                      proxyEndpointStatus: proxyEndpointStatus,
+                    ),
+                  ),
+                ),
+                Semantics(
+                  role: SemanticsRole.tabPanel,
+                  child: _KeepAliveTabPage(child: _buildAboutTab(t)),
+                ),
+              ],
+            ),
           ),
         ),
       ],
@@ -447,14 +788,14 @@ class _SettingsPanelState extends State<SettingsPanel>
       formatHostPort(host, port);
 
   Widget _buildGeneralTab(AppLocalizations t, String languageSummary) {
-    final children = <Widget>[
+    final general = widget.general;
+    final about = widget.about;
+    final actions = widget.actions;
+    final primaryGroup = <Widget>[
       ListTile(
         key: const Key('settings_language_tile'),
         contentPadding: _kCardTilePadding,
-        leading: Icon(
-          Icons.translate_rounded,
-          color: widget.colorScheme.onSurfaceVariant,
-        ),
+        leading: _leadingBadge(Icons.translate_rounded),
         title: _cardTitle(t.languageLabel),
         subtitle: _cardText(
           languageSummary,
@@ -466,25 +807,18 @@ class _SettingsPanelState extends State<SettingsPanel>
         ),
         onTap: () => showLanguagePickerSheet(
           context,
-          selectedLocale: widget.selectedLocale,
-          onSelected: widget.onLocaleChanged,
+          selectedLocale: general.selectedLocale,
+          onSelected: actions.onLocaleChanged,
         ),
       ),
-    ];
-
-    if (widget.themeMode != null && widget.onThemeModeChanged != null) {
-      final activeThemeMode = widget.themeMode!;
-      children.add(
+      if (general.themeMode != null && actions.onThemeModeChanged != null)
         ListTile(
           key: const Key('settings_appearance_tile'),
           contentPadding: _kCardTilePadding,
-          leading: Icon(
-            themeModeIcon(activeThemeMode),
-            color: widget.colorScheme.onSurfaceVariant,
-          ),
+          leading: _leadingBadge(themeModeIcon(general.themeMode!)),
           title: _cardTitle(t.appearance),
           subtitle: _cardText(
-            themeModeLabel(t, activeThemeMode),
+            themeModeLabel(t, general.themeMode!),
             color: widget.colorScheme.onSurfaceVariant,
           ),
           trailing: Icon(
@@ -493,14 +827,28 @@ class _SettingsPanelState extends State<SettingsPanel>
           ),
           onTap: () => showAppearancePickerSheet(
             context,
-            selectedMode: activeThemeMode,
-            onSelected: widget.onThemeModeChanged!,
+            selectedMode: general.themeMode!,
+            onSelected: actions.onThemeModeChanged!,
           ),
         ),
-      );
-    }
+    ];
 
-    children.add(
+    final useStackedBatteryAction =
+        general.batteryOptimizationStatus.canRequestExemption &&
+        MediaQuery.textScalerOf(context).scale(14) > 18;
+    final batteryActionButton =
+        general.batteryOptimizationStatus.canRequestExemption
+        ? FilledButton.tonalIcon(
+            key: const Key('battery_optimization_request_button'),
+            onPressed: general.batteryOptimizationBusy
+                ? null
+                : actions.onRequestBatteryOptimization,
+            icon: const Icon(Icons.shield_outlined),
+            label: Text(t.allowBackgroundVpn),
+          )
+        : null;
+
+    final systemGroup = <Widget>[
       SwitchListTile(
         key: const Key('connection_haptics_switch'),
         contentPadding: _kCardTilePadding,
@@ -509,12 +857,10 @@ class _SettingsPanelState extends State<SettingsPanel>
           t.connectionHapticsHelp,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        value: widget.connectionHapticsEnabled,
-        onChanged: widget.onConnectionHapticsChanged,
+        value: general.connectionHapticsEnabled,
+        onChanged: actions.onConnectionHapticsChanged,
       ),
-    );
-    if (widget.updaterEnabled) {
-      children.add(
+      if (about.updaterEnabled)
         SwitchListTile(
           key: const Key('auto_update_check_switch'),
           contentPadding: _kCardTilePadding,
@@ -523,28 +869,11 @@ class _SettingsPanelState extends State<SettingsPanel>
             t.autoUpdateCheckerHelp,
             color: widget.colorScheme.onSurfaceVariant,
           ),
-          value: widget.autoUpdateCheckEnabled,
-          onChanged: widget.onAutoUpdateCheckChanged == null
+          value: about.autoUpdateCheckEnabled,
+          onChanged: actions.onAutoUpdateCheckChanged == null
               ? null
               : _handleAutoUpdateCheckToggled,
         ),
-      );
-    }
-    final useStackedBatteryAction =
-        widget.batteryOptimizationStatus.canRequestExemption &&
-        MediaQuery.textScalerOf(context).scale(14) > 18;
-    final batteryActionButton =
-        widget.batteryOptimizationStatus.canRequestExemption
-        ? FilledButton.tonalIcon(
-            key: const Key('battery_optimization_request_button'),
-            onPressed: widget.batteryOptimizationBusy
-                ? null
-                : widget.onRequestBatteryOptimization,
-            icon: const Icon(Icons.shield_outlined),
-            label: Text(t.allowBackgroundVpn),
-          )
-        : null;
-    children.add(
       useStackedBatteryAction
           ? Padding(
               key: const Key('battery_optimization_card'),
@@ -575,8 +904,15 @@ class _SettingsPanelState extends State<SettingsPanel>
               ),
               trailing: batteryActionButton,
             ),
+    ];
+
+    return _buildGroupedList(
+      sections: [
+        M3SurfaceGroup(children: primaryGroup),
+        const SizedBox(height: 12),
+        M3SurfaceGroup(children: systemGroup),
+      ],
     );
-    return _buildTabList(items: children);
   }
 
   Widget _buildConnectionTab(
@@ -591,255 +927,356 @@ class _SettingsPanelState extends State<SettingsPanel>
     required int proxySocksPort,
     required String proxyEndpointStatus,
   }) {
-    final children = <Widget>[
-      Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-        child: _SegmentedPill<ConnectionMode>(
-          key: const Key('connection_mode_selector'),
-          semanticLabel: t.connectionMode,
-          first: _SegmentedPillOption<ConnectionMode>(
-            key: const Key('connection_mode_vpn'),
-            value: ConnectionMode.vpnTunnel,
-            label: t.vpn,
-            icon: Icons.vpn_key_outlined,
+    final conn = widget.connection;
+    final actions = widget.actions;
+    final sections = <Widget>[
+      _groupHeader(t.connectionMode),
+      M3SurfaceGroup(
+        children: [
+          Padding(
+            padding: const EdgeInsets.all(14),
+            child: Semantics(
+              container: true,
+              label: t.connectionMode,
+              child: SizedBox(
+                width: double.infinity,
+                child: SegmentedButton<ConnectionMode>(
+                  key: const Key('connection_mode_selector'),
+                  showSelectedIcon: false,
+                  segments: [
+                    ButtonSegment<ConnectionMode>(
+                      value: ConnectionMode.vpnTunnel,
+                      icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                      label: Text(
+                        t.vpn,
+                        key: const Key('connection_mode_vpn'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                    ButtonSegment<ConnectionMode>(
+                      value: ConnectionMode.proxyOnly,
+                      icon: const Icon(Icons.lan_outlined, size: 18),
+                      label: Text(
+                        t.localProxy,
+                        key: const Key('connection_mode_proxy'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                  selected: <ConnectionMode>{conn.connectionMode},
+                  onSelectionChanged: conn.routingLocked
+                      ? null
+                      : (selection) =>
+                            actions.onConnectionModeChanged(selection.first),
+                ),
+              ),
+            ),
           ),
-          second: _SegmentedPillOption<ConnectionMode>(
-            key: const Key('connection_mode_proxy'),
-            value: ConnectionMode.proxyOnly,
-            label: t.localProxy,
-            icon: Icons.lan_outlined,
-          ),
-          selected: widget.connectionMode,
-          onChanged: widget.routingLocked
-              ? null
-              : widget.onConnectionModeChanged,
-          colorScheme: widget.colorScheme,
-          textTheme: widget.textTheme,
-        ),
+        ],
       ),
     ];
 
     if (!proxyMode) {
-      children.add(
-        Padding(
-          padding: _kCardContentPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _sectionHeading(t.splitTunneling),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                key: const Key('split_tunnel_enabled_switch'),
-                contentPadding: EdgeInsets.zero,
-                title: _cardTitle(t.enableSplitTunneling),
+      sections.addAll([
+        const SizedBox(height: 12),
+        _groupHeader(t.splitTunneling),
+        M3SurfaceGroup(
+          children: [
+            SwitchListTile(
+              key: const Key('split_tunnel_enabled_switch'),
+              contentPadding: _kCardTilePadding,
+              title: _cardTitle(t.enableSplitTunneling),
+              subtitle: _cardText(
+                splitTunnelSettings.enabled
+                    ? t.splitTunnelApply(
+                        isInclusive ? t.inclusive : t.exclusive,
+                      )
+                    : t.splitTunnelRouteAll,
+                color: widget.colorScheme.onSurfaceVariant,
+              ),
+              value: splitTunnelSettings.enabled,
+              onChanged: conn.routingLocked
+                  ? null
+                  : (value) => actions.onSplitTunnelSettingsChanged(
+                      splitTunnelSettings.copyWith(enabled: value),
+                    ),
+            ),
+            if (splitTunnelSettings.enabled) ...[
+              Padding(
+                padding: _kCardContentPadding,
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    _sectionHeading(t.mode),
+                    _cardText(
+                      isInclusive
+                          ? t.inclusiveDescription
+                          : t.exclusiveDescription,
+                      color: widget.colorScheme.onSurfaceVariant,
+                    ),
+                    const SizedBox(height: 12),
+                    Semantics(
+                      container: true,
+                      label: t.mode,
+                      child: SizedBox(
+                        width: double.infinity,
+                        child: SegmentedButton<SplitTunnelMode>(
+                          key: const Key('split_tunnel_mode_selector'),
+                          showSelectedIcon: false,
+                          segments: [
+                            ButtonSegment<SplitTunnelMode>(
+                              value: SplitTunnelMode.inclusive,
+                              label: Text(
+                                t.inclusive,
+                                key: const Key('split_tunnel_mode_inclusive'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            ButtonSegment<SplitTunnelMode>(
+                              value: SplitTunnelMode.exclusive,
+                              label: Text(
+                                t.exclusive,
+                                key: const Key('split_tunnel_mode_exclusive'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ],
+                          selected: <SplitTunnelMode>{splitTunnelSettings.mode},
+                          onSelectionChanged: conn.routingLocked
+                              ? null
+                              : (selection) =>
+                                    actions.onSplitTunnelSettingsChanged(
+                                      splitTunnelSettings.copyWith(
+                                        mode: selection.first,
+                                      ),
+                                    ),
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              ListTile(
+                enabled: !conn.routingLocked,
+                contentPadding: _kCardTilePadding,
+                leading: _leadingBadge(
+                  isInclusive
+                      ? Icons.arrow_downward_rounded
+                      : Icons.arrow_outward_rounded,
+                ),
+                title: _cardTitle(
+                  isInclusive ? t.selectAppsUsingVpn : t.selectAppsOutsideVpn,
+                ),
                 subtitle: _cardText(
-                  splitTunnelSettings.enabled
-                      ? t.splitTunnelApply(
-                          isInclusive ? t.inclusive : t.exclusive,
-                        )
-                      : t.splitTunnelRouteAll,
+                  splitTunnelSubtitle,
+                  color: isInclusive && activePackagesEmpty
+                      ? widget.colorScheme.error
+                      : widget.colorScheme.onSurfaceVariant,
+                ),
+                trailing: Icon(
+                  Icons.chevron_right,
                   color: widget.colorScheme.onSurfaceVariant,
                 ),
-                value: splitTunnelSettings.enabled,
-                onChanged: widget.routingLocked
-                    ? null
-                    : (value) => widget.onSplitTunnelSettingsChanged(
-                        splitTunnelSettings.copyWith(enabled: value),
-                      ),
+                onTap: actions.onChooseApps,
               ),
-              if (splitTunnelSettings.enabled) ...[
-                const SizedBox(height: 8),
-                _sectionHeading(t.mode),
-                _cardText(
-                  isInclusive ? t.inclusiveDescription : t.exclusiveDescription,
-                  color: widget.colorScheme.onSurfaceVariant,
+            ],
+          ],
+        ),
+      ]);
+    }
+
+    sections.addAll([
+      const SizedBox(height: 12),
+      _groupHeader(t.localProxy),
+      M3SurfaceGroup(
+        children: [
+          Padding(
+            padding: _kCardContentPadding,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                _buildProxyPortField(
+                  key: const Key('proxy_http_port_field'),
+                  label: t.httpPort,
+                  slot: _httpPortSlot,
                 ),
                 const SizedBox(height: 14),
-                _SegmentedPill<SplitTunnelMode>(
-                  key: const Key('split_tunnel_mode_selector'),
-                  semanticLabel: t.mode,
-                  first: _SegmentedPillOption<SplitTunnelMode>(
-                    key: const Key('split_tunnel_mode_inclusive'),
-                    value: SplitTunnelMode.inclusive,
-                    label: t.inclusive,
-                  ),
-                  second: _SegmentedPillOption<SplitTunnelMode>(
-                    key: const Key('split_tunnel_mode_exclusive'),
-                    value: SplitTunnelMode.exclusive,
-                    label: t.exclusive,
-                  ),
-                  selected: splitTunnelSettings.mode,
-                  onChanged: widget.routingLocked
-                      ? null
-                      : (mode) => widget.onSplitTunnelSettingsChanged(
-                          splitTunnelSettings.copyWith(mode: mode),
-                        ),
-                  colorScheme: widget.colorScheme,
-                  textTheme: widget.textTheme,
+                _buildProxyPortField(
+                  key: const Key('proxy_socks_port_field'),
+                  label: t.socksPort,
+                  slot: _socksPortSlot,
                 ),
-                const SizedBox(height: 16),
-                ListTile(
-                  enabled: !widget.routingLocked,
-                  contentPadding: EdgeInsets.zero,
-                  leading: Icon(
-                    isInclusive
-                        ? Icons.arrow_downward_rounded
-                        : Icons.arrow_outward_rounded,
-                    color: widget.colorScheme.onSurfaceVariant,
+                const SizedBox(height: 8),
+                _cardText(
+                  t.proxyPortLimitsNote,
+                  color: widget.colorScheme.onSurfaceVariant,
+                ),
+              ],
+            ),
+          ),
+          if (!proxyMode)
+            SwitchListTile(
+              key: const Key('allow_direct_lan_switch'),
+              contentPadding: _kCardTilePadding,
+              title: _cardTitle(t.allowDirectLan),
+              subtitle: _cardText(
+                t.allowDirectLanHelp,
+                color: widget.colorScheme.onSurfaceVariant,
+              ),
+              value: conn.allowDirectLan,
+              onChanged:
+                  conn.routingLocked || actions.onAllowDirectLanChanged == null
+                  ? null
+                  : actions.onAllowDirectLanChanged,
+            ),
+          SwitchListTile(
+            key: const Key('proxy_allow_lan_switch'),
+            contentPadding: _kCardTilePadding,
+            title: _cardTitle(t.allowLan),
+            subtitle: _cardText(
+              conn.proxySettings.allowLanConnections
+                  ? t.allowLanOn
+                  : t.allowLanOff,
+              color: widget.colorScheme.onSurfaceVariant,
+            ),
+            value: conn.proxySettings.allowLanConnections,
+            onChanged: conn.routingLocked
+                ? null
+                : (value) => actions.onProxySettingsChanged(
+                    conn.proxySettings.copyWith(allowLanConnections: value),
                   ),
-                  title: _cardTitle(
-                    isInclusive ? t.selectAppsUsingVpn : t.selectAppsOutsideVpn,
+          ),
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              SwitchListTile(
+                key: const Key('proxy_auth_switch'),
+                contentPadding: _kCardTilePadding,
+                title: _cardTitle(t.proxyAuthTitle),
+                subtitle: _cardText(
+                  t.proxyAuthSubtitle,
+                  color: widget.colorScheme.onSurfaceVariant,
+                ),
+                value: conn.proxySettings.authEnabled,
+                onChanged: conn.routingLocked
+                    ? null
+                    : (value) => actions.onProxySettingsChanged(
+                        conn.proxySettings.copyWith(authEnabled: value),
+                      ),
+              ),
+              if (conn.proxySettings.authEnabled) ...[
+                Divider(
+                  height: 1,
+                  thickness: 1,
+                  color: MediaQuery.highContrastOf(context)
+                      ? widget.colorScheme.outline
+                      : widget.colorScheme.outlineVariant.withValues(
+                          alpha: 0.6,
+                        ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      _guardTextFieldFromTabSwipe(
+                        focusNode: _proxyAuthUsernameFocusNode,
+                        child: TextFormField(
+                          key: const Key('proxy_auth_username_field'),
+                          controller: _proxyAuthUsernameController,
+                          focusNode: _proxyAuthUsernameFocusNode,
+                          enabled: !conn.routingLocked,
+                          decoration: InputDecoration(
+                            labelText: t.proxyAuthUsername,
+                          ),
+                          onFieldSubmitted: (_) => _commitProxyAuth(),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      _guardTextFieldFromTabSwipe(
+                        focusNode: _proxyAuthPasswordFocusNode,
+                        child: TextFormField(
+                          key: const Key('proxy_auth_password_field'),
+                          controller: _proxyAuthPasswordController,
+                          focusNode: _proxyAuthPasswordFocusNode,
+                          enabled: !conn.routingLocked,
+                          obscureText: _obscureProxyPassword,
+                          decoration: InputDecoration(
+                            labelText: t.proxyAuthPassword,
+                            suffixIcon: IconButton(
+                              tooltip: _obscureProxyPassword
+                                  ? t.showPassword
+                                  : t.hidePassword,
+                              icon: Icon(
+                                _obscureProxyPassword
+                                    ? Icons.visibility
+                                    : Icons.visibility_off,
+                              ),
+                              onPressed: () => setState(
+                                () => _obscureProxyPassword =
+                                    !_obscureProxyPassword,
+                              ),
+                            ),
+                          ),
+                          onFieldSubmitted: (_) => _commitProxyAuth(),
+                        ),
+                      ),
+                      if (!conn.proxySettings.hasCompleteAuthCredentials) ...[
+                        const SizedBox(height: 8),
+                        Semantics(
+                          liveRegion: true,
+                          child: _cardText(
+                            t.proxyAuthCredentialsRequired,
+                            color: widget.colorScheme.error,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
-                  subtitle: _cardText(
-                    splitTunnelSubtitle,
-                    color: isInclusive && activePackagesEmpty
-                        ? widget.colorScheme.error
-                        : widget.colorScheme.onSurfaceVariant,
-                  ),
-                  trailing: Icon(
-                    Icons.chevron_right,
-                    color: widget.colorScheme.onSurfaceVariant,
-                  ),
-                  onTap: widget.onChooseApps,
                 ),
               ],
             ],
           ),
-        ),
-      );
-    }
-
-    children.add(
-      Padding(
-        padding: _kCardContentPadding,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            _sectionHeading(t.localProxy),
-            const SizedBox(height: 12),
-            _buildProxyPortField(
-              key: const Key('proxy_http_port_field'),
-              label: t.httpPort,
-              slot: _httpPortSlot,
-            ),
-            const SizedBox(height: 16),
-            _buildProxyPortField(
-              key: const Key('proxy_socks_port_field'),
-              label: t.socksPort,
-              slot: _socksPortSlot,
-            ),
-            const SizedBox(height: 8),
-            _cardText(
-              t.proxyPortLimitsNote,
-              color: widget.colorScheme.onSurfaceVariant,
-            ),
-            const SizedBox(height: 12),
-            SwitchListTile(
-              key: const Key('proxy_allow_lan_switch'),
-              contentPadding: EdgeInsets.zero,
-              title: _cardTitle(t.allowLan),
-              subtitle: _cardText(
-                widget.proxySettings.allowLanConnections
-                    ? t.allowLanOn
-                    : t.allowLanOff,
-                color: widget.colorScheme.onSurfaceVariant,
-              ),
-              value: widget.proxySettings.allowLanConnections,
-              onChanged: widget.routingLocked
-                  ? null
-                  : (value) => widget.onProxySettingsChanged(
-                      widget.proxySettings.copyWith(allowLanConnections: value),
-                    ),
-            ),
-            const SizedBox(height: 8),
-            SwitchListTile(
-              key: const Key('proxy_auth_switch'),
-              contentPadding: EdgeInsets.zero,
-              title: _cardTitle(t.proxyAuthTitle),
-              subtitle: _cardText(
-                t.proxyAuthSubtitle,
-                color: widget.colorScheme.onSurfaceVariant,
-              ),
-              value: widget.proxySettings.authEnabled,
-              onChanged: widget.routingLocked
-                  ? null
-                  : (value) => widget.onProxySettingsChanged(
-                      widget.proxySettings.copyWith(authEnabled: value),
-                    ),
-            ),
-            if (widget.proxySettings.authEnabled) ...[
-              const SizedBox(height: 12),
-              _guardTextFieldFromTabSwipe(
-                focusNode: _proxyAuthUsernameFocusNode,
-                child: TextFormField(
-                  key: const Key('proxy_auth_username_field'),
-                  controller: _proxyAuthUsernameController,
-                  focusNode: _proxyAuthUsernameFocusNode,
-                  enabled: !widget.routingLocked,
-                  decoration: InputDecoration(labelText: t.proxyAuthUsername),
-                  onChanged: (value) => widget.onProxySettingsChanged(
-                    widget.proxySettings.copyWith(authUsername: value),
+          Padding(
+            padding: _kCardContentPadding,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                _sectionHeading(t.proxyEndpoints),
+                const SizedBox(height: 10),
+                Container(
+                  padding: const EdgeInsets.all(12),
+                  decoration: BoxDecoration(
+                    color: widget.colorScheme.surfaceContainerHigh,
+                    borderRadius: BorderRadius.circular(14),
                   ),
-                ),
-              ),
-              const SizedBox(height: 12),
-              _guardTextFieldFromTabSwipe(
-                focusNode: _proxyAuthPasswordFocusNode,
-                child: TextFormField(
-                  key: const Key('proxy_auth_password_field'),
-                  controller: _proxyAuthPasswordController,
-                  focusNode: _proxyAuthPasswordFocusNode,
-                  enabled: !widget.routingLocked,
-                  obscureText: _obscureProxyPassword,
-                  decoration: InputDecoration(
-                    labelText: t.proxyAuthPassword,
-                    suffixIcon: IconButton(
-                      tooltip: _obscureProxyPassword
-                          ? t.showPassword
-                          : t.hidePassword,
-                      icon: Icon(
-                        _obscureProxyPassword
-                            ? Icons.visibility
-                            : Icons.visibility_off,
-                      ),
-                      onPressed: () => setState(
-                        () => _obscureProxyPassword = !_obscureProxyPassword,
+                  child: Directionality(
+                    textDirection: TextDirection.ltr,
+                    child: Text(
+                      [
+                        'HTTP: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxyHttpPort)).join(', ')}',
+                        'SOCKS5: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxySocksPort)).join(', ')}',
+                        proxyEndpointStatus,
+                      ].join('\n'),
+                      style: widget.textTheme.bodySmall?.copyWith(
+                        fontFamily: 'monospace',
+                        fontFamilyFallback: const ['monospace'],
+                        color: widget.colorScheme.onSurfaceVariant,
                       ),
                     ),
-                  ),
-                  onChanged: (value) => widget.onProxySettingsChanged(
-                    widget.proxySettings.copyWith(authPassword: value),
-                  ),
-                ),
-              ),
-              if (!widget.proxySettings.hasCompleteAuthCredentials) ...[
-                const SizedBox(height: 8),
-                Semantics(
-                  liveRegion: true,
-                  child: _cardText(
-                    t.proxyAuthCredentialsRequired,
-                    color: widget.colorScheme.error,
                   ),
                 ),
               ],
-            ],
-            const SizedBox(height: 12),
-            _sectionHeading(t.proxyEndpoints),
-            const SizedBox(height: 8),
-            _cardText(
-              [
-                'HTTP: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxyHttpPort)).join(', ')}',
-                'SOCKS5: ${proxyDisplayHosts.map((host) => _formatProxyHostPort(host, proxySocksPort)).join(', ')}',
-                proxyEndpointStatus,
-              ].join('\n'),
             ),
-          ],
-        ),
+          ),
+        ],
       ),
-    );
-    children.add(
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      const SizedBox(height: 12),
+      M3SurfaceGroup(
         children: [
           SwitchListTile(
             key: const Key('connectivity_check_enabled_switch'),
@@ -849,14 +1286,14 @@ class _SettingsPanelState extends State<SettingsPanel>
               t.statusCheckHelp,
               color: widget.colorScheme.onSurfaceVariant,
             ),
-            value: widget.connectivityCheckSettings.enabled,
-            onChanged: (enabled) => widget.onConnectivityCheckSettingsChanged(
+            value: conn.connectivityCheckSettings.enabled,
+            onChanged: (enabled) => actions.onConnectivityCheckSettingsChanged(
               _pendingValidConnectivitySettings(enabled: enabled),
             ),
           ),
-          if (widget.connectivityCheckSettings.enabled)
+          if (conn.connectivityCheckSettings.enabled)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              padding: _kCardContentPadding,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -937,10 +1374,8 @@ class _SettingsPanelState extends State<SettingsPanel>
             ),
         ],
       ),
-    );
-    children.add(
-      Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
+      const SizedBox(height: 12),
+      M3SurfaceGroup(
         children: [
           SwitchListTile(
             key: const Key('ip_check_enabled_switch'),
@@ -950,16 +1385,16 @@ class _SettingsPanelState extends State<SettingsPanel>
               t.ipCheckHelp,
               color: widget.colorScheme.onSurfaceVariant,
             ),
-            value: widget.ipCheckSettings.enabled,
-            onChanged: widget.onIpCheckSettingsChanged == null
+            value: conn.ipCheckSettings.enabled,
+            onChanged: actions.onIpCheckSettingsChanged == null
                 ? null
-                : (enabled) => widget.onIpCheckSettingsChanged!(
+                : (enabled) => actions.onIpCheckSettingsChanged!(
                     _pendingValidIpCheckSettings(enabled: enabled),
                   ),
           ),
-          if (widget.ipCheckSettings.enabled)
+          if (conn.ipCheckSettings.enabled)
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 4, 16, 20),
+              padding: _kCardContentPadding,
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -1038,17 +1473,19 @@ class _SettingsPanelState extends State<SettingsPanel>
             ),
         ],
       ),
-    );
-    return _buildTabList(items: children);
+    ]);
+    return _buildGroupedList(sections: sections);
   }
 
   Widget _buildAboutTab(AppLocalizations t) {
-    final children = <Widget>[];
-    if (widget.onOpenL2tpSecurityNotice != null) {
-      children.add(
+    final about = widget.about;
+    final actions = widget.actions;
+    final infoGroup = <Widget>[
+      if (actions.onOpenL2tpSecurityNotice != null)
         ListTile(
           key: const Key('l2tp_security_notice_tile'),
           contentPadding: _kCardTilePadding,
+          leading: _leadingBadge(Icons.verified_user_outlined),
           title: _cardTitle(t.l2tpSecurityNotice),
           subtitle: _cardText(
             t.reviewL2tpNotice,
@@ -1058,14 +1495,12 @@ class _SettingsPanelState extends State<SettingsPanel>
             Icons.chevron_right,
             color: widget.colorScheme.onSurfaceVariant,
           ),
-          onTap: widget.onOpenL2tpSecurityNotice,
+          onTap: actions.onOpenL2tpSecurityNotice,
         ),
-      );
-    }
-    children.add(
       ListTile(
         key: const Key('settings_about_telegram_tile'),
         contentPadding: _kCardTilePadding,
+        leading: _leadingBadge(Icons.send_rounded),
         title: _cardTitle(t.telegramTitle),
         subtitle: _cardText(
           'https://t.me/TunnelForge',
@@ -1075,13 +1510,12 @@ class _SettingsPanelState extends State<SettingsPanel>
           Icons.open_in_new,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        onTap: widget.onOpenTelegram,
+        onTap: actions.onOpenTelegram,
       ),
-    );
-    children.add(
       ListTile(
         key: const Key('settings_about_github_tile'),
         contentPadding: _kCardTilePadding,
+        leading: _leadingBadge(Icons.code_rounded),
         title: _cardTitle(t.githubTitle),
         subtitle: _cardText(
           'https://github.com/evokelektrique/tunnel-forge',
@@ -1091,111 +1525,140 @@ class _SettingsPanelState extends State<SettingsPanel>
           Icons.open_in_new,
           color: widget.colorScheme.onSurfaceVariant,
         ),
-        onTap: widget.onOpenGithub,
+        onTap: actions.onOpenGithub,
       ),
-    );
-    if (widget.updaterEnabled) {
-      children.add(
-        Padding(
-          key: const Key('settings_update_card'),
-          padding: _kCardContentPadding,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              FilledButton.icon(
-                key: const Key('settings_update_check_button'),
-                onPressed: widget.appUpdateStatus == AppUpdateStatus.loading
-                    ? null
-                    : _handleVersionCheckPressed,
-                style: FilledButton.styleFrom(
-                  shape: const StadiumBorder(),
-                  minimumSize: const Size.fromHeight(52),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 24,
-                    vertical: 14,
+    ];
+
+    final sections = <Widget>[
+      M3SurfaceGroup(children: infoGroup),
+      if (about.updaterEnabled) ...[
+        const SizedBox(height: 12),
+        M3SurfaceGroup(
+          children: [
+            Padding(
+              key: const Key('settings_update_card'),
+              padding: _kCardContentPadding,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  FilledButton.icon(
+                    key: const Key('settings_update_check_button'),
+                    onPressed: about.appUpdateStatus == AppUpdateStatus.loading
+                        ? null
+                        : _handleVersionCheckPressed,
+                    style: FilledButton.styleFrom(
+                      shape: const StadiumBorder(),
+                      minimumSize: const Size.fromHeight(52),
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 24,
+                        vertical: 14,
+                      ),
+                    ),
+                    icon: about.appUpdateStatus == AppUpdateStatus.loading
+                        ? SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: widget.colorScheme.onSurfaceVariant,
+                            ),
+                          )
+                        : const Icon(Icons.system_update_rounded),
+                    label: Text(
+                      about.appUpdateStatus == AppUpdateStatus.loading
+                          ? t.checkingUpdates
+                          : t.checkForUpdates,
+                    ),
                   ),
-                ),
-                icon: widget.appUpdateStatus == AppUpdateStatus.loading
-                    ? SizedBox(
-                        width: 18,
-                        height: 18,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2,
-                          color: widget.colorScheme.onSurfaceVariant,
-                        ),
-                      )
-                    : const Icon(Icons.system_update_rounded),
-                label: Text(
-                  widget.appUpdateStatus == AppUpdateStatus.loading
-                      ? t.checkingUpdates
-                      : t.checkForUpdates,
-                ),
+                  if (kDebugMode && actions.onDebugUpdateTest != null) ...[
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      key: const Key('settings_update_debug_test_button'),
+                      onPressed: actions.onDebugUpdateTest,
+                      style: OutlinedButton.styleFrom(
+                        shape: const StadiumBorder(),
+                        minimumSize: const Size.fromHeight(48),
+                      ),
+                      icon: const Icon(Icons.bug_report_outlined),
+                      label: const Text('UPDATE TEST'),
+                    ),
+                  ],
+                  const SizedBox(height: 10),
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(
+                      _updateStatusText(t),
+                      key: const Key('settings_update_status_text'),
+                      textAlign: TextAlign.center,
+                      style: widget.textTheme.bodySmall?.copyWith(
+                        color: about.appUpdateStatus == AppUpdateStatus.error
+                            ? widget.colorScheme.error
+                            : widget.colorScheme.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
               ),
-              if (kDebugMode && widget.onDebugUpdateTest != null) ...[
-                const SizedBox(height: 10),
-                OutlinedButton.icon(
-                  key: const Key('settings_update_debug_test_button'),
-                  onPressed: widget.onDebugUpdateTest,
-                  style: OutlinedButton.styleFrom(
-                    shape: const StadiumBorder(),
-                    minimumSize: const Size.fromHeight(48),
-                  ),
-                  icon: const Icon(Icons.bug_report_outlined),
-                  label: const Text('UPDATE TEST'),
-                ),
-              ],
-              const SizedBox(height: 10),
-              Semantics(
-                liveRegion: true,
-                child: Text(
-                  _updateStatusText(t),
-                  key: const Key('settings_update_status_text'),
-                  textAlign: TextAlign.center,
-                  style: widget.textTheme.bodySmall?.copyWith(
-                    color: widget.appUpdateStatus == AppUpdateStatus.error
-                        ? widget.colorScheme.error
-                        : widget.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-            ],
-          ),
+            ),
+          ],
         ),
-      );
-    }
-    children.add(
+      ],
       Padding(
         key: const Key('settings_version_footer'),
-        padding: const EdgeInsets.all(16),
+        padding: const EdgeInsets.fromLTRB(16, 18, 16, 8),
         child: Text(
-          widget.installedVersion == null
+          about.installedVersion == null
               ? t.versionUnavailable
-              : t.version(widget.installedVersion!),
+              : t.version(about.installedVersion!),
           textAlign: TextAlign.center,
           style: widget.textTheme.bodySmall?.copyWith(
             color: widget.colorScheme.onSurfaceVariant,
           ),
         ),
       ),
-    );
-    return _buildTabList(items: children);
+    ];
+    return _buildGroupedList(sections: sections);
   }
 
-  Widget _buildTabList({required List<Widget> items}) {
-    final children = <Widget>[];
-    for (var i = 0; i < items.length; i++) {
-      if (i > 0) {
-        children.add(const Divider(height: 1, indent: 16, endIndent: 16));
-      }
-      children.add(items[i]);
-    }
+  Widget _leadingBadge(IconData icon) {
+    return ExcludeSemantics(
+      child: Container(
+        width: 38,
+        height: 38,
+        decoration: BoxDecoration(
+          color: widget.colorScheme.surfaceContainerHigh,
+          borderRadius: BorderRadius.circular(12),
+        ),
+        alignment: Alignment.center,
+        child: Icon(icon, size: 20, color: widget.colorScheme.onSurfaceVariant),
+      ),
+    );
+  }
+
+  Widget _groupHeader(String text) {
+    return Semantics(
+      header: true,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(6, 2, 6, 8),
+        child: Text(
+          text,
+          style: widget.textTheme.labelLarge?.copyWith(
+            color: widget.colorScheme.onSurfaceVariant,
+            fontWeight: FontWeight.w600,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildGroupedList({required List<Widget> sections}) {
     return GestureDetector(
       behavior: HitTestBehavior.translucent,
       excludeFromSemantics: true,
       onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
       child: ListView(
-        padding: const EdgeInsets.only(top: 4, bottom: 24),
-        children: children,
+        padding: const EdgeInsets.fromLTRB(16, 10, 16, 24),
+        children: sections,
       ),
     );
   }
@@ -1242,6 +1705,7 @@ class _SettingsPanelState extends State<SettingsPanel>
     final granted = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
+        scrollable: true,
         title: Text(t.updateCheckConsentTitle),
         content: Text(t.updateCheckConsentMessage),
         actions: [
@@ -1260,19 +1724,19 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Future<void> _handleVersionCheckPressed() async {
-    if (widget.updateCheckConsentGranted) {
-      widget.onRefreshVersionCheck();
+    if (widget.about.updateCheckConsentGranted) {
+      widget.actions.onRefreshVersionCheck();
       return;
     }
     final granted = await _showUpdateConsentDialog();
     if (!mounted || !granted) return;
-    widget.onRefreshVersionCheck();
+    widget.actions.onRefreshVersionCheck();
   }
 
   Future<void> _handleAutoUpdateCheckToggled(bool enabled) async {
-    final callback = widget.onAutoUpdateCheckChanged;
+    final callback = widget.actions.onAutoUpdateCheckChanged;
     if (callback == null) return;
-    if (!enabled || widget.updateCheckConsentGranted) {
+    if (!enabled || widget.about.updateCheckConsentGranted) {
       callback(enabled);
       return;
     }
@@ -1282,7 +1746,7 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _batteryOptimizationSubtitle(AppLocalizations t) {
-    return switch (widget.batteryOptimizationStatus.state) {
+    return switch (widget.general.batteryOptimizationStatus.state) {
       BatteryOptimizationState.allowed => t.batteryOptimizationAllowed,
       BatteryOptimizationState.restricted => t.batteryOptimizationRestricted,
       BatteryOptimizationState.unsupported => t.batteryOptimizationUnsupported,
@@ -1291,7 +1755,7 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Color _batteryOptimizationColor() {
-    return switch (widget.batteryOptimizationStatus.state) {
+    return switch (widget.general.batteryOptimizationStatus.state) {
       BatteryOptimizationState.allowed => widget.colorScheme.primary,
       BatteryOptimizationState.restricted => widget.colorScheme.error,
       BatteryOptimizationState.unsupported ||
@@ -1300,13 +1764,14 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _updateStatusText(AppLocalizations t) {
-    final latestRelease = widget.latestReleaseVersion;
-    return switch (widget.appUpdateStatus) {
+    final about = widget.about;
+    final latestRelease = about.latestReleaseVersion;
+    return switch (about.appUpdateStatus) {
       AppUpdateStatus.loading => t.lookingUpRelease,
       AppUpdateStatus.updateAvailable when latestRelease != null =>
         t.latestReleaseRunning(
           latestRelease,
-          widget.installedVersion ?? t.unknownBuild,
+          about.installedVersion ?? t.unknownBuild,
         ),
       AppUpdateStatus.upToDate when latestRelease != null => t.latestPublished(
         latestRelease,
@@ -1324,10 +1789,11 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   String _localizedUpdateError(AppLocalizations t) {
-    return switch (widget.updateErrorKind) {
+    final about = widget.about;
+    return switch (about.updateErrorKind) {
       AppUpdateErrorKind.http =>
-        widget.updateErrorStatusCode != null
-            ? t.updateErrorHttp(widget.updateErrorStatusCode!)
+        about.updateErrorStatusCode != null
+            ? t.updateErrorHttp(about.updateErrorStatusCode!)
             : t.couldNotCheckUpdates,
       AppUpdateErrorKind.network => t.updateErrorNetwork,
       AppUpdateErrorKind.timeout => t.updateErrorTimeout,
@@ -1337,7 +1803,7 @@ class _SettingsPanelState extends State<SettingsPanel>
       AppUpdateErrorKind.noCompatibleApk => t.updateNoCompatibleApk,
       AppUpdateErrorKind.sha256Unavailable => t.updateSha256Unavailable,
       AppUpdateErrorKind.unknown => t.updateErrorUnexpected,
-      null => widget.updateErrorMessage ?? t.couldNotCheckUpdates,
+      null => about.updateErrorMessage ?? t.couldNotCheckUpdates,
     };
   }
 
@@ -1352,7 +1818,7 @@ class _SettingsPanelState extends State<SettingsPanel>
         key: key,
         controller: slot.controller,
         focusNode: slot.focusNode,
-        enabled: !widget.routingLocked,
+        enabled: !widget.connection.routingLocked,
         keyboardType: TextInputType.number,
         inputFormatters: [
           FilteringTextInputFormatter.digitsOnly,
@@ -1398,6 +1864,51 @@ class _SettingsPanelState extends State<SettingsPanel>
       return true;
     }
     return false;
+  }
+
+  void _handleProxyAuthFocusChanged() {
+    if (!_proxyAuthUsernameFocusNode.hasFocus ||
+        !_proxyAuthPasswordFocusNode.hasFocus) {
+      _commitProxyAuth();
+    }
+  }
+
+  void _commitProxyAuth() {
+    if (widget.connection.routingLocked) return;
+    final current = widget.connection.proxySettings;
+    final nextUsername = _proxyAuthUsernameController.text;
+    final nextPassword = _proxyAuthPasswordController.text;
+    if (nextUsername == current.authUsername &&
+        nextPassword == current.authPassword) {
+      return;
+    }
+    widget.actions.onProxySettingsChanged(
+      current.copyWith(authUsername: nextUsername, authPassword: nextPassword),
+    );
+  }
+
+  void _commitProxyPortsOnDispose() {
+    if (widget.connection.routingLocked) return;
+    _httpPortSlot.cancelPendingCheck();
+    _socksPortSlot.cancelPendingCheck();
+    final httpPort = ProxySettings.parseValidPort(
+      _httpPortSlot.controller.text,
+    );
+    final socksPort = ProxySettings.parseValidPort(
+      _socksPortSlot.controller.text,
+    );
+    if (httpPort == null || socksPort == null || httpPort == socksPort) return;
+    if (_httpPortSlot.inUsePort == httpPort ||
+        _socksPortSlot.inUsePort == socksPort) {
+      return;
+    }
+    final proxySettings = widget.connection.proxySettings;
+    if (httpPort != proxySettings.httpPort ||
+        socksPort != proxySettings.socksPort) {
+      widget.actions.onProxySettingsChanged(
+        proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
+      );
+    }
   }
 
   void _handlePortFieldChanged(_ProxyPortSlot changedSlot) {
@@ -1466,7 +1977,7 @@ class _SettingsPanelState extends State<SettingsPanel>
 
     if (colliding || !allowCheck) return;
 
-    if (widget.onCheckProxyPortAvailable == null) {
+    if (widget.actions.onCheckProxyPortAvailable == null) {
       _emitProxyPortsIfReady();
       return;
     }
@@ -1504,8 +2015,8 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   Future<void> _runPortCheck(_ProxyPortSlot slot) async {
-    final checker = widget.onCheckProxyPortAvailable;
-    if (checker == null || widget.routingLocked) return;
+    final checker = widget.actions.onCheckProxyPortAvailable;
+    if (checker == null || widget.connection.routingLocked) return;
     final port = ProxySettings.parseValidPort(slot.controller.text);
     final httpPort = ProxySettings.parseValidPort(
       _httpPortSlot.controller.text,
@@ -1518,7 +2029,7 @@ class _SettingsPanelState extends State<SettingsPanel>
       return;
     }
     final generation = ++slot.checkGeneration;
-    final allowLan = widget.proxySettings.allowLanConnections;
+    final allowLan = widget.connection.proxySettings.allowLanConnections;
     slot.timeoutTimer?.cancel();
     slot.timeoutTimer = Timer(_kPortCheckTimeout, () {
       slot.timeoutTimer = null;
@@ -1557,7 +2068,7 @@ class _SettingsPanelState extends State<SettingsPanel>
         currentSocks != null &&
         currentHttp == currentSocks;
     if (currentPort != port ||
-        allowLan != widget.proxySettings.allowLanConnections) {
+        allowLan != widget.connection.proxySettings.allowLanConnections) {
       setState(() => slot.checking = false);
       return;
     }
@@ -1591,10 +2102,11 @@ class _SettingsPanelState extends State<SettingsPanel>
     if (_httpPortSlot.hasBlockingState || _socksPortSlot.hasBlockingState) {
       return;
     }
-    if (httpPort != widget.proxySettings.httpPort ||
-        socksPort != widget.proxySettings.socksPort) {
-      widget.onProxySettingsChanged(
-        widget.proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
+    final proxySettings = widget.connection.proxySettings;
+    if (httpPort != proxySettings.httpPort ||
+        socksPort != proxySettings.socksPort) {
+      widget.actions.onProxySettingsChanged(
+        proxySettings.copyWith(httpPort: httpPort, socksPort: socksPort),
       );
     }
   }
@@ -1612,11 +2124,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   ConnectivityCheckSettings _pendingValidConnectivitySettings({bool? enabled}) {
-    var next = widget.connectivityCheckSettings;
+    final current = widget.connection.connectivityCheckSettings;
+    var next = current;
     if (enabled != null) {
       next = next.copyWith(enabled: enabled);
     }
-    if (!widget.connectivityCheckSettings.enabled) {
+    if (!current.enabled) {
       return next;
     }
     final urlText = _connectivityUrlController.text.trim();
@@ -1639,10 +2152,11 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   void _commitConnectivitySettingsIfValid() {
-    if (!widget.connectivityCheckSettings.enabled) return;
+    final current = widget.connection.connectivityCheckSettings;
+    if (!current.enabled) return;
     final next = _pendingValidConnectivitySettings();
-    if (next != widget.connectivityCheckSettings) {
-      widget.onConnectivityCheckSettingsChanged(next);
+    if (next != current) {
+      widget.actions.onConnectivityCheckSettingsChanged(next);
     }
   }
 
@@ -1659,11 +2173,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   IpCheckSettings _pendingValidIpCheckSettings({bool? enabled}) {
-    var next = widget.ipCheckSettings;
+    final current = widget.connection.ipCheckSettings;
+    var next = current;
     if (enabled != null) {
       next = next.copyWith(enabled: enabled);
     }
-    if (!widget.ipCheckSettings.enabled) {
+    if (!current.enabled) {
       return next;
     }
     final urlText = _ipCheckUrlController.text.trim();
@@ -1682,11 +2197,12 @@ class _SettingsPanelState extends State<SettingsPanel>
   }
 
   void _commitIpCheckSettingsIfValid() {
-    if (!widget.ipCheckSettings.enabled) return;
-    final onChanged = widget.onIpCheckSettingsChanged;
+    final current = widget.connection.ipCheckSettings;
+    if (!current.enabled) return;
+    final onChanged = widget.actions.onIpCheckSettingsChanged;
     if (onChanged == null) return;
     final next = _pendingValidIpCheckSettings();
-    if (next != widget.ipCheckSettings) {
+    if (next != current) {
       onChanged(next);
     }
   }
@@ -1710,191 +2226,6 @@ class _KeepAliveTabPageState extends State<_KeepAliveTabPage>
   Widget build(BuildContext context) {
     super.build(context);
     return widget.child;
-  }
-}
-
-class _SegmentedPillOption<T> {
-  const _SegmentedPillOption({
-    this.key,
-    required this.value,
-    required this.label,
-    this.icon,
-  });
-
-  final Key? key;
-  final T value;
-  final String label;
-  final IconData? icon;
-}
-
-class _SegmentedPill<T> extends StatelessWidget {
-  static const Duration _kTransitionDuration = Duration(milliseconds: 220);
-
-  const _SegmentedPill({
-    super.key,
-    required this.semanticLabel,
-    required this.first,
-    required this.second,
-    required this.selected,
-    required this.onChanged,
-    required this.colorScheme,
-    required this.textTheme,
-  });
-
-  final String semanticLabel;
-  final _SegmentedPillOption<T> first;
-  final _SegmentedPillOption<T> second;
-  final T selected;
-  final ValueChanged<T>? onChanged;
-  final ColorScheme colorScheme;
-  final TextTheme textTheme;
-
-  @override
-  Widget build(BuildContext context) {
-    final enabled = onChanged != null;
-    final disableAnimations = MediaQuery.disableAnimationsOf(context);
-    final duration = disableAnimations ? Duration.zero : _kTransitionDuration;
-    final trackColor = enabled
-        ? colorScheme.surfaceContainerHighest
-        : colorScheme.surfaceContainerHighest.withValues(alpha: 0.55);
-    final borderColor = enabled
-        ? colorScheme.outline
-        : colorScheme.outline.withValues(alpha: 0.55);
-    final thumbColor = enabled
-        ? colorScheme.primary
-        : colorScheme.onSurface.withValues(alpha: 0.12);
-    final alignment = selected == first.value
-        ? AlignmentDirectional.centerStart
-        : AlignmentDirectional.centerEnd;
-
-    return Semantics(
-      container: true,
-      label: semanticLabel,
-      child: Container(
-        padding: const EdgeInsets.all(4),
-        decoration: BoxDecoration(
-          color: trackColor,
-          borderRadius: BorderRadius.circular(999),
-          border: Border.all(color: borderColor),
-        ),
-        child: Stack(
-          children: [
-            Positioned.fill(
-              child: AnimatedAlign(
-                alignment: alignment,
-                duration: duration,
-                curve: Curves.easeOutCubic,
-                child: FractionallySizedBox(
-                  widthFactor: 0.5,
-                  heightFactor: 1,
-                  child: AnimatedContainer(
-                    duration: duration,
-                    curve: Curves.easeOutCubic,
-                    decoration: BoxDecoration(
-                      color: thumbColor,
-                      borderRadius: BorderRadius.circular(999),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Row(
-              children: [
-                Expanded(
-                  child: _buildHalf(
-                    first,
-                    enabled: enabled,
-                    duration: duration,
-                  ),
-                ),
-                Expanded(
-                  child: _buildHalf(
-                    second,
-                    enabled: enabled,
-                    duration: duration,
-                  ),
-                ),
-              ],
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildHalf(
-    _SegmentedPillOption<T> option, {
-    required bool enabled,
-    required Duration duration,
-  }) {
-    final isSelected = selected == option.value;
-    final foregroundColor = enabled
-        ? (isSelected ? colorScheme.onPrimary : colorScheme.onSurfaceVariant)
-        : (isSelected
-              ? colorScheme.onSurface.withValues(alpha: 0.38)
-              : colorScheme.onSurfaceVariant.withValues(alpha: 0.48));
-
-    return Semantics(
-      button: true,
-      selected: isSelected,
-      enabled: enabled,
-      inMutuallyExclusiveGroup: true,
-      child: Material(
-        type: MaterialType.transparency,
-        child: InkWell(
-          key: option.key,
-          onTap: enabled
-              ? () {
-                  if (!isSelected) {
-                    onChanged!(option.value);
-                  }
-                }
-              : null,
-          borderRadius: BorderRadius.circular(999),
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-              child: Center(
-                child: TweenAnimationBuilder<Color?>(
-                  tween: ColorTween(end: foregroundColor),
-                  duration: duration,
-                  curve: Curves.easeOutCubic,
-                  builder: (context, animatedColor, _) {
-                    final effectiveColor = animatedColor ?? foregroundColor;
-                    return Row(
-                      mainAxisSize: MainAxisSize.min,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        if (option.icon != null) ...[
-                          Icon(option.icon, size: 18, color: effectiveColor),
-                          const SizedBox(width: 8),
-                        ],
-                        Flexible(
-                          child: Text(
-                            option.label,
-                            maxLines: 2,
-                            softWrap: true,
-                            textAlign: TextAlign.center,
-                            overflow: TextOverflow.ellipsis,
-                            style: textTheme.labelLarge?.copyWith(
-                              color: effectiveColor,
-                              fontWeight: isSelected
-                                  ? FontWeight.w700
-                                  : FontWeight.w600,
-                            ),
-                          ),
-                        ),
-                      ],
-                    );
-                  },
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
   }
 }
 

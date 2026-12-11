@@ -856,3 +856,111 @@ func TestTunnelDualStackAndErrorClassification(t *testing.T) {
 		t.Fatal("parseTCPPacket accepted non-first IPv6 fragment")
 	}
 }
+
+type partialEOFConn struct {
+	net.Conn
+	payload []byte
+	read    bool
+}
+
+func (c *partialEOFConn) Read(p []byte) (int, error) {
+	if c.read {
+		return 0, io.EOF
+	}
+	c.read = true
+	n := copy(p, c.payload)
+	return n, io.EOF
+}
+
+func (c *partialEOFConn) SetReadDeadline(time.Time) error { return nil }
+
+func TestTcpReadPreservesDataReturnedWithEOF(t *testing.T) {
+	tf_gvisor_stop()
+	t.Cleanup(tf_gvisor_stop)
+	left, right := net.Pipe()
+	defer right.Close()
+	state.mu.Lock()
+	state.sessions = map[int]*tcpSession{1: {conn: &partialEOFConn{Conn: left, payload: []byte("final-bytes")}}}
+	state.mu.Unlock()
+
+	var buf [64]byte
+	n := tf_gvisor_tcp_read(1, unsafe.Pointer(&buf[0]), 64, 100)
+	if n != 11 || string(buf[:n]) != "final-bytes" {
+		t.Fatalf("expected 11 bytes with EOF, got n=%d data=%q", n, buf[:max(0, int(n))])
+	}
+	if eof := tf_gvisor_tcp_read(1, unsafe.Pointer(&buf[0]), 64, 100); eof != 0 {
+		t.Fatalf("expected 0 on subsequent EOF, got %d", eof)
+	}
+}
+
+func TestStopAndConcurrentOpenDoNotDeadlock(t *testing.T) {
+	tf_gvisor_stop()
+	t.Cleanup(tf_gvisor_stop)
+	local := [4]byte{192, 0, 2, 1}
+	remote := [4]byte{192, 0, 2, 2}
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
+		t.Fatalf("start: %d", got)
+	}
+	openDone := make(chan int, 1)
+	go func() {
+		rc := tf_gvisor_tcp_open_cancelable(1, 4, unsafe.Pointer(&remote[0]), 443, 5000)
+		if rc > 0 {
+			tf_gvisor_tcp_close(rc)
+		}
+		openDone <- int(rc)
+	}()
+	// Wait until the open has registered before stopping the stack concurrently.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if state.pendingOpenCount.Load() > 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	stopDone := make(chan struct{})
+	go func() {
+		tf_gvisor_stop()
+		close(stopDone)
+	}()
+	select {
+	case <-stopDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("tf_gvisor_stop deadlocked with concurrent open")
+	}
+	select {
+	case <-openDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("concurrent open did not finish after stop")
+	}
+}
+
+func TestStaleOpenFailureDoesNotCorruptNewGeneration(t *testing.T) {
+	tf_gvisor_stop()
+	t.Cleanup(tf_gvisor_stop)
+	local := [4]byte{192, 0, 2, 1}
+	remote := [4]byte{192, 0, 2, 2}
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
+		t.Fatalf("start gen1: %d", got)
+	}
+	state.mu.Lock()
+	gen1Stack := state.stack
+	state.mu.Unlock()
+
+	if got := tf_gvisor_start(unsafe.Pointer(&local[0]), 1, nil, 0, 0, 1500); got != 0 {
+		t.Fatalf("start gen2: %d", got)
+	}
+	state.mu.Lock()
+	beginOpenLocked(1, 4, remote[:], 443)
+	state.pendingOpenCancels[1] = func() {}
+	state.mu.Unlock()
+
+	_ = recordDialFailureForStack(gen1Stack, 1, context.Canceled, context.Canceled)
+
+	state.mu.Lock()
+	_, hasPending := state.pendingOpens[1]
+	_, hasCancel := state.pendingOpenCancels[1]
+	state.mu.Unlock()
+	if !hasPending || !hasCancel {
+		t.Fatalf("stale generation failure cleared new stack tracking: pending=%v cancel=%v", hasPending, hasCancel)
+	}
+}

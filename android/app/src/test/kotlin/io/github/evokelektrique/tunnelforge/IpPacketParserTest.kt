@@ -182,7 +182,21 @@ class IpPacketParserTest {
         assertEquals("2001:db8::1", "2001:0DB8:0000:0000::0001".toIpv6LiteralOrNull())
         assertEquals("2001:db8::1", "[2001:0db8::1]".toIpv6LiteralOrNull())
         assertEquals("2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1".toIpv6LiteralOrNull())
+        assertEquals("::ffff:101:101", "::ffff:1.1.1.1".toIpv6LiteralOrNull())
         assertNull("fe80::1%wlan0".toIpv6LiteralOrNull())
         assertNull("[fe80::1%eth0]".toIpv6LiteralOrNull())
+        assertNull("example.com:53".toIpv6BytesOrNull())
+        assertNull(":::1".toIpv6BytesOrNull())
+        assertNull("1:2:3:4::5:6:7:8".toIpv6BytesOrNull())
+    }
+
+    @Test
+    fun rejectsSignedAndLeadingZeroIpv4Literals() {
+        assertEquals("1.0.0.1", "1.0.0.1".toIpv4LiteralOrNull())
+        assertNull("+1.1.1.1".toIpv4LiteralOrNull())
+        assertNull("-0.1.1.1".toIpv4LiteralOrNull())
+        assertNull("01.1.1.1".toIpv4LiteralOrNull())
+        assertNull("0001.1.1.1".toIpv4LiteralOrNull())
+        assertEquals("127.0.0.1", "::ffff:127.0.0.1".toIpAddressOrNull()?.hostAddress)
     }
 }

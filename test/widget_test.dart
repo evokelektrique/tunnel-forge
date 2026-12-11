@@ -6,7 +6,8 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:tunnel_forge/core/logging/diagnostics_bridge.dart';
-import 'package:tunnel_forge/features/onboarding/domain/onboarding_repository.dart';
+import 'package:tunnel_forge/core/platform/app_info_contract.dart';
+import 'package:tunnel_forge/core/storage/app_settings_store.dart';
 import 'package:tunnel_forge/features/profiles/data/profile_store.dart';
 import 'package:tunnel_forge/features/tunnel/data/vpn_contract.dart';
 import 'package:tunnel_forge/main.dart' as app;
@@ -15,16 +16,6 @@ import 'package:tunnel_forge/main.dart' show TunnelForgeApp;
 import 'support/fake_diagnostics_bridge.dart';
 import 'support/host_to_dart_channel.dart';
 import 'support/vpn_channel_mock.dart';
-
-class _AcceptedOnboardingRepository implements OnboardingRepository {
-  const _AcceptedOnboardingRepository();
-
-  @override
-  Future<int?> loadAcknowledgedVersion() async => kCurrentL2tpDisclosureVersion;
-
-  @override
-  Future<void> saveAcknowledgedVersion(int version) async {}
-}
 
 MemorySecretStore _seededSecrets(String profileId) {
   return MemorySecretStore({
@@ -53,9 +44,28 @@ void main() {
 
   setUp(() {
     DiagnosticsBridge.instance = FakeDiagnosticsBridge();
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(AppInfoContract.channel),
+          (call) async {
+            switch (call.method) {
+              case AppInfoContract.getBatteryOptimizationStatus:
+                return <String, Object?>{'state': 'unsupported'};
+              case AppInfoContract.isRootDetected:
+                return false;
+              default:
+                return null;
+            }
+          },
+        );
   });
 
   tearDown(() {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(
+          const MethodChannel(AppInfoContract.channel),
+          null,
+        );
     DiagnosticsBridge.instance = MethodChannelDiagnosticsBridge();
   });
 
@@ -76,7 +86,9 @@ void main() {
   testWidgets('cold start with empty prefs shows no saved profile state', (
     WidgetTester tester,
   ) async {
-    SharedPreferences.setMockInitialValues({});
+    SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
+    });
     final methods = <String>[];
     installVpnChannelMock(methods);
     addTearDown(uninstallVpnChannelMock);
@@ -87,7 +99,7 @@ void main() {
 
     await tester.pumpWidget(
       TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        skipOnboardingDisclosure: true,
         profileStore: ProfileStore(secretsOverride: MemorySecretStore()),
       ),
     );
@@ -124,6 +136,7 @@ void main() {
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
       ProfileStore.prefsKeyProfilesJson: jsonEncode([
         {
           'id': 'widget_test_p1',
@@ -149,7 +162,7 @@ void main() {
 
     await tester.pumpWidget(
       TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        skipOnboardingDisclosure: true,
         profileStore: ProfileStore(
           secretsOverride: _seededSecrets('widget_test_p1'),
         ),
@@ -186,6 +199,7 @@ void main() {
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
       ProfileStore.prefsKeyProfilesJson: jsonEncode([
         {
           'id': 'widget_test_cancel_connect',
@@ -211,7 +225,7 @@ void main() {
 
     await tester.pumpWidget(
       TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        skipOnboardingDisclosure: true,
         profileStore: ProfileStore(
           secretsOverride: _seededSecrets('widget_test_cancel_connect'),
         ),
@@ -251,6 +265,7 @@ void main() {
     WidgetTester tester,
   ) async {
     SharedPreferences.setMockInitialValues({
+      kL2tpDisclosureAcknowledgedVersionPrefsKey: kCurrentL2tpDisclosureVersion,
       ProfileStore.prefsKeyProfilesJson: jsonEncode([
         {
           'id': 'widget_test_missing_secrets',
@@ -276,7 +291,7 @@ void main() {
 
     await tester.pumpWidget(
       TunnelForgeApp(
-        onboardingRepository: const _AcceptedOnboardingRepository(),
+        skipOnboardingDisclosure: true,
         profileStore: ProfileStore(secretsOverride: MemorySecretStore()),
       ),
     );
@@ -303,7 +318,10 @@ void main() {
   testWidgets(
     'share debug logs uses DiagnosticsBridge and prompts on tombstone',
     (WidgetTester tester) async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({
+        kL2tpDisclosureAcknowledgedVersionPrefsKey:
+            kCurrentL2tpDisclosureVersion,
+      });
       final previousBridge = DiagnosticsBridge.instance;
       final fakeBridge = FakeDiagnosticsBridge()
         ..tombstoneAvailable = true
@@ -332,7 +350,7 @@ void main() {
 
       await tester.pumpWidget(
         TunnelForgeApp(
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          skipOnboardingDisclosure: true,
           profileStore: ProfileStore(secretsOverride: MemorySecretStore()),
         ),
       );
@@ -375,7 +393,10 @@ void main() {
   testWidgets(
     'back from Logs and Settings returns to Home and protocol notice opens as dismissible dialog',
     (WidgetTester tester) async {
-      SharedPreferences.setMockInitialValues({});
+      SharedPreferences.setMockInitialValues({
+        kL2tpDisclosureAcknowledgedVersionPrefsKey:
+            kCurrentL2tpDisclosureVersion,
+      });
       installVpnChannelMock(<String>[]);
       addTearDown(uninstallVpnChannelMock);
       addTearDown(() async {
@@ -385,7 +406,7 @@ void main() {
 
       await tester.pumpWidget(
         TunnelForgeApp(
-          onboardingRepository: const _AcceptedOnboardingRepository(),
+          skipOnboardingDisclosure: true,
           profileStore: ProfileStore(secretsOverride: MemorySecretStore()),
         ),
       );

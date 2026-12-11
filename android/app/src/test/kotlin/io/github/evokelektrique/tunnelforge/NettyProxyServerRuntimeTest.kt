@@ -376,7 +376,7 @@ class NettyProxyServerRuntimeTest {
                 transport =
                     object : ProxyTransport {
                         override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                            object : ProxyTransportSession {
+                            object : StubProxyTransportSession() {
                                 override val descriptor = ProxySessionDescriptor(1, request, System.currentTimeMillis())
 
                                 override fun awaitConnected(timeoutMs: Long) {
@@ -422,7 +422,7 @@ class NettyProxyServerRuntimeTest {
                 transport =
                     object : ProxyTransport {
                         override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                            object : ProxyTransportSession {
+                            object : StubProxyTransportSession() {
                                 override val descriptor = ProxySessionDescriptor(77, request, System.currentTimeMillis())
 
                                 override fun awaitConnected(timeoutMs: Long) {
@@ -464,7 +464,7 @@ class NettyProxyServerRuntimeTest {
                 transport =
                     object : ProxyTransport {
                         override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
-                            object : ProxyTransportSession {
+                            object : StubProxyTransportSession() {
                                 override val descriptor = ProxySessionDescriptor(21, request, System.currentTimeMillis())
 
                                 override fun awaitConnected(timeoutMs: Long) {
@@ -992,4 +992,10 @@ class NettyProxyServerRuntimeTest {
             }
         }
     }
+}
+
+internal abstract class StubProxyTransportSession : ProxyTransportSession {
+    override fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray? = null
+
+    override fun writeClientBytes(bytes: ByteArray, timeoutMs: Int): Int = bytes.size
 }

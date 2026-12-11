@@ -168,6 +168,21 @@ class AppLogTest {
         assertTrue(rendered.contains("loopBracket=[::1]:8080"))
     }
 
+    @Test
+    fun redactsQuotedJsonKeys() {
+        val rendered =
+            AppLog.renderForwardedMessage(
+                """{"password":"secret","server":"corp.example.com","uri":"https://a.example/x"}""",
+                null,
+            )
+
+        assertFalse(rendered.contains("secret"))
+        assertFalse(rendered.contains("corp.example.com"))
+        assertFalse(rendered.contains("a.example"))
+        assertTrue(rendered.contains("\"password\":\"[REDACTED]\""))
+        assertTrue(rendered.contains("\"server\":\"[REDACTED_HOST]\""))
+    }
+
     private fun captureThrowable(): Throwable {
         return try {
             throw IllegalStateException("boom")
