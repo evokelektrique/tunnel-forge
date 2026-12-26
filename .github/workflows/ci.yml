@@ -10,17 +10,12 @@ on:
       - main
       - release/**
   workflow_dispatch:
-    inputs:
-      pr_number:
-        description: Optional PR number to build a reviewer APK for
-        required: false
-        type: number
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -416,8 +411,6 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
-        with:
-          ref: ${{ inputs.pr_number != '' && format('refs/pull/{0}/merge', inputs.pr_number) || github.ref }}
 
       - name: Set up Java
         uses: actions/setup-java@v6
@@ -556,7 +549,7 @@ jobs:
             ccache-android-arm64-${{ env.ANDROID_NDK }}-
 
       - name: Configure Android release signing
-        if: github.event_name != 'pull_request' && inputs.pr_number == ''
+        if: github.event_name != 'pull_request'
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
@@ -579,7 +572,7 @@ jobs:
           chmod 600 "${TUNNEL_FORGE_ANDROID_KEYSTORE_PATH}"
 
       - name: Generate ephemeral PR signing keystore
-        if: github.event_name == 'pull_request' || inputs.pr_number != ''
+        if: github.event_name == 'pull_request'
         run: |
           keytool -genkeypair -v \
             -keystore "${{ runner.temp }}/ephemeral-pr.jks" \
@@ -593,7 +586,7 @@ jobs:
 
       - name: Build arm64-v8a release APK
         env:
-          IS_PR: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
+          IS_PR: ${{ github.event_name == 'pull_request' }}
           TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
           TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
@@ -687,7 +680,7 @@ jobs:
           fi
 
       - name: Upload release APK
-        if: github.event_name != 'pull_request' && inputs.pr_number == ''
+        if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@v7
         with:
           name: tunnel-forge-release-apk
@@ -695,10 +688,10 @@ jobs:
           if-no-files-found: error
 
       - name: Upload reviewer release APK
-        if: github.event_name == 'pull_request' || inputs.pr_number != ''
+        if: github.event_name == 'pull_request'
         uses: actions/upload-artifact@v7
         with:
-          name: tunnel-forge-pr-${{ inputs.pr_number || github.event.pull_request.number }}-release-apk
+          name: tunnel-forge-pr-${{ github.event.pull_request.number }}-release-apk
           path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           retention-days: 14
           if-no-files-found: error
