@@ -1,4 +1,5 @@
 import 'package:bloc_test/bloc_test.dart';
+import 'package:fake_async/fake_async.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tunnel_forge/core/storage/app_settings_store.dart';
@@ -66,86 +67,101 @@ void main() {
 
     test(
       'continue moves through intro to acknowledgement and arms countdown',
-      () async {
-        final bloc = OnboardingBloc(makeStore(), skipDisclosureSteps: false);
-        addTearDown(bloc.close);
+      () {
+        fakeAsync((async) {
+          final bloc = OnboardingBloc(makeStore(), skipDisclosureSteps: false);
 
-        bloc.add(const OnboardingStarted());
-        await Future<void>.delayed(Duration.zero);
-        bloc.add(const OnboardingContinuePressed());
-        await Future<void>.delayed(Duration.zero);
-        expect(bloc.state.step, OnboardingStep.intro);
+          bloc.add(const OnboardingStarted());
+          async.flushMicrotasks();
+          bloc.add(const OnboardingContinuePressed());
+          async.flushMicrotasks();
+          expect(bloc.state.step, OnboardingStep.intro);
 
-        bloc.add(const OnboardingContinuePressed());
-        await Future<void>.delayed(const Duration(milliseconds: 1100));
-        await Future<void>.delayed(Duration.zero);
+          bloc.add(const OnboardingContinuePressed());
+          async.elapse(const Duration(milliseconds: 1100));
+          async.flushMicrotasks();
 
-        expect(bloc.state.status, OnboardingFlowStatus.presenting);
-        expect(bloc.state.step, OnboardingStep.acknowledgement);
-        expect(bloc.state.secondsRemaining, 9);
+          expect(bloc.state.status, OnboardingFlowStatus.presenting);
+          expect(bloc.state.step, OnboardingStep.acknowledgement);
+          expect(bloc.state.secondsRemaining, 9);
+
+          bloc.close();
+          async.flushMicrotasks();
+        });
       },
     );
 
-    test('agree requires both checkbox and completed timer', () async {
-      final store = makeStore();
-      final bloc = OnboardingBloc(store, skipDisclosureSteps: false);
-      addTearDown(bloc.close);
+    test('agree requires both checkbox and completed timer', () {
+      fakeAsync((async) {
+        final store = makeStore();
+        final bloc = OnboardingBloc(store, skipDisclosureSteps: false);
 
-      bloc.add(const OnboardingStarted());
-      await Future<void>.delayed(Duration.zero);
+        bloc.add(const OnboardingStarted());
+        async.flushMicrotasks();
 
-      bloc.add(const OnboardingCheckboxChanged(true));
-      await Future<void>.delayed(Duration.zero);
-      expect(bloc.state.checkboxChecked, isFalse);
+        bloc.add(const OnboardingCheckboxChanged(true));
+        async.flushMicrotasks();
+        expect(bloc.state.checkboxChecked, isFalse);
 
-      bloc.add(const OnboardingContinuePressed());
-      await Future<void>.delayed(Duration.zero);
-      bloc.add(const OnboardingContinuePressed());
-      await Future<void>.delayed(Duration.zero);
+        bloc.add(const OnboardingContinuePressed());
+        async.flushMicrotasks();
+        bloc.add(const OnboardingContinuePressed());
+        async.flushMicrotasks();
 
-      expect(bloc.state.canAgree, isFalse);
+        expect(bloc.state.canAgree, isFalse);
 
-      bloc.add(const OnboardingCheckboxChanged(true));
-      await Future<void>.delayed(Duration.zero);
-      expect(bloc.state.canAgree, isFalse);
+        bloc.add(const OnboardingCheckboxChanged(true));
+        async.flushMicrotasks();
+        expect(bloc.state.canAgree, isFalse);
 
-      await Future<void>.delayed(
-        const Duration(
-          seconds: kOnboardingAgreeCountdownSeconds,
-          milliseconds: 100,
-        ),
-      );
-      await Future<void>.delayed(Duration.zero);
-      expect(bloc.state.timerComplete, isTrue);
-      expect(bloc.state.canAgree, isTrue);
+        async.elapse(
+          const Duration(
+            seconds: kOnboardingAgreeCountdownSeconds,
+            milliseconds: 100,
+          ),
+        );
+        async.flushMicrotasks();
+        expect(bloc.state.timerComplete, isTrue);
+        expect(bloc.state.canAgree, isTrue);
 
-      bloc.add(const OnboardingCheckboxChanged(false));
-      await Future<void>.delayed(Duration.zero);
-      expect(bloc.state.canAgree, isFalse);
+        bloc.add(const OnboardingCheckboxChanged(false));
+        async.flushMicrotasks();
+        expect(bloc.state.canAgree, isFalse);
+
+        bloc.close();
+        async.flushMicrotasks();
+      });
     });
 
     test(
       'agree saves the acknowledgement version and accepts the flow',
       () async {
         final store = makeStore();
-        final bloc = OnboardingBloc(store, skipDisclosureSteps: false);
+        late final OnboardingBloc bloc;
+
+        fakeAsync((async) {
+          bloc = OnboardingBloc(store, skipDisclosureSteps: false);
+          bloc.add(const OnboardingStarted());
+          async.flushMicrotasks();
+          bloc.add(const OnboardingContinuePressed());
+          async.flushMicrotasks();
+          bloc.add(const OnboardingContinuePressed());
+          async.flushMicrotasks();
+          async.elapse(
+            const Duration(
+              seconds: kOnboardingAgreeCountdownSeconds,
+              milliseconds: 100,
+            ),
+          );
+          async.flushMicrotasks();
+          bloc.add(const OnboardingCheckboxChanged(true));
+          async.flushMicrotasks();
+          bloc.add(const OnboardingAgreePressed());
+          async.flushMicrotasks();
+        });
         addTearDown(bloc.close);
 
-        bloc.add(const OnboardingStarted());
-        await Future<void>.delayed(Duration.zero);
-        bloc.add(const OnboardingContinuePressed());
-        await Future<void>.delayed(Duration.zero);
-        bloc.add(const OnboardingContinuePressed());
-        await Future<void>.delayed(
-          const Duration(
-            seconds: kOnboardingAgreeCountdownSeconds,
-            milliseconds: 100,
-          ),
-        );
-        await Future<void>.delayed(Duration.zero);
-        bloc.add(const OnboardingCheckboxChanged(true));
-        await Future<void>.delayed(Duration.zero);
-        bloc.add(const OnboardingAgreePressed());
+        // Stream.periodic().take(n).cancel() completes on the outer event loop.
         await Future<void>.delayed(Duration.zero);
 
         expect(
