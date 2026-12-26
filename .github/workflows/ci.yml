@@ -86,8 +86,6 @@ jobs:
     if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     steps:
       - name: Checkout
@@ -125,25 +123,12 @@ jobs:
           path: coverage/lcov.info
           if-no-files-found: error
 
-      - name: Upload coverage to Codecov
-        if: github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: coverage/lcov.info
-          flags: dart
-          disable_search: true
-          fail_ci_if_error: true
-          token: ${{ secrets.CODECOV_TOKEN }}
-          verbose: true
-
   android-go-tests:
     name: Android Go native tests
     needs: [changes]
     if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     steps:
       - name: Checkout
@@ -183,23 +168,12 @@ jobs:
           path: android/gvisor/gvisor.cover
           if-no-files-found: error
 
-      - name: Upload Go coverage to Codecov
-        if: github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: android/gvisor/gvisor.cover
-          flags: go
-          disable_search: true
-          fail_ci_if_error: true
-
   native-c-tests:
     name: Native C tests
     needs: [changes]
     if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.native_c == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     steps:
       - name: Checkout
@@ -276,23 +250,12 @@ jobs:
           path: build/native-coverage.info
           if-no-files-found: error
 
-      - name: Upload native C coverage to Codecov
-        if: github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: build/native-coverage.info
-          flags: native-c
-          disable_search: true
-          fail_ci_if_error: true
-
   android-unit-tests:
     name: android-unit-tests
     needs: [changes]
     if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.android_kotlin == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    env:
-      CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
     steps:
       - name: Checkout
@@ -372,23 +335,6 @@ jobs:
           name: android-coverage
           path: build/app/reports/coverage/
           if-no-files-found: ignore
-
-      - name: Upload Kotlin coverage to Codecov
-        if: github.event_name != 'pull_request' && env.CODECOV_TOKEN != ''
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          files: build/app/reports/coverage/test/debug/report.xml
-          flags: kotlin
-          disable_search: true
-          fail_ci_if_error: true
-
-      - name: Upload Android test results to Codecov
-        if: ${{ !cancelled() && github.event_name != 'pull_request' && env.CODECOV_TOKEN != '' }}
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          directory: build/app/test-results/testDebugUnitTest
-          report_type: test_results
 
       - name: Upload Android unit test reports
         if: failure()
