@@ -1,0 +1,8 @@
+TunnelForge 2.0.1
+
+Fixes
+
+- Fixed local proxy startup failing with "no available HTTP/SOCKS5 ports" on devices without IPv6 loopback (::1). Listeners now skip ::1 and bind to IPv4 loopback (127.0.0.1) instead. Thanks to @Sajad-meow. (272434d, issue #41, PR #42)
+- Used the same IPv6 loopback check for Settings port checks and proxy startup, and kept the selected bind addresses through listener startup. (4153411, issue #41)
+- Logged a warning when IPv6 loopback is unavailable and the proxy falls back to IPv4 loopback only. (4153411, issue #41)
+- Included the last socket bind error when all HTTP/SOCKS5 port attempts fail, making proxy startup failures easier to diagnose. (4153411, issue #41)
