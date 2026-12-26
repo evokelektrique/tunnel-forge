@@ -311,8 +311,8 @@ class TunnelSessionSupervisorTest {
             assertTrue(supervisor.isConnected())
             assertFalse(host.finalizedStopFlags.contains("a-1" to true))
 
-            releaseSecond.countDown()
             assertTrue(supervisor.handleAppStop("a-2"))
+            releaseSecond.countDown()
             executor.shutdown()
             assertTrue(executor.awaitTermination(2, TimeUnit.SECONDS))
         } finally {
