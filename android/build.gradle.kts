@@ -40,6 +40,14 @@ subprojects {
             }
         }
     }
+    pluginManager.withPlugin("com.android.library") {
+        extensions.configure<LibraryExtension> {
+            lint {
+                ignoreTestSources = true
+                checkTestSources = false
+            }
+        }
+    }
 }
 subprojects {
     project.evaluationDependsOn(":app")

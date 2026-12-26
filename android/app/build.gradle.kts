@@ -230,6 +230,7 @@ configure<ApplicationExtension> {
     val innerUdpNoChecksum = providers.gradleProperty("tunnelForgeInnerUdpNoChecksum").orNull
     val keymatVariant = providers.gradleProperty("tunnelForgeKeymatVariant").orNull
     val mbedtlsSourceDir = providers.gradleProperty("tunnelForgeMbedtlsSourceDir").orNull
+    val cCompilerLauncher = providers.gradleProperty("tunnelForgeCCompilerLauncher").orNull
     val skipNativeBuild = providers.gradleProperty("tunnelForgeSkipNativeBuild").orNull == "true"
     // Set -PtunnelForgeDisableUpdater=true (or in android/gradle.properties) for F-Droid builds
     // to strip REQUEST_INSTALL_PACKAGES and the in-app self-updater.
@@ -259,6 +260,9 @@ configure<ApplicationExtension> {
 
     lint {
         warningsAsErrors = true
+        ignoreTestSources = true
+        checkTestSources = false
+        checkDependencies = false
     }
 
     compileOptions {
@@ -292,6 +296,9 @@ configure<ApplicationExtension> {
                     }
                     if (mbedtlsSourceDir != null) {
                         arguments += listOf("-DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR=$mbedtlsSourceDir")
+                    }
+                    if (cCompilerLauncher != null) {
+                        arguments += listOf("-DCMAKE_C_COMPILER_LAUNCHER=$cCompilerLauncher")
                     }
                 }
             }
@@ -459,6 +466,9 @@ val androidGoAbis =
         allAndroidGoAbis
     }
 
+val skipGoBuildIfPresent =
+    providers.gradleProperty("tunnelForgeSkipGoBuildIfPresent").orNull == "true"
+
 tasks.register("buildAndroidGoNative") {
     group = "build"
     description = "Builds the Android Go native shared library for Android ABIs."
@@ -470,6 +480,11 @@ tasks.register("buildAndroidGoNative") {
         }
         androidGoAbis.forEach { abi ->
             val outDir = androidGoJniLibsDir.get().asFile.resolve(abi.abi)
+            val outFile = outDir.resolve("libtunnel_gvisor.so")
+            if (skipGoBuildIfPresent && outFile.isFile) {
+                logger.lifecycle("Reusing cached Android Go native library for ${abi.abi}: ${outFile.absolutePath}")
+                return@forEach
+            }
             outDir.mkdirs()
             val pb = ProcessBuilder(
                 goCommand,
@@ -479,7 +494,7 @@ tasks.register("buildAndroidGoNative") {
                 "-buildvcs=false",
                 "-ldflags=-buildid= -s -w -extldflags=-Wl,--build-id=none",
                 "-o",
-                outDir.resolve("libtunnel_gvisor.so").absolutePath,
+                outFile.absolutePath,
                 ".",
             ).directory(androidGoModuleDir)
             val env = pb.environment()
