@@ -12,7 +12,7 @@ on:
         type: string
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.event.inputs.release_tag || github.ref }}
@@ -39,11 +39,13 @@ defaults:
     shell: bash
 
 jobs:
-  publish-release:
-    name: Publish release
+  validate-tag:
+    name: Validate release tag
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
     steps:
       - name: Checkout release source
         uses: actions/checkout@v7
@@ -80,6 +82,35 @@ jobs:
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
           echo "version=${app_version}" >> "${GITHUB_OUTPUT}"
 
+  build-apk:
+    name: Build ${{ matrix.abi }} APK
+    needs: [validate-tag]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - abi: arm64-v8a
+            target_args: --split-per-abi --target-platform android-arm64
+            output_apk: app-arm64-v8a-release.apk
+          - abi: armeabi-v7a
+            target_args: --split-per-abi --target-platform android-arm
+            output_apk: app-armeabi-v7a-release.apk
+          - abi: x86_64
+            target_args: --split-per-abi --target-platform android-x64
+            output_apk: app-x86_64-release.apk
+          - abi: universal
+            target_args: ""
+            output_apk: app-release.apk
+
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.validate-tag.outputs.tag }}
+
       - name: Set up Java
         uses: actions/setup-java@v6
         with:
@@ -92,16 +123,29 @@ jobs:
           sudo apt-get install -y golang-go rsync unzip zip
           go version
 
+      - name: Prepare reproducible directories
+        run: |
+          sudo mkdir -p "$(dirname "${REPRO_FLUTTER_DIR}")" "${REPRO_ANDROID_SDK}"
+          sudo chown -R "$USER:$USER" /home/vagrant "${REPRO_ANDROID_SDK}"
+
+      - name: Restore Flutter git cache
+        id: cache-flutter
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.REPRO_FLUTTER_DIR }}
+          key: release-flutter-git-${{ env.FLUTTER_GIT_REVISION }}
+
       - name: Set up Flutter in reproducible path
         run: |
-          sudo mkdir -p "$(dirname "${REPRO_FLUTTER_DIR}")"
-          sudo chown -R "$USER:$USER" /home/vagrant
-
-          rm -rf "${REPRO_FLUTTER_DIR}"
-
-          # Full clone, not shallow. Shallow Flutter clones can report 0.0.0-unknown.
-          git clone https://github.com/flutter/flutter.git "${REPRO_FLUTTER_DIR}"
-          git -C "${REPRO_FLUTTER_DIR}" checkout -f "${FLUTTER_GIT_REVISION}"
+          if [[ "${{ steps.cache-flutter.outputs.cache-hit }}" == "true" ]]; then
+            git -C "${REPRO_FLUTTER_DIR}" checkout -f "${FLUTTER_GIT_REVISION}"
+            git -C "${REPRO_FLUTTER_DIR}" clean -fdx
+          else
+            rm -rf "${REPRO_FLUTTER_DIR}"
+            # Full clone, not shallow. Shallow Flutter clones can report 0.0.0-unknown.
+            git clone https://github.com/flutter/flutter.git "${REPRO_FLUTTER_DIR}"
+            git -C "${REPRO_FLUTTER_DIR}" checkout -f "${FLUTTER_GIT_REVISION}"
+          fi
 
           echo "${REPRO_FLUTTER_DIR}/bin" >> "${GITHUB_PATH}"
           echo "FLUTTER_ROOT=${REPRO_FLUTTER_DIR}" >> "${GITHUB_ENV}"
@@ -115,23 +159,39 @@ jobs:
             exit 1
           fi
 
+      - name: Save Flutter git cache
+        if: steps.cache-flutter.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.REPRO_FLUTTER_DIR }}
+          key: release-flutter-git-${{ env.FLUTTER_GIT_REVISION }}
+
+      - name: Restore Android SDK cache
+        id: cache-android-sdk
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.REPRO_ANDROID_SDK }}
+          key: release-android-sdk-${{ env.ANDROID_PLATFORM }}-${{ env.ANDROID_BUILD_TOOLS }}-${{ env.ANDROID_CMAKE }}-${{ env.ANDROID_NDK }}
+
       - name: Prepare Android SDK in reproducible path
         run: |
-          default_android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
+          if [[ "${{ steps.cache-android-sdk.outputs.cache-hit }}" != "true" ]]; then
+            default_android_sdk="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
 
-          if [[ ! -d "${default_android_sdk}" ]]; then
-            echo "Default Android SDK not found: ${default_android_sdk}" >&2
-            exit 1
+            if [[ ! -d "${default_android_sdk}" ]]; then
+              echo "Default Android SDK not found: ${default_android_sdk}" >&2
+              exit 1
+            fi
+
+            sudo rm -rf "${REPRO_ANDROID_SDK}"
+            sudo mkdir -p "${REPRO_ANDROID_SDK}"
+            sudo chown -R "$USER:$USER" "${REPRO_ANDROID_SDK}"
+
+            mkdir -p "${REPRO_ANDROID_SDK}/cmdline-tools"
+            rsync -a --delete \
+              "${default_android_sdk}/cmdline-tools/" \
+              "${REPRO_ANDROID_SDK}/cmdline-tools/"
           fi
-
-          sudo rm -rf "${REPRO_ANDROID_SDK}"
-          sudo mkdir -p "${REPRO_ANDROID_SDK}"
-          sudo chown -R "$USER:$USER" "${REPRO_ANDROID_SDK}"
-
-          mkdir -p "${REPRO_ANDROID_SDK}/cmdline-tools"
-          rsync -a --delete \
-            "${default_android_sdk}/cmdline-tools/" \
-            "${REPRO_ANDROID_SDK}/cmdline-tools/"
 
           sdkmanager_bin=""
 
@@ -156,6 +216,7 @@ jobs:
           echo "Using sdkmanager: ${sdkmanager_bin}"
 
       - name: Install Android build toolchain
+        if: steps.cache-android-sdk.outputs.cache-hit != 'true'
         run: |
           run_sdkmanager() {
             set +o pipefail
@@ -173,6 +234,27 @@ jobs:
             "build-tools;${ANDROID_BUILD_TOOLS}" \
             "cmake;${ANDROID_CMAKE}" \
             "ndk;${ANDROID_NDK}"
+
+      - name: Save Android SDK cache
+        if: steps.cache-android-sdk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.REPRO_ANDROID_SDK }}
+          key: release-android-sdk-${{ env.ANDROID_PLATFORM }}-${{ env.ANDROID_BUILD_TOOLS }}-${{ env.ANDROID_CMAKE }}-${{ env.ANDROID_NDK }}
+
+      - name: Restore Gradle Maven dependency cache
+        id: cache-gradle-deps
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: release-gradle-deps-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
+
+      - name: Restore Go module download cache
+        id: cache-go-mod
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/go/pkg/mod
+          key: release-go-mod-${{ hashFiles('android/gvisor/go.sum') }}
 
       - name: Configure Android release signing
         env:
@@ -196,7 +278,7 @@ jobs:
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${TUNNEL_FORGE_ANDROID_KEYSTORE_PATH}"
           chmod 600 "${TUNNEL_FORGE_ANDROID_KEYSTORE_PATH}"
 
-      - name: Prepare arm64-v8a source workspace
+      - name: Prepare ${{ matrix.abi }} source workspace
         run: |
           rm -rf "${REPRO_SOURCE_DIR}"
           mkdir -p "${REPRO_SOURCE_DIR}"
@@ -213,173 +295,96 @@ jobs:
             echo "ndk.dir=${REPRO_ANDROID_SDK}/ndk/${ANDROID_NDK}"
           } > "${REPRO_SOURCE_DIR}/android/local.properties"
 
-      - name: Resolve arm64-v8a Flutter dependencies
+      - name: Restore Pub download cache
+        id: cache-pub
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.REPRO_SOURCE_DIR }}/.pub-cache
+          key: release-pub-cache-${{ env.FLUTTER_GIT_REVISION }}-${{ hashFiles('pubspec.lock') }}
+
+      - name: Resolve ${{ matrix.abi }} Flutter dependencies
         working-directory: ${{ env.REPRO_SOURCE_DIR }}
         run: |
           export PUB_CACHE="$(pwd)/.pub-cache"
           "${REPRO_FLUTTER_DIR}/bin/flutter" pub get --enforce-lockfile
 
-      - name: Resolve arm64-v8a Go dependencies
+      - name: Save Pub download cache
+        if: steps.cache-pub.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.REPRO_SOURCE_DIR }}/.pub-cache
+          key: release-pub-cache-${{ env.FLUTTER_GIT_REVISION }}-${{ hashFiles('pubspec.lock') }}
+
+      - name: Resolve ${{ matrix.abi }} Go dependencies
         working-directory: ${{ env.REPRO_SOURCE_DIR }}/android/gvisor
         run: |
           go mod download
           go version
           go env GOTOOLCHAIN GOVERSION GOOS GOARCH CGO_ENABLED
 
-      - name: Build arm64-v8a release APK
+      - name: Save Go module download cache
+        if: steps.cache-go-mod.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/go/pkg/mod
+          key: release-go-mod-${{ hashFiles('android/gvisor/go.sum') }}
+
+      - name: Build ${{ matrix.abi }} release APK
         working-directory: ${{ env.REPRO_SOURCE_DIR }}
         env:
           TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
           TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          GRADLE_OPTS: "-Dorg.gradle.caching=false"
         run: |
           export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release --split-per-abi --target-platform android-arm64
+          # shellcheck disable=SC2086
+          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release ${{ matrix.target_args }}
 
-      - name: Collect arm64-v8a release APK
+      - name: Save Gradle Maven dependency cache
+        if: steps.cache-gradle-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: release-gradle-deps-${{ hashFiles('android/**/*.gradle*', 'android/gradle/wrapper/gradle-wrapper.properties', 'pubspec.lock') }}
+
+      - name: Collect ${{ matrix.abi }} release APK
         run: |
           mkdir -p dist
-          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk" \
-            "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-arm64-v8a.apk"
+          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/${{ matrix.output_apk }}" \
+            "dist/tunnel-forge-${{ needs.validate-tag.outputs.tag }}-android-${{ matrix.abi }}.apk"
 
-      - name: Prepare armeabi-v7a source workspace
-        run: |
-          rm -rf "${REPRO_SOURCE_DIR}"
-          mkdir -p "${REPRO_SOURCE_DIR}"
+      - name: Upload ${{ matrix.abi }} release APK
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-apk-${{ matrix.abi }}
+          path: dist/tunnel-forge-${{ needs.validate-tag.outputs.tag }}-android-${{ matrix.abi }}.apk
+          retention-days: 1
+          if-no-files-found: error
 
-          rsync -a --delete \
-            --exclude build \
-            --exclude .dart_tool \
-            --exclude .gradle \
-            ./ "${REPRO_SOURCE_DIR}/"
+  publish-release:
+    name: Publish release
+    needs: [validate-tag, build-apk]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
 
-          {
-            echo "flutter.sdk=${REPRO_FLUTTER_DIR}"
-            echo "sdk.dir=${REPRO_ANDROID_SDK}"
-            echo "ndk.dir=${REPRO_ANDROID_SDK}/ndk/${ANDROID_NDK}"
-          } > "${REPRO_SOURCE_DIR}/android/local.properties"
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: ${{ needs.validate-tag.outputs.tag }}
 
-      - name: Resolve armeabi-v7a Flutter dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" pub get --enforce-lockfile
+      - name: Download built APKs
+        uses: actions/download-artifact@v7
+        with:
+          pattern: release-apk-*
+          merge-multiple: true
+          path: dist
 
-      - name: Resolve armeabi-v7a Go dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}/android/gvisor
-        run: |
-          go mod download
-          go version
-          go env GOTOOLCHAIN GOVERSION GOOS GOARCH CGO_ENABLED
-
-      - name: Build armeabi-v7a release APK
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        env:
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release --split-per-abi --target-platform android-arm
-
-      - name: Collect armeabi-v7a release APK
-        run: |
-          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk" \
-            "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-armeabi-v7a.apk"
-
-      - name: Prepare x86_64 source workspace
-        run: |
-          rm -rf "${REPRO_SOURCE_DIR}"
-          mkdir -p "${REPRO_SOURCE_DIR}"
-
-          rsync -a --delete \
-            --exclude build \
-            --exclude .dart_tool \
-            --exclude .gradle \
-            ./ "${REPRO_SOURCE_DIR}/"
-
-          {
-            echo "flutter.sdk=${REPRO_FLUTTER_DIR}"
-            echo "sdk.dir=${REPRO_ANDROID_SDK}"
-            echo "ndk.dir=${REPRO_ANDROID_SDK}/ndk/${ANDROID_NDK}"
-          } > "${REPRO_SOURCE_DIR}/android/local.properties"
-
-      - name: Resolve x86_64 Flutter dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" pub get --enforce-lockfile
-
-      - name: Resolve x86_64 Go dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}/android/gvisor
-        run: |
-          go mod download
-          go version
-          go env GOTOOLCHAIN GOVERSION GOOS GOARCH CGO_ENABLED
-
-      - name: Build x86_64 release APK
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        env:
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release --split-per-abi --target-platform android-x64
-
-      - name: Collect x86_64 release APK
-        run: |
-          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-x86_64-release.apk" \
-            "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-x86_64.apk"
-
-      - name: Prepare universal source workspace
-        run: |
-          rm -rf "${REPRO_SOURCE_DIR}"
-          mkdir -p "${REPRO_SOURCE_DIR}"
-
-          rsync -a --delete \
-            --exclude build \
-            --exclude .dart_tool \
-            --exclude .gradle \
-            ./ "${REPRO_SOURCE_DIR}/"
-
-          {
-            echo "flutter.sdk=${REPRO_FLUTTER_DIR}"
-            echo "sdk.dir=${REPRO_ANDROID_SDK}"
-            echo "ndk.dir=${REPRO_ANDROID_SDK}/ndk/${ANDROID_NDK}"
-          } > "${REPRO_SOURCE_DIR}/android/local.properties"
-
-      - name: Resolve universal Flutter dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" pub get --enforce-lockfile
-
-      - name: Resolve universal Go dependencies
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}/android/gvisor
-        run: |
-          go mod download
-          go version
-          go env GOTOOLCHAIN GOVERSION GOOS GOARCH CGO_ENABLED
-
-      - name: Build universal release APK
-        working-directory: ${{ env.REPRO_SOURCE_DIR }}
-        env:
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
-          TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          export PUB_CACHE="$(pwd)/.pub-cache"
-          "${REPRO_FLUTTER_DIR}/bin/flutter" build apk --release
-
-      - name: Collect universal release APK
-        run: |
-          cp "${REPRO_SOURCE_DIR}/build/app/outputs/flutter-apk/app-release.apk" \
-            "dist/tunnel-forge-${{ steps.tag.outputs.tag }}-android-universal.apk"
       - name: Generate checksums
         run: |
           cd dist
@@ -395,7 +400,7 @@ jobs:
       - name: Upload workflow artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: tunnel-forge-${{ steps.tag.outputs.tag }}-android-release
+          name: tunnel-forge-${{ needs.validate-tag.outputs.tag }}-android-release
           path: |
             dist/*.apk
             dist/*.sha256
@@ -406,26 +411,26 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${{ steps.tag.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
-            gh release upload "${{ steps.tag.outputs.tag }}" dist/* \
+          if gh release view "${{ needs.validate-tag.outputs.tag }}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            gh release upload "${{ needs.validate-tag.outputs.tag }}" dist/* \
               --repo "${{ github.repository }}" \
               --clobber
           else
-            notes_file=".github/release-notes/${{ steps.tag.outputs.tag }}.md"
+            notes_file=".github/release-notes/${{ needs.validate-tag.outputs.tag }}.md"
             if [[ -f "${notes_file}" ]]; then
               notes_args=(--notes-file "${notes_file}")
             else
               notes_args=(--generate-notes)
             fi
 
-            gh release create "${{ steps.tag.outputs.tag }}" dist/* \
+            gh release create "${{ needs.validate-tag.outputs.tag }}" dist/* \
               --repo "${{ github.repository }}" \
               --verify-tag \
               --draft \
               "${notes_args[@]}" \
-              --title "TunnelForge ${{ steps.tag.outputs.tag }}"
+              --title "TunnelForge ${{ needs.validate-tag.outputs.tag }}"
 
-            gh release edit "${{ steps.tag.outputs.tag }}" \
+            gh release edit "${{ needs.validate-tag.outputs.tag }}" \
               --repo "${{ github.repository }}" \
               --draft=false
           fi

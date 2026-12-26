@@ -25,6 +25,10 @@ concurrency:
 
 env:
   FLUTTER_VERSION: 3.50.0
+  ANDROID_PLATFORM: android-37.0
+  ANDROID_CMAKE: 3.22.1
+  ANDROID_NDK: 28.2.13676358
+  MBEDTLS_VERSION: 2.28.9
 
 defaults:
   run:
@@ -44,10 +48,12 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
 
       - name: Filter changed paths
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
@@ -82,7 +88,7 @@ jobs:
   flutter-checks:
     name: flutter-checks
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.flutter == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.flutter == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -106,15 +112,15 @@ jobs:
         run: dart format --output=none --set-exit-if-changed lib test
 
       - name: Analyze
-        run: flutter analyze
+        run: flutter analyze --no-pub
 
       - name: Run unit and widget tests
         if: github.event_name == 'pull_request'
-        run: flutter test
+        run: flutter test --no-pub --concurrency=4
 
       - name: Run unit and widget tests with coverage
         if: github.event_name != 'pull_request'
-        run: flutter test --coverage
+        run: flutter test --no-pub --concurrency=4 --coverage
 
       - name: Save Dart coverage
         if: github.event_name != 'pull_request'
@@ -138,7 +144,7 @@ jobs:
   android-go-tests:
     name: Android Go native tests
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.go == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -194,7 +200,7 @@ jobs:
   native-c-tests:
     name: Native C tests
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.native_c == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.native_c == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
@@ -208,22 +214,22 @@ jobs:
         id: cache-mbedtls
         uses: actions/cache/restore@v6
         with:
-          path: ${{ runner.temp }}/mbedtls-2.28.9
-          key: mbedtls-src-v2.28.9
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
 
       - name: Download mbedTLS source
         if: steps.cache-mbedtls.outputs.cache-hit != 'true'
         run: |
-          mkdir -p "${{ runner.temp }}/mbedtls-2.28.9"
-          curl -fsSL https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v2.28.9.tar.gz \
-            | tar -xz --strip-components=1 -C "${{ runner.temp }}/mbedtls-2.28.9"
+          mkdir -p "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${{ env.MBEDTLS_VERSION }}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
 
       - name: Save mbedTLS source cache
         if: steps.cache-mbedtls.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
-          path: ${{ runner.temp }}/mbedtls-2.28.9
-          key: mbedtls-src-v2.28.9
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
 
       - name: Install LLVM coverage tools
         if: github.event_name != 'pull_request'
@@ -236,7 +242,7 @@ jobs:
         run: |
           cmake -S test/native -B build/native_test \
             -DCMAKE_BUILD_TYPE=Debug -DTUNNEL_FORGE_NATIVE_PROTOCOL_TESTS=ON \
-            -DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR="${{ runner.temp }}/mbedtls-2.28.9"
+            -DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR="${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
           cmake --build build/native_test --parallel
           ctest --test-dir build/native_test --output-on-failure --no-tests=error --timeout 30
 
@@ -247,7 +253,7 @@ jobs:
         run: |
           cmake -S test/native -B build/native_test \
             -DCMAKE_BUILD_TYPE=Debug -DTUNNEL_FORGE_NATIVE_PROTOCOL_TESTS=ON \
-            -DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR="${{ runner.temp }}/mbedtls-2.28.9" \
+            -DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR="${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}" \
             -DCMAKE_C_FLAGS='-fprofile-instr-generate -fcoverage-mapping' \
             -DCMAKE_EXE_LINKER_FLAGS=-fprofile-instr-generate
           cmake --build build/native_test --parallel
@@ -287,7 +293,7 @@ jobs:
   android-unit-tests:
     name: android-unit-tests
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.android_kotlin == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.android_kotlin == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -316,35 +322,53 @@ jobs:
       - name: Get dependencies
         run: flutter pub get
 
-      - name: Create Android local.properties
-        working-directory: android
+      - name: Resolve Android SDK root
+        id: sdk
         run: |
-          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
           android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-
           if [[ -z "${android_sdk_root}" ]]; then
             echo "ANDROID_SDK_ROOT or ANDROID_HOME must be set" >&2
             exit 1
           fi
+          echo "root=${android_sdk_root}" >> "${GITHUB_OUTPUT}"
 
+      - name: Create Android local.properties
+        working-directory: android
+        run: |
+          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
           {
             echo "flutter.sdk=${flutter_root}"
-            echo "sdk.dir=${android_sdk_root}"
+            echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Restore Android SDK platform cache
+        id: cache-android-platform
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
+          key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
+
       - name: Install Android API 37
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
-          "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
+          "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;${{ env.ANDROID_PLATFORM }}"
+
+      - name: Save Android SDK platform cache
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
+          key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
 
       - name: Run Android JVM tests and lint
         if: github.event_name == 'pull_request'
         working-directory: android
-        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -PtunnelForgeSkipNativeBuild=true :app:testDebugUnitTest :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -Pkotlin.incremental=true -PtunnelForgeSkipNativeBuild=true :app:testDebugUnitTest :app:lintDebug
 
       - name: Run Android JVM tests with coverage and lint
         if: github.event_name != 'pull_request'
         working-directory: android
-        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -PtunnelForgeSkipNativeBuild=true -PtunnelForgeCoverage :app:createDebugUnitTestCoverageReport :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --stacktrace -Dorg.gradle.vfs.watch=false -Pkotlin.incremental=true -PtunnelForgeSkipNativeBuild=true -PtunnelForgeCoverage :app:createDebugUnitTestCoverageReport :app:lintDebug
 
       - name: Save Android coverage
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
@@ -387,7 +411,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.app == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.app == 'true'
 
     steps:
       - name: Checkout
@@ -408,42 +432,128 @@ jobs:
           channel: stable
           cache: true
 
-      - name: Prepare Android Go dependencies
-        uses: actions/setup-go@v7
-        with:
-          go-version-file: android/gvisor/go.mod
-          cache: true
-          cache-dependency-path: android/gvisor/go.sum
-
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6.5.0
 
       - name: Get dependencies
         run: flutter pub get
 
-      - name: Download Android Go module dependencies
-        working-directory: android/gvisor
-        run: go mod download
+      - name: Resolve Android SDK root
+        id: sdk
+        run: |
+          android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
+          if [[ -z "${android_sdk_root}" ]]; then
+            echo "ANDROID_SDK_ROOT or ANDROID_HOME must be set" >&2
+            exit 1
+          fi
+          echo "root=${android_sdk_root}" >> "${GITHUB_OUTPUT}"
 
       - name: Create Android local.properties
         working-directory: android
         run: |
           flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
-          android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-
-          if [[ -z "${android_sdk_root}" ]]; then
-            echo "ANDROID_SDK_ROOT or ANDROID_HOME must be set" >&2
-            exit 1
-          fi
-
           {
             echo "flutter.sdk=${flutter_root}"
-            echo "sdk.dir=${android_sdk_root}"
+            echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Restore Android SDK platform cache
+        id: cache-android-platform
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
+          key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
+
       - name: Install Android API 37
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
-          "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
+          "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;${{ env.ANDROID_PLATFORM }}"
+
+      - name: Save Android SDK platform cache
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
+          key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
+
+      - name: Restore Android NDK and CMake cache
+        id: cache-android-ndk
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ steps.sdk.outputs.root }}/ndk/${{ env.ANDROID_NDK }}
+            ${{ steps.sdk.outputs.root }}/cmake/${{ env.ANDROID_CMAKE }}
+          key: android-ndk-${{ env.ANDROID_NDK }}-cmake-${{ env.ANDROID_CMAKE }}
+
+      - name: Install Android NDK and CMake
+        if: steps.cache-android-ndk.outputs.cache-hit != 'true'
+        run: |
+          "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install \
+            "ndk;${{ env.ANDROID_NDK }}" \
+            "cmake;${{ env.ANDROID_CMAKE }}"
+
+      - name: Save Android NDK and CMake cache
+        if: steps.cache-android-ndk.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ steps.sdk.outputs.root }}/ndk/${{ env.ANDROID_NDK }}
+            ${{ steps.sdk.outputs.root }}/cmake/${{ env.ANDROID_CMAKE }}
+          key: android-ndk-${{ env.ANDROID_NDK }}-cmake-${{ env.ANDROID_CMAKE }}
+
+      - name: Restore prebuilt gVisor native library cache
+        id: cache-gvisor
+        uses: actions/cache/restore@v6
+        with:
+          path: build/app/androidGoJniLibs/arm64-v8a
+          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/main.go') }}
+
+      - name: Prepare Android Go dependencies
+        if: steps.cache-gvisor.outputs.cache-hit != 'true'
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: android/gvisor/go.mod
+          cache: true
+          cache-dependency-path: android/gvisor/go.sum
+
+      - name: Download Android Go module dependencies
+        if: steps.cache-gvisor.outputs.cache-hit != 'true'
+        working-directory: android/gvisor
+        run: go mod download
+
+      - name: Restore mbedTLS source cache
+        id: cache-mbedtls
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
+
+      - name: Download mbedTLS source
+        if: steps.cache-mbedtls.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${{ env.MBEDTLS_VERSION }}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
+
+      - name: Save mbedTLS source cache
+        if: steps.cache-mbedtls.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
+
+      - name: Ensure ccache is installed
+        run: |
+          command -v ccache >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends ccache)
+
+      - name: Restore native C ccache
+        id: cache-ccache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.ccache
+          key: ccache-android-arm64-${{ env.ANDROID_NDK }}-${{ hashFiles('android/app/src/main/cpp/**') }}
+          restore-keys: |
+            ccache-android-arm64-${{ env.ANDROID_NDK }}-
 
       - name: Configure Android release signing
         if: github.event_name != 'pull_request' && inputs.pr_number == ''
@@ -468,34 +578,58 @@ jobs:
           printf '%s' "${ANDROID_KEYSTORE_BASE64}" | base64 --decode > "${TUNNEL_FORGE_ANDROID_KEYSTORE_PATH}"
           chmod 600 "${TUNNEL_FORGE_ANDROID_KEYSTORE_PATH}"
 
-      - name: Build release APKs
-        if: github.event_name != 'pull_request' && inputs.pr_number == ''
+      - name: Generate ephemeral PR signing keystore
+        if: github.event_name == 'pull_request' || inputs.pr_number != ''
+        run: |
+          keytool -genkeypair -v \
+            -keystore "${{ runner.temp }}/ephemeral-pr.jks" \
+            -alias ci-pr \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 1 \
+            -storepass ci-ephemeral-pass \
+            -keypass ci-ephemeral-pass \
+            -dname "CN=TunnelForge CI PR,O=TunnelForge"
+
+      - name: Build arm64-v8a release APK
         env:
+          IS_PR: ${{ github.event_name == 'pull_request' || inputs.pr_number != '' }}
           TUNNEL_FORGE_ANDROID_KEYSTORE_PATH: ${{ runner.temp }}/upload-keystore.jks
           TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           TUNNEL_FORGE_ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           TUNNEL_FORGE_ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          ORG_GRADLE_PROJECT_tunnelForgeSkipGoBuildIfPresent: ${{ steps.cache-gvisor.outputs.cache-hit == 'true' && 'true' || 'false' }}
+          ORG_GRADLE_PROJECT_tunnelForgeMbedtlsSourceDir: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          ORG_GRADLE_PROJECT_tunnelForgeCCompilerLauncher: ccache
+          CCACHE_MAXSIZE: 256M
+          CCACHE_BASEDIR: ${{ github.workspace }}
+          CCACHE_NOHASHDIR: "1"
         run: |
-          rm -rf dist/ci-release-apks
-          mkdir -p dist/ci-release-apks
-          flutter build apk --release --split-per-abi
-          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk \
-             build/app/outputs/flutter-apk/app-arm64-v8a-release.apk \
-             build/app/outputs/flutter-apk/app-x86_64-release.apk \
-             dist/ci-release-apks/
-          flutter build apk --release
-          cp build/app/outputs/flutter-apk/app-release.apk \
-             dist/ci-release-apks/app-universal-release.apk
-
-      - name: Verify release APKs
-        if: github.event_name != 'pull_request' && inputs.pr_number == ''
-        run: |
-          android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-
-          if [[ -z "${android_sdk_root}" ]]; then
-            echo "Android SDK root is not set" >&2
-            exit 1
+          if [[ "${IS_PR}" == "true" ]]; then
+            export TUNNEL_FORGE_ANDROID_KEYSTORE_PATH="${{ runner.temp }}/ephemeral-pr.jks"
+            export TUNNEL_FORGE_ANDROID_KEYSTORE_PASSWORD="ci-ephemeral-pass"
+            export TUNNEL_FORGE_ANDROID_KEY_ALIAS="ci-pr"
+            export TUNNEL_FORGE_ANDROID_KEY_PASSWORD="ci-ephemeral-pass"
           fi
+          flutter build apk --no-pub --release --split-per-abi --target-platform android-arm64
+
+      - name: Save prebuilt gVisor native library cache
+        if: steps.cache-gvisor.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/app/androidGoJniLibs/arm64-v8a
+          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/main.go') }}
+
+      - name: Save native C ccache
+        if: github.event_name == 'push' && steps.cache-ccache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.ccache
+          key: ccache-android-arm64-${{ env.ANDROID_NDK }}-${{ hashFiles('android/app/src/main/cpp/**') }}
+
+      - name: Verify arm64-v8a release APK
+        run: |
+          android_sdk_root="${{ steps.sdk.outputs.root }}"
 
           apksigner_path="$(
             find "${android_sdk_root}/build-tools" \
@@ -532,126 +666,40 @@ jobs:
             echo "Failed to parse numeric base versionCode from pubspec.yaml: '${base_version_code}'" >&2
             exit 1
           fi
+          expected_version_code="$((base_version_code * 10 + 2))"
+          apk_path="build/app/outputs/flutter-apk/app-arm64-v8a-release.apk"
 
           echo "Using apksigner: ${apksigner_path}"
           echo "Using aapt2: ${aapt2_path}"
+          "${apksigner_path}" verify --verbose "${apk_path}"
 
-          declare -A expected_offsets=(
-            ["app-armeabi-v7a-release.apk"]=1
-            ["app-arm64-v8a-release.apk"]=2
-            ["app-x86_64-release.apk"]=3
-            ["app-universal-release.apk"]=4
-          )
+          badging="$("${aapt2_path}" dump badging "${apk_path}")"
+          pkg_line="$(printf '%s\n' "${badging}" | grep -m1 '^package: ' || true)"
+          echo "app-arm64-v8a-release.apk: ${pkg_line}"
 
-          for apk_name in \
-            app-armeabi-v7a-release.apk \
-            app-arm64-v8a-release.apk \
-            app-x86_64-release.apk \
-            app-universal-release.apk; do
-            apk_path="dist/ci-release-apks/${apk_name}"
-            expected_version_code="$((base_version_code * 10 + expected_offsets[${apk_name}]))"
+          if ! printf '%s\n' "${pkg_line}" | grep -q "name='io.github.evokelektrique.tunnelforge'"; then
+            echo "Unexpected package name in ${apk_path}" >&2
+            exit 1
+          fi
+          if ! printf '%s\n' "${pkg_line}" | grep -q "versionCode='${expected_version_code}'"; then
+            echo "Expected versionCode '${expected_version_code}' in ${apk_path}" >&2
+            exit 1
+          fi
 
-            "${apksigner_path}" verify --verbose "${apk_path}"
-
-            badging="$("${aapt2_path}" dump badging "${apk_path}")"
-            pkg_line="$(printf '%s\n' "${badging}" | grep -m1 '^package: ' || true)"
-            echo "${apk_name}: ${pkg_line}"
-
-            if ! printf '%s\n' "${pkg_line}" | grep -q "name='io.github.evokelektrique.tunnelforge'"; then
-              echo "Unexpected package name in ${apk_path}" >&2
-              exit 1
-            fi
-            if ! printf '%s\n' "${pkg_line}" | grep -q "versionCode='${expected_version_code}'"; then
-              echo "Expected versionCode '${expected_version_code}' in ${apk_path}" >&2
-              exit 1
-            fi
-          done
-
-      - name: Upload APK
+      - name: Upload release APK
         if: github.event_name != 'pull_request' && inputs.pr_number == ''
         uses: actions/upload-artifact@v7
         with:
           name: tunnel-forge-release-apk
-          path: dist/ci-release-apks/*.apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           if-no-files-found: error
 
-      - name: Build reviewer APK
-        if: github.event_name == 'pull_request' || inputs.pr_number != ''
-        env:
-          ORG_GRADLE_PROJECT_tunnelForgeDebugAppIdSuffix: .debug
-        run: flutter build apk --debug --target-platform android-arm64
-
-      - name: Verify reviewer APK
-        if: github.event_name == 'pull_request' || inputs.pr_number != ''
-        run: |
-          android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-
-          if [[ -z "${android_sdk_root}" ]]; then
-            echo "Android SDK root is not set" >&2
-            exit 1
-          fi
-
-          apksigner_path="$(
-            find "${android_sdk_root}/build-tools" \
-              -maxdepth 2 \
-              -type f \
-              -name apksigner \
-              -executable |
-              sort -V |
-              tail -n 1
-          )"
-
-          if [[ -z "${apksigner_path}" ]]; then
-            echo "apksigner not found under ${android_sdk_root}/build-tools" >&2
-            exit 1
-          fi
-
-          aapt2_path="$(
-            find "${android_sdk_root}/build-tools" \
-              -maxdepth 2 \
-              -type f \
-              -name aapt2 \
-              -executable |
-              sort -V |
-              tail -n 1
-          )"
-
-          if [[ -z "${aapt2_path}" ]]; then
-            echo "aapt2 not found under ${android_sdk_root}/build-tools" >&2
-            exit 1
-          fi
-
-          echo "Using apksigner: ${apksigner_path}"
-          "${apksigner_path}" verify --verbose \
-            build/app/outputs/flutter-apk/app-debug.apk
-
-          base_version_code="$(awk -F'[ +]+' '/^version:/ {print $3; exit}' pubspec.yaml | tr -d '\r')"
-          if [[ ! "${base_version_code}" =~ ^[0-9]+$ ]]; then
-            echo "Failed to parse numeric base versionCode from pubspec.yaml: '${base_version_code}'" >&2
-            exit 1
-          fi
-          expected_version_code="$((base_version_code * 10 + 4))"
-
-          echo "Using aapt2: ${aapt2_path}"
-          badging="$("${aapt2_path}" dump badging build/app/outputs/flutter-apk/app-debug.apk)"
-          pkg_line="$(printf '%s\n' "${badging}" | grep -m1 '^package: ' || true)"
-          echo "${pkg_line}"
-
-          if ! printf '%s\n' "${pkg_line}" | grep -q "name='io.github.evokelektrique.tunnelforge.debug'"; then
-            echo "Expected package name 'io.github.evokelektrique.tunnelforge.debug' in app-debug.apk" >&2
-            exit 1
-          fi
-          if ! printf '%s\n' "${pkg_line}" | grep -q "versionCode='${expected_version_code}'"; then
-            echo "Expected versionCode '${expected_version_code}' in app-debug.apk" >&2
-            exit 1
-          fi
-
-      - name: Upload reviewer APK
+      - name: Upload reviewer release APK
         if: github.event_name == 'pull_request' || inputs.pr_number != ''
         uses: actions/upload-artifact@v7
         with:
-          name: tunnel-forge-pr-${{ inputs.pr_number || github.event.pull_request.number }}-debug-apk
-          path: build/app/outputs/flutter-apk/app-debug.apk
+          name: tunnel-forge-pr-${{ inputs.pr_number || github.event.pull_request.number }}-release-apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           retention-days: 14
           if-no-files-found: error
 

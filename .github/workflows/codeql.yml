@@ -5,8 +5,6 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-  schedule:
-    - cron: "17 15 * * 5"
   workflow_dispatch:
 
 permissions:
@@ -24,6 +22,7 @@ env:
   JAVA_VERSION: "17"
   ANDROID_PLATFORM: android-31
   ANDROID_ABI: arm64-v8a
+  MBEDTLS_VERSION: 2.28.9
 
 defaults:
   run:
@@ -42,10 +41,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: ${{ github.event_name == 'push' && 0 || 1 }}
 
       - name: Filter changed paths
         id: filter
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
         uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         with:
           filters: |
@@ -62,7 +63,7 @@ jobs:
   analyze-actions:
     name: Analyze GitHub Actions
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.actions == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.actions == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
@@ -85,7 +86,7 @@ jobs:
   analyze-android-go:
     name: Analyze Android Go
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.go == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.go == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
 
@@ -125,7 +126,7 @@ jobs:
   analyze-android-kotlin:
     name: Analyze Android Kotlin
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.kotlin == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.kotlin == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -161,25 +162,43 @@ jobs:
       - name: Install Flutter dependencies
         run: flutter pub get
 
-      - name: Create Android local.properties
-        working-directory: android
+      - name: Resolve Android SDK root
+        id: sdk
         run: |
-          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
           android_sdk_root="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-}}"
-
           if [[ -z "${android_sdk_root}" ]]; then
             echo "ANDROID_SDK_ROOT or ANDROID_HOME must be set" >&2
             exit 1
           fi
+          echo "root=${android_sdk_root}" >> "${GITHUB_OUTPUT}"
 
+      - name: Create Android local.properties
+        working-directory: android
+        run: |
+          flutter_root="${FLUTTER_ROOT:-$(dirname "$(dirname "$(command -v flutter)")")}"
           {
             echo "flutter.sdk=${flutter_root}"
-            echo "sdk.dir=${android_sdk_root}"
+            echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Restore Android SDK platform cache
+        id: cache-android-platform
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/android-37.0
+          key: android-sdk-platform-android-37.0
+
       - name: Install Android SDK platform
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
-          "${ANDROID_SDK_ROOT:-${ANDROID_HOME}}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
+          "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
+
+      - name: Save Android SDK platform cache
+        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ steps.sdk.outputs.root }}/platforms/android-37.0
+          key: android-sdk-platform-android-37.0
 
       - name: Build Kotlin targets for CodeQL
         working-directory: android
@@ -188,6 +207,7 @@ jobs:
 
           ./gradlew --no-daemon --no-build-cache --rerun-tasks --console=plain --stacktrace \
             -Dorg.gradle.vfs.watch=false \
+            -Pkotlin.incremental=true \
             -PtunnelForgeSkipNativeBuild=true \
             clean \
             :app:compileDebugKotlin \
@@ -201,7 +221,7 @@ jobs:
   analyze-android-native:
     name: Analyze Android C/C++
     needs: [changes]
-    if: github.event_name != 'pull_request' || needs.changes.outputs.native == 'true'
+    if: (github.event_name != 'pull_request' && github.event_name != 'push') || needs.changes.outputs.native == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
@@ -221,6 +241,15 @@ jobs:
       - name: Install native build tools
         id: install_native_tools
         run: |
+          if command -v cmake >/dev/null && command -v ninja >/dev/null; then
+            echo "cmake and ninja are preinstalled; skipping apt-get."
+            echo "preinstalled=true" >> "${GITHUB_OUTPUT}"
+            echo "download_failed=false" >> "${GITHUB_OUTPUT}"
+            echo "has_debs=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          echo "preinstalled=false" >> "${GITHUB_OUTPUT}"
           cache_dir="${RUNNER_TEMP}/native-tools-apt-cache"
           mkdir -p "${cache_dir}"
           rm -f "${cache_dir}"/*.deb
@@ -250,7 +279,7 @@ jobs:
 
       - name: Check native build tools cache
         id: check_native_tools_cache
-        if: steps.install_native_tools.outputs.download_failed == 'false' && steps.install_native_tools.outputs.has_debs == 'true'
+        if: steps.install_native_tools.outputs.preinstalled != 'true' && steps.install_native_tools.outputs.download_failed == 'false' && steps.install_native_tools.outputs.has_debs == 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/native-tools-apt-cache
@@ -258,14 +287,14 @@ jobs:
           lookup-only: true
 
       - name: Save native build tools cache
-        if: steps.install_native_tools.outputs.download_failed == 'false' && steps.install_native_tools.outputs.has_debs == 'true' && steps.check_native_tools_cache.outputs.cache-hit != 'true'
+        if: steps.install_native_tools.outputs.preinstalled != 'true' && steps.install_native_tools.outputs.download_failed == 'false' && steps.install_native_tools.outputs.has_debs == 'true' && steps.check_native_tools_cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ runner.temp }}/native-tools-apt-cache
           key: native-build-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.install_native_tools.outputs.os_id }}-${{ steps.install_native_tools.outputs.packages_hash }}
 
       - name: Restore cached native build tools
-        if: steps.install_native_tools.outputs.download_failed == 'true'
+        if: steps.install_native_tools.outputs.preinstalled != 'true' && steps.install_native_tools.outputs.download_failed == 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ runner.temp }}/native-tools-apt-cache
@@ -274,7 +303,7 @@ jobs:
             native-build-tools-${{ runner.os }}-${{ runner.arch }}-${{ steps.install_native_tools.outputs.os_id }}-
 
       - name: Install cached native build tools
-        if: steps.install_native_tools.outputs.download_failed == 'true'
+        if: steps.install_native_tools.outputs.preinstalled != 'true' && steps.install_native_tools.outputs.download_failed == 'true'
         run: |
           cache_dir="${RUNNER_TEMP}/native-tools-apt-cache"
           if ! compgen -G "${cache_dir}/*.deb" >/dev/null; then
@@ -298,6 +327,27 @@ jobs:
             echo "ANDROID_NDK_PATH=${ndk_path}" >> "$GITHUB_ENV"
           fi
 
+      - name: Restore mbedTLS source cache
+        id: cache-mbedtls
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
+
+      - name: Download mbedTLS source
+        if: steps.cache-mbedtls.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
+          curl -fsSL "https://github.com/Mbed-TLS/mbedtls/archive/refs/tags/v${{ env.MBEDTLS_VERSION }}.tar.gz" \
+            | tar -xz --strip-components=1 -C "${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
+
+      - name: Save mbedTLS source cache
+        if: steps.cache-mbedtls.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}
+          key: mbedtls-src-v${{ env.MBEDTLS_VERSION }}
+
       - name: Print native toolchain info
         run: |
           echo "ANDROID_HOME=${ANDROID_HOME}"
@@ -318,7 +368,8 @@ jobs:
             -DANDROID_PLATFORM="${ANDROID_PLATFORM}" \
             -DANDROID_STL=c++_shared \
             -DCMAKE_BUILD_TYPE=Debug \
-            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+            -DCMAKE_EXPORT_COMPILE_COMMANDS=ON \
+            -DTUNNEL_FORGE_MBEDTLS_SOURCE_DIR="${{ runner.temp }}/mbedtls-${{ env.MBEDTLS_VERSION }}"
 
       - name: Show project native compile commands
         run: |
