@@ -2,6 +2,7 @@
 <lint>
     <!-- Toolchain upgrade notices depend on releases outside this checkout. -->
     <issue id="AndroidGradlePluginVersion" severity="informational" />
+    <issue id="GradleDependency" severity="informational" />
     <issue id="PropertyEscape">
         <ignore regexp=".*[/\\]local\.properties$" />
     </issue>
