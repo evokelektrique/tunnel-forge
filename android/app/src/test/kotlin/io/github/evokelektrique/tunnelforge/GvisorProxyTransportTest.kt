@@ -168,7 +168,7 @@ class GvisorProxyTransportTest {
         val host =
             LocalProxyHost(
                 exposureResolver = { h, s, lan -> ProxyExposureInfo.loopback(h, s, lan) },
-                portAllocator = { h, s, _ -> ProxyPortSelection(h, s, sequentialFallbackUsed = false, randomFallbackUsed = false) },
+                bindFailure = { _, _ -> null },
                 emitExposure = {},
                 logger = { _, _ -> },
             )

@@ -29,6 +29,8 @@ class ProxyExposurePlannerTest {
         assertFalse(exposure.lanActive)
         assertEquals("127.0.0.1", exposure.displayAddress)
         assertEquals(listOf("127.0.0.1"), exposure.displayAddresses())
+        assertEquals(listOf("127.0.0.1"), exposure.copy(ipv6LoopbackAvailable = false).listenerBindAddresses())
+        assertEquals(listOf("127.0.0.1", "::1"), exposure.copy(ipv6LoopbackAvailable = true).listenerBindAddresses())
         assertEquals("HTTP 127.0.0.1:8080, SOCKS5 127.0.0.1:1080", exposure.endpointSummary())
     }
 
@@ -160,7 +162,11 @@ class ProxyExposurePlannerTest {
         assertEquals("fd12:3456:789a::1", exposure.lanIpv6Address)
         assertEquals(
             listOf("127.0.0.1", "::1", "192.168.1.24", "fd12:3456:789a::1"),
-            exposure.listenerBindAddresses(),
+            exposure.copy(ipv6LoopbackAvailable = true).listenerBindAddresses(),
+        )
+        assertEquals(
+            listOf("127.0.0.1", "192.168.1.24", "fd12:3456:789a::1"),
+            exposure.copy(ipv6LoopbackAvailable = false).listenerBindAddresses(),
         )
         assertEquals(
             listOf("127.0.0.1", "192.168.1.24", "fd12:3456:789a::1"),

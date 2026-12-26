@@ -110,22 +110,23 @@ internal object ProxyPortAllocator {
         return null
     }
 
-    internal fun isAvailableOnAllHosts(port: Int, bindHosts: List<String>): Boolean {
+    internal fun isAvailableOnAllHosts(port: Int, bindHosts: List<String>): Boolean =
+        bindFailure(port, bindHosts) == null
+
+    internal fun bindFailure(port: Int, bindHosts: List<String>): Exception? {
         val sockets = mutableListOf<ServerSocket>()
         return try {
             for (bindHost in bindHosts.distinct()) {
-                val socket =
-                    ServerSocket().apply {
-                        reuseAddress = true
-                        bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
-                    }
+                val socket = ServerSocket()
                 sockets += socket
+                socket.reuseAddress = true
+                socket.bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
             }
-            true
-        } catch (_: IOException) {
-            false
-        } catch (_: SecurityException) {
-            false
+            null
+        } catch (e: IOException) {
+            e
+        } catch (e: SecurityException) {
+            e
         } finally {
             for (socket in sockets) {
                 try {

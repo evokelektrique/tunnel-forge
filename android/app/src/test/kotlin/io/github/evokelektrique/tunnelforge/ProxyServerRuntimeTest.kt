@@ -3,6 +3,7 @@ package io.github.evokelektrique.tunnelforge
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.InputStream
+import java.net.BindException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.ServerSocket
@@ -17,6 +18,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -82,7 +85,58 @@ class ProxyServerRuntimeTest {
                 lanActive = true,
             )
 
-        assertEquals(listOf("127.0.0.1", "::1", "192.168.1.24"), exposure.listenerBindAddresses())
+        assertEquals(
+            listOf("127.0.0.1", "::1", "192.168.1.24"),
+            exposure.copy(ipv6LoopbackAvailable = true).listenerBindAddresses(),
+        )
+    }
+
+    @Test
+    fun localProxyUsesSameLoopbackAddressesForPortChecksAndListeners() {
+        val config = ProxyRuntimeConfig(httpEnabled = true, httpPort = findFreePort(), socksEnabled = true, socksPort = findFreePort())
+        val expected = config.exposure.listenerBindAddresses()
+        val host =
+            LocalProxyHost(
+                exposureResolver = { _, _, _ -> config.exposure },
+                bindFailure = { port, hosts ->
+                    assertEquals(expected, hosts)
+                    ProxyPortAllocator.bindFailure(port, hosts)
+                },
+                emitExposure = {},
+            )
+        val started =
+            host.start(config) { effective, exposure ->
+                ProxyServerRuntime(config = effective.copy(exposure = exposure), logger = {})
+            }
+        try {
+            assertEquals(ProxyPortAllocator.isAvailableOnAllHosts(0, listOf("::1")), started.effectiveExposure.ipv6LoopbackAvailable)
+            assertEquals(expected, started.runtime.exposureInfo().listenerBindAddresses())
+            for (address in expected) {
+                Socket(address, started.effectiveConfig.httpPort).close()
+                Socket(address, started.effectiveConfig.socksPort).close()
+            }
+        } finally {
+            host.stop()
+        }
+    }
+
+    @Test
+    fun localProxyReportsLastBindFailureAfterRetries() {
+        val config = ProxyRuntimeConfig(httpEnabled = true, httpPort = 8080, socksEnabled = true, socksPort = 1080)
+        var lastFailure = BindException()
+        val host =
+            LocalProxyHost(
+                exposureResolver = { _, _, _ -> config.exposure.copy(ipv6LoopbackAvailable = false) },
+                bindFailure = { port, hosts ->
+                    assertEquals(listOf("127.0.0.1"), hosts)
+                    BindException("Cannot bind port $port").also { lastFailure = it }
+                },
+            )
+        val error = assertThrows(IllegalStateException::class.java) {
+            host.start(config) { _, _ -> error("No port was available") }
+        }
+        assertSame(lastFailure, error.cause)
+        assertTrue(error.message.orEmpty().contains(lastFailure.toString()))
     }
 
     @Test

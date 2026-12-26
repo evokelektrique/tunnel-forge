@@ -189,15 +189,11 @@ internal class VpnChannelHandler(
                 val available =
                     try {
                         val bindHosts =
-                            if (!allowLan) {
-                                listOf(ProxyExposureInfo.LOOPBACK, ProxyExposureInfo.LOOPBACK_IPV6)
-                            } else {
-                                LanProxyAddressResolver(activity).resolve(
-                                    httpPort = port,
-                                    socksPort = port,
-                                    lanRequested = true,
-                                ).listenerBindAddresses()
-                            }
+                            LanProxyAddressResolver(activity).resolve(
+                                httpPort = port,
+                                socksPort = port,
+                                lanRequested = allowLan,
+                            ).listenerBindAddresses()
                         ProxyPortAllocator.isAvailableOnAllHosts(port, bindHosts)
                     } catch (t: Throwable) {
                         AppLog.w(TAG, "checkProxyPortAvailable failed port=$port: ${t.message}")

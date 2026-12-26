@@ -9,9 +9,7 @@ import android.net.NetworkRequest
 import android.os.Looper
 import java.net.Inet4Address
 import java.net.Inet6Address
-import java.net.InetSocketAddress
 import java.net.NetworkInterface
-import java.net.ServerSocket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -27,6 +25,7 @@ data class ProxyExposureInfo(
     val lanActive: Boolean,
     val warning: String? = null,
     val lanIpv6Address: String? = null,
+    val ipv6LoopbackAvailable: Boolean? = null,
 ) {
     fun displayAddresses(): List<String> {
         val addresses = linkedSetOf<String>()
@@ -56,10 +55,10 @@ data class ProxyExposureInfo(
     private fun formatHostPort(host: String, port: Int): String =
         if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
 
-    fun listenerBindAddresses(ipv6LoopbackAvailable: Boolean = canBindIpv6Loopback()): List<String> {
+    fun listenerBindAddresses(): List<String> {
         val addresses = linkedSetOf<String>()
         addresses += LOOPBACK
-        if (ipv6LoopbackAvailable) {
+        if (ipv6LoopbackAvailable ?: ProxyPortAllocator.isAvailableOnAllHosts(0, listOf(LOOPBACK_IPV6))) {
             addresses += LOOPBACK_IPV6
         }
         if (lanActive && bindAddress != LOOPBACK && bindAddress != LOOPBACK_IPV6) {
@@ -74,11 +73,6 @@ data class ProxyExposureInfo(
     companion object {
         internal const val LOOPBACK = "127.0.0.1"
         internal const val LOOPBACK_IPV6 = "::1"
-
-        private fun canBindIpv6Loopback(): Boolean =
-            runCatching {
-                ServerSocket().use { it.bind(InetSocketAddress(LOOPBACK_IPV6, 0)) }
-            }.isSuccess
 
         fun inactive(
             httpPort: Int = 0,
@@ -212,7 +206,7 @@ class LanProxyAddressResolver(
             httpPort = httpPort,
             socksPort = socksPort,
             lanRequested = lanRequested,
-            candidates = collectCandidates(),
+            candidates = if (lanRequested) collectCandidates() else emptyList(),
         )
 
     internal fun collectCandidates(): List<ProxyInterfaceCandidate> {

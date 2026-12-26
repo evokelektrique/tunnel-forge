@@ -16,13 +16,7 @@ internal data class StartedLocalProxy(
  */
 internal class LocalProxyHost(
     private val exposureResolver: (Int, Int, Boolean) -> ProxyExposureInfo,
-    private val portAllocator: (Int, Int, List<String>) -> ProxyPortSelection? = { http, socks, binds ->
-        ProxyPortAllocator.choosePreferredThenRandom(
-            requestedHttpPort = http,
-            requestedSocksPort = socks,
-            bindHosts = binds,
-        )
-    },
+    private val bindFailure: (Int, List<String>) -> Exception? = ProxyPortAllocator::bindFailure,
     private val emitExposure: (ProxyExposureInfo) -> Unit = { VpnTunnelEvents.emitProxyExposureChanged(it) },
     private val logger: (Int, String) -> Unit = { _, _ -> },
 ) {
@@ -65,13 +59,25 @@ internal class LocalProxyHost(
                 requestedConfig.socksPort,
                 requestedConfig.allowLanConnections,
             )
+        val bindHosts = exposure.listenerBindAddresses()
+        val ipv6LoopbackAvailable = ProxyExposureInfo.LOOPBACK_IPV6 in bindHosts
+        if (!ipv6LoopbackAvailable) {
+            logger(Log.WARN, "IPv6 loopback unavailable, using IPv4 loopback only.")
+        }
+        var lastFailure: Exception? = null
         val portSelection =
-            portAllocator(
+            ProxyPortAllocator.choosePreferredThenRandom(
                 requestedConfig.httpPort,
                 requestedConfig.socksPort,
-                exposure.listenerBindAddresses(),
-            ) ?: throw IllegalStateException(
-                "Couldn't start local proxy listeners: no available HTTP/SOCKS5 ports after ${ProxyPortAllocator.RANDOM_CHECKS} random checks.",
+                bindHosts,
+            ) { port, hosts ->
+                val failure = bindFailure(port, hosts)
+                if (failure != null) lastFailure = failure
+                failure == null
+            } ?: throw IllegalStateException(
+                "Couldn't start local proxy listeners: no available HTTP/SOCKS5 ports after ${ProxyPortAllocator.RANDOM_CHECKS} random checks." +
+                    (lastFailure?.let { " ${sanitizeLogMessage(it.toString())}" } ?: ""),
+                lastFailure,
             )
         val effectiveConfig =
             requestedConfig.copy(
@@ -82,6 +88,7 @@ internal class LocalProxyHost(
             exposure.copy(
                 httpPort = portSelection.httpPort,
                 socksPort = portSelection.socksPort,
+                ipv6LoopbackAvailable = ipv6LoopbackAvailable,
             )
         val portsChanged = portSelection.differsFrom(requestedConfig.httpPort, requestedConfig.socksPort)
         if (portSelection.randomFallbackUsed) {
