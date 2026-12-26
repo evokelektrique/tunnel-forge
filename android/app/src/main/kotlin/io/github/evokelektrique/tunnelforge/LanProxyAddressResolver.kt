@@ -9,7 +9,9 @@ import android.net.NetworkRequest
 import android.os.Looper
 import java.net.Inet4Address
 import java.net.Inet6Address
+import java.net.InetSocketAddress
 import java.net.NetworkInterface
+import java.net.ServerSocket
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
@@ -54,10 +56,12 @@ data class ProxyExposureInfo(
     private fun formatHostPort(host: String, port: Int): String =
         if (host.contains(':') && !host.startsWith("[")) "[$host]:$port" else "$host:$port"
 
-    fun listenerBindAddresses(): List<String> {
+    fun listenerBindAddresses(ipv6LoopbackAvailable: Boolean = canBindIpv6Loopback()): List<String> {
         val addresses = linkedSetOf<String>()
         addresses += LOOPBACK
-        addresses += LOOPBACK_IPV6
+        if (ipv6LoopbackAvailable) {
+            addresses += LOOPBACK_IPV6
+        }
         if (lanActive && bindAddress != LOOPBACK && bindAddress != LOOPBACK_IPV6) {
             addresses += bindAddress
         }
@@ -70,6 +74,11 @@ data class ProxyExposureInfo(
     companion object {
         internal const val LOOPBACK = "127.0.0.1"
         internal const val LOOPBACK_IPV6 = "::1"
+
+        private fun canBindIpv6Loopback(): Boolean =
+            runCatching {
+                ServerSocket().use { it.bind(InetSocketAddress(LOOPBACK_IPV6, 0)) }
+            }.isSuccess
 
         fun inactive(
             httpPort: Int = 0,
