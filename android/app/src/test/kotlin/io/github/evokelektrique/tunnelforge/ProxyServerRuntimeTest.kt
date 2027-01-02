@@ -8,6 +8,7 @@ import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ArrayBlockingQueue
@@ -2763,7 +2764,14 @@ class ProxyServerRuntimeTest {
                 val input = BufferedInputStream(second.getInputStream())
                 output.write(byteArrayOf(0x05, 0x01, 0x00))
                 output.flush()
-                assertEquals(-1, input.read())
+                val rejected =
+                    try {
+                        input.read() == -1
+                    } catch (_: SocketException) {
+                        // Linux may RST instead of FIN when closing with unread client greeting bytes.
+                        true
+                    }
+                assertTrue("Expected overloaded SOCKS5 connection to be closed or reset", rejected)
             }
             assertEquals(1, requests.size)
         } finally {

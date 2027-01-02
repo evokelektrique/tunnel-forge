@@ -188,15 +188,17 @@ internal class TunneledDnsResolver(
         }
         try {
             executor.execute {
-                try {
-                    val resolved = resolveFamily(queryHost, qType, key)
-                    created.complete(resolved)
-                } catch (t: Throwable) {
-                    val wrapped = IOException(t.message ?: "DNS lookup failed for $queryHost.", t)
-                    created.complete(FamilyQueryResult(error = wrapped))
-                } finally {
-                    inFlightQueries.remove(key, created)
-                }
+                val result =
+                    try {
+                        resolveFamily(queryHost, qType, key)
+                    } catch (t: Throwable) {
+                        val wrapped = IOException(t.message ?: "DNS lookup failed for $queryHost.", t)
+                        FamilyQueryResult(error = wrapped)
+                    } finally {
+                        // Remove before completing so callers immediately re-querying uncached results never hit this future.
+                        inFlightQueries.remove(key, created)
+                    }
+                created.complete(result)
             }
         } catch (_: RejectedExecutionException) {
             inFlightQueries.remove(key, created)
