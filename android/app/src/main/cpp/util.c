@@ -835,29 +835,31 @@ void engine_set_socket_protection_enabled(int enabled) { g_socket_protection_ena
 
 int util_protect_fd(int fd) {
   const int require_protect = g_socket_protection_enabled;
-  const int fallback = require_protect ? -1 : 0;
   jclass service = require_protect ? g_tunnel_vpn_service_class : g_proxy_tunnel_service_class;
   jmethodID method = require_protect ? g_protect_socket_fd_mid : g_bind_socket_to_physical_network_mid;
   if (fd < 0 || g_vm == NULL || service == NULL || method == NULL) {
-    return fallback;
+    return -1;
   }
   int need_detach = 0;
   JNIEnv *env = engine_require_env(g_vm, &need_detach);
   if (env == NULL) {
-    return fallback;
+    return -1;
   }
 
   jboolean ok = (*env)->CallStaticBooleanMethod(env, service, method, fd);
   if ((*env)->ExceptionCheck(env)) {
     (*env)->ExceptionClear(env);
-    if (!require_protect)
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "util_protect_fd(%d): physical network binding threw", fd);
+    tunnel_engine_log(require_protect ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, LOG_TAG,
+                      "util_protect_fd(%d): %s threw", fd,
+                      require_protect ? "VpnService.protect" : "physical network binding");
     engine_release_env(g_vm, need_detach);
-    return fallback;
+    return -1;
   }
-  int ret = ok ? 0 : fallback;
+  int ret = ok ? 0 : -1;
   if (ret != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "util_protect_fd(%d): VpnService.protect returned false", fd);
+    tunnel_engine_log(require_protect ? ANDROID_LOG_ERROR : ANDROID_LOG_WARN, LOG_TAG,
+                      "util_protect_fd(%d): %s returned false", fd,
+                      require_protect ? "VpnService.protect" : "physical network binding");
   }
   engine_release_env(g_vm, need_detach);
   return ret;

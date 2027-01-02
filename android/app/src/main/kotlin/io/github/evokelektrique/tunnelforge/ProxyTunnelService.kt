@@ -10,16 +10,21 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Thin Android foreground [Service] adapter for Local Proxy Only mode.
  *
  * Delegates session lifecycle, network recovery, negotiation, and snapshot state to
- * [TunnelSessionSupervisor], supplying [ProxyGvisorDataplane] (gVisor + Netty + tunneled DNS)
- * across the [TunnelDataplane] seam.
+ * [TunnelSessionSupervisor], supplying [ProxyGvisorDataplane] (tuned Go gVisor over
+ * AF_UNIX SOCK_SEQPACKET + shared [ProxyServerRuntime] + RFC 2308 cached DNS) across
+ * the [TunnelDataplane] seam.
  */
 class ProxyTunnelService : Service() {
     private val notificationLock = Any()
@@ -41,6 +46,7 @@ class ProxyTunnelService : Service() {
     }
 
     private val dataplane by lazy { ProxyGvisorDataplane() }
+    private val wakeLock by lazy { BoundedWakeLock(this) }
 
     private val supervisor: TunnelSessionSupervisor by lazy {
         TunnelSessionSupervisor(
@@ -79,11 +85,13 @@ class ProxyTunnelService : Service() {
                         val text =
                             customText
                                 ?: when (state) {
-                                    VpnContract.TUNNEL_WAITING_FOR_NETWORK ->
+                                    VpnContract.TUNNEL_WAITING_FOR_NETWORK -> {
+                                        wakeLock.release()
                                         AppLocaleSupport.getString(
                                             this@ProxyTunnelService,
                                             R.string.proxy_notification_waiting_network,
                                         )
+                                    }
                                     VpnContract.TUNNEL_RECONNECTING ->
                                         AppLocaleSupport.getString(
                                             this@ProxyTunnelService,
@@ -150,11 +158,28 @@ class ProxyTunnelService : Service() {
                     }
                 },
             nativePort =
-                VpnBridgeTunnelNativePort(
-                    socketProtectionEnabled = false,
-                    nativeLibraryDirProvider = { applicationInfo.nativeLibraryDir },
-                    tag = TAG,
-                ),
+                run {
+                    val delegate =
+                        VpnBridgeTunnelNativePort(
+                            socketProtectionEnabled = false,
+                            nativeLibraryDirProvider = { applicationInfo.nativeLibraryDir },
+                            tag = TAG,
+                        )
+                    object : TunnelNativePort {
+                        override fun negotiate(
+                            config: TunnelLaunchConfig,
+                            attemptId: String,
+                            network: TunnelNetworkPort,
+                        ): NativeNegotiatedTunnel {
+                            wakeLock.acquireNegotiation()
+                            return delegate.negotiate(config, attemptId, network)
+                        }
+
+                        override fun failure(exitCode: Int): Map<String, Any>? = delegate.failure(exitCode)
+
+                        override fun closePendingNegotiatedSession() = delegate.closePendingNegotiatedSession()
+                    }
+                },
             dataplane = dataplane,
         )
     }
@@ -172,11 +197,29 @@ class ProxyTunnelService : Service() {
     }
 
     override fun onDestroy() {
+        val batteryAttemptId = supervisor.lastAttemptId()
+        val reported =
+            supervisor.handleSystemTermination(revoked = false) { attemptId ->
+                BatteryOptimizationDiagnostics.emitForVpnEvent(
+                    context = this,
+                    tag = TAG,
+                    attemptPrefix = TunnelSessionSupervisor.prefixAttempt(attemptId.ifEmpty { batteryAttemptId }),
+                    stage = "proxy_destroy",
+                )
+            }
+        if (!reported && batteryAttemptId.isNotEmpty()) {
+            BatteryOptimizationDiagnostics.emitForVpnEvent(
+                context = this,
+                tag = TAG,
+                attemptPrefix = TunnelSessionSupervisor.prefixAttempt(batteryAttemptId),
+                stage = "proxy_destroy",
+            )
+        }
+        wakeLock.release()
         synchronized(notificationLock) {
             foregroundNotificationActive = false
         }
         instance = null
-        supervisor.handleSystemTermination(revoked = false)
         super.onDestroy()
     }
 
@@ -211,6 +254,13 @@ class ProxyTunnelService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
+                BatteryOptimizationDiagnostics.emitForVpnEvent(
+                    context = this,
+                    tag = TAG,
+                    attemptPrefix = TunnelSessionSupervisor.prefixAttempt(attemptId),
+                    stage = "proxy_start",
+                )
+                wakeLock.acquireNegotiation()
                 supervisor.startSession(config = config, attemptId = attemptId, threadName = "proxy-tunnel-supervisor")
                 return START_NOT_STICKY
             }
@@ -224,12 +274,51 @@ class ProxyTunnelService : Service() {
         }
     }
 
+    private class BoundedWakeLock(context: Context) {
+        private val powerLock: PowerManager.WakeLock? =
+            runCatching {
+                val pm = context.applicationContext?.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "TunnelForge:ProxyDataplane")?.apply {
+                    setReferenceCounted(false)
+                }
+            }.getOrNull()
+        private val lastRenewMs = AtomicLong(0L)
+
+        fun acquireNegotiation() {
+            val now = SystemClock.elapsedRealtime()
+            lastRenewMs.set(now)
+            runCatching { powerLock?.acquire(NEGOTIATION_LEASE_MS) }
+        }
+
+        fun onActivity() {
+            val now = SystemClock.elapsedRealtime()
+            val prev = lastRenewMs.get()
+            if (now - prev < ACTIVITY_RENEW_THROTTLE_MS) return
+            if (!lastRenewMs.compareAndSet(prev, now)) return
+            runCatching { powerLock?.acquire(ACTIVITY_LEASE_MS) }
+        }
+
+        fun release() {
+            lastRenewMs.set(0L)
+            runCatching {
+                if (powerLock?.isHeld == true) {
+                    powerLock.release()
+                }
+            }
+        }
+
+        private companion object {
+            private const val NEGOTIATION_LEASE_MS = 30_000L
+            private const val ACTIVITY_LEASE_MS = 15_000L
+            private const val ACTIVITY_RENEW_THROTTLE_MS = 5_000L
+        }
+    }
+
     private inner class ProxyGvisorDataplane : TunnelDataplane {
         @Volatile
         private var loopThread: Thread? = null
 
-        @Volatile
-        private var bridge: GvisorDataplaneBridge? = null
+        private val gvisorActive = AtomicBoolean(false)
 
         override fun runAttempt(ctx: TunnelDataplaneAttemptContext): TunnelAttemptOutcome {
             val prefix = TunnelSessionSupervisor.prefixAttempt(ctx.attemptId)
@@ -241,56 +330,71 @@ class ProxyTunnelService : Service() {
             var loopFailure: Map<String, Any>? = null
             var loopTerminalDetail: String? = null
             var loopCrashed = false
+            var dnsResolver: TunneledDnsResolver? = null
+            var localLoop: Thread? = null
 
+            wakeLock.acquireNegotiation()
             VpnTunnelEvents.emitEngineLog(
                 Log.DEBUG,
                 TAG,
-                "${prefix}Negotiated tunnel stack=${negotiated.tunnelIpStack} haveV4=${negotiated.haveIpv4} clientIpv4=${negotiated.clientIpv4String ?: "none"} haveV6=${negotiated.haveIpv6} prefix6=${negotiated.prefixLen6} negotiatedMtu=${negotiated.effectiveMtu}; awaiting native packet bridge",
+                "${prefix}Negotiated tunnel stack=${negotiated.tunnelIpStack} haveV4=${negotiated.haveIpv4} clientIpv4=${negotiated.clientIpv4String ?: "none"} haveV6=${negotiated.haveIpv6} prefix6=${negotiated.prefixLen6} negotiatedMtu=${negotiated.effectiveMtu}; starting native seqpacket gVisor stack",
             )
             ctx.updateConnectingDetail("Tunnel negotiated. Starting gVisor local-proxy TCP stack...")
 
-            val localLoop =
-                Thread(
-                    {
-                        try {
-                            VpnTunnelEvents.emitEngineLog(Log.DEBUG, TAG, "${prefix}nativeStartProxyLoop thread running")
-                            val code = VpnBridge.nativeStartProxyLoop()
-                            loopExitCode.set(code)
-                            VpnTunnelEvents.emitEngineLog(
-                                Log.DEBUG,
-                                TAG,
-                                "${prefix}nativeStartProxyLoop exited with code=$code",
-                            )
-                            if (code != 0) {
-                                loopFailure = VpnBridge.failure(code)
-                                loopTerminalDetail = TunnelSessionSupervisor.tunnelExitDetail(code)
-                            } else if (!ctx.isStopRequested() && ctx.networkInterruptEvent() == null) {
-                                loopTerminalDetail =
-                                    if (supervisor.isConnected()) {
-                                        "Local proxy connection was lost."
-                                    } else {
-                                        "Native local proxy TCP stack stopped before becoming ready"
-                                    }
-                            }
-                        } catch (t: Throwable) {
-                            loopCrashed = true
-                            AppLog.e(TAG, "${prefix}nativeStartProxyLoop failed", t)
-                            loopTerminalDetail = t.message ?: "nativeStartProxyLoop crashed"
-                        }
-                    },
-                    "proxy-loop",
-                )
-            loopThread = localLoop
-            localLoop.start()
-
-            val gvisorBridge =
-                GvisorDataplaneBridge(
-                    logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
-                )
-            bridge = gvisorBridge
-
             try {
-                if (!gvisorBridge.waitUntilBridgeActive(isCanceled = { ctx.isStopRequested() || !ctx.isAttemptCurrent() })) {
+                val stackGen =
+                    VpnBridge.nativeGvisorStart(
+                        clientIpv4 = if (negotiated.haveIpv4) negotiated.clientIpv4Bytes else null,
+                        hasIpv4 = negotiated.haveIpv4,
+                        clientIpv6 = if (negotiated.haveIpv6) negotiated.clientIpv6Bytes else null,
+                        prefixLen = negotiated.prefixLen6,
+                        hasIpv6 = negotiated.haveIpv6,
+                        mtu = negotiated.effectiveMtu,
+                    )
+                if (stackGen <= 0L) {
+                    return TunnelAttemptOutcome(
+                        TunnelAttemptOutcomeKind.FATAL_FAILURE,
+                        "gVisor local proxy TCP stack did not start: code $stackGen",
+                    )
+                }
+                gvisorActive.set(true)
+
+                val startedLoop =
+                    Thread(
+                        {
+                            try {
+                                VpnTunnelEvents.emitEngineLog(Log.DEBUG, TAG, "${prefix}nativeStartProxyLoop thread running")
+                                val code = VpnBridge.nativeStartProxyLoop()
+                                loopExitCode.set(code)
+                                VpnTunnelEvents.emitEngineLog(
+                                    Log.DEBUG,
+                                    TAG,
+                                    "${prefix}nativeStartProxyLoop exited with code=$code",
+                                )
+                                if (code != 0) {
+                                    loopFailure = VpnBridge.failure(code)
+                                    loopTerminalDetail = TunnelSessionSupervisor.tunnelExitDetail(code)
+                                } else if (!ctx.isStopRequested() && ctx.networkInterruptEvent() == null) {
+                                    loopTerminalDetail =
+                                        if (supervisor.isConnected()) {
+                                            "Local proxy connection was lost."
+                                        } else {
+                                            "Native local proxy TCP stack stopped before becoming ready"
+                                        }
+                                }
+                            } catch (t: Throwable) {
+                                loopCrashed = true
+                                AppLog.e(TAG, "${prefix}nativeStartProxyLoop failed", t)
+                                loopTerminalDetail = t.message ?: "nativeStartProxyLoop crashed"
+                            }
+                        },
+                        "proxy-loop",
+                    )
+                localLoop = startedLoop
+                loopThread = startedLoop
+                startedLoop.start()
+
+                if (!awaitNativeProxyLoopReady(ctx)) {
                     return when {
                         ctx.isStopRequested() -> TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP)
                         ctx.networkInterruptEvent() != null || !ctx.network.hasUsableNetwork() ->
@@ -301,27 +405,11 @@ class ProxyTunnelService : Service() {
                         else ->
                             TunnelAttemptOutcome(
                                 TunnelAttemptOutcomeKind.FATAL_FAILURE,
-                                "Native proxy packet bridge did not become ready",
+                                "Native proxy seqpacket loop did not become ready",
                             )
                     }
                 }
-
-                val gvisorRc =
-                    gvisorBridge.startStack(
-                        clientIpv4 = if (negotiated.haveIpv4) negotiated.clientIpv4Bytes else null,
-                        hasIpv4 = negotiated.haveIpv4,
-                        clientIpv6 = if (negotiated.haveIpv6) negotiated.clientIpv6Bytes else null,
-                        prefixLen = negotiated.prefixLen6,
-                        hasIpv6 = negotiated.haveIpv6,
-                        mtu = negotiated.effectiveMtu,
-                    )
-                if (gvisorRc != 0) {
-                    return TunnelAttemptOutcome(
-                        TunnelAttemptOutcomeKind.FATAL_FAILURE,
-                        "gVisor local proxy TCP stack did not start: code $gvisorRc",
-                    )
-                }
-                VpnTunnelEvents.emitEngineLog(Log.INFO, TAG, "${prefix}gVisor proxy dataplane ready")
+                VpnTunnelEvents.emitEngineLog(Log.INFO, TAG, "${prefix}gVisor proxy dataplane ready gen=$stackGen")
 
                 val compatibleDnsServers =
                     effectiveDnsServers.filter { server ->
@@ -344,42 +432,39 @@ class ProxyTunnelService : Service() {
                 }
 
                 val openIdCounter = AtomicInteger(1)
-                val dnsResolver =
+                val resolver =
                     TunneledDnsResolver(
-                        bridge = gvisorBridge,
-                        clientIpv4 = negotiated.clientIpv4String,
                         dnsServers = compatibleDnsServers,
                         openTunneledSocket = { dnsServer ->
                             openGvisorTunneledSocket(
                                 server = dnsServer,
                                 backend = VpnBridgeGvisorTcpBackend,
+                                stackGeneration = stackGen,
                                 openIdCounter = openIdCounter,
                                 allowIpv4 = negotiated.haveIpv4,
                                 allowIpv6 = negotiated.haveIpv6,
                             )
                         },
                         logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
-                        clientIpv6 = negotiated.clientIpv6String,
+                        udpBackend = VpnBridgeGvisorUdpBackend,
+                        stackGeneration = stackGen,
                         hasIpv4 = negotiated.haveIpv4,
                         hasIpv6 = negotiated.haveIpv6,
                     )
-
-                gvisorBridge.startPumps(
-                    isLoopAlive = { localLoop.isAlive },
-                    isStopRequested = ctx.isStopRequested,
-                    onInboundDnsPacket = { pkt ->
-                        gvisorBridge.dispatchDnsInbound(dnsResolver, pkt)
-                    },
-                )
+                dnsResolver = resolver
 
                 val transport =
                     GvisorProxyTransport(
-                        tunneledCandidatesResolver = { host, fam -> dnsResolver.resolveCandidates(host, fam) },
+                        tunneledCandidatesResolver = { host, fam -> resolver.resolveCandidates(host, fam) },
                         requireTunneledDns = true,
+                        backend = VpnBridgeGvisorTcpBackend,
+                        udpBackend = VpnBridgeGvisorUdpBackend,
+                        stackGeneration = stackGen,
                         logger = { level, message -> VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message") },
                         allowIpv4 = negotiated.haveIpv4,
                         allowIpv6 = negotiated.haveIpv6,
                         nextSessionId = openIdCounter,
+                        onActivity = { wakeLock.onActivity() },
                     )
 
                 val requestedProxy =
@@ -390,7 +475,7 @@ class ProxyTunnelService : Service() {
                 val startedProxy =
                     try {
                         proxyHost.start(requestedProxy) { effectiveConfig, effectiveExposure ->
-                            NettyProxyServerRuntime(
+                            ProxyServerRuntime(
                                 config = effectiveConfig.copy(exposure = effectiveExposure),
                                 levelLogger = { level, message ->
                                     VpnTunnelEvents.emitEngineLog(level, TAG, "$prefix$message")
@@ -412,10 +497,10 @@ class ProxyTunnelService : Service() {
                     if (startedProxy.portsChanged) {
                         "Proxy ports changed: $summary"
                     } else {
-                        "gVisor TCP stack active. $summary. Hostnames resolve via tunneled DNS before connect."
+                        "gVisor TCP/UDP stack active. $summary. Hostnames resolve via tunneled DNS before connect."
                     }
                 ctx.markConnected(connectedDetail, summary)
-                localLoop.join()
+                startedLoop.join()
 
                 if (ctx.isStopRequested() || !ctx.isAttemptCurrent()) {
                     return TunnelAttemptOutcome(TunnelAttemptOutcomeKind.CLEAN_STOP)
@@ -455,26 +540,52 @@ class ProxyTunnelService : Service() {
                 )
             } finally {
                 proxyHost.stop(ctx.config.toProxyRuntimeConfig())
-                gvisorBridge.stop()
-                if (bridge === gvisorBridge) {
-                    bridge = null
-                }
+                dnsResolver?.close()
                 ctx.stopNativeOwner("proxy dataplane finally")
-                try {
-                    localLoop.join(LOOP_JOIN_TIMEOUT_MS)
-                } catch (_: InterruptedException) {
-                    Thread.currentThread().interrupt()
+                stopGvisorOnce()
+                localLoop?.let { loop ->
+                    try {
+                        loop.join(LOOP_JOIN_TIMEOUT_MS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                    }
+                    if (loopThread === loop) {
+                        loopThread = null
+                    }
                 }
-                if (loopThread === localLoop) {
-                    loopThread = null
+                wakeLock.release()
+            }
+        }
+
+        private fun awaitNativeProxyLoopReady(ctx: TunnelDataplaneAttemptContext): Boolean {
+            val deadlineMs = System.nanoTime() / 1_000_000L + READY_TIMEOUT_MS
+            while (!ctx.isStopRequested() && ctx.isAttemptCurrent()) {
+                val remaining = deadlineMs - System.nanoTime() / 1_000_000L
+                if (remaining <= 0L) return false
+                val slice = minOf(remaining, READY_POLL_SLICE_MS.toLong()).toInt().coerceAtLeast(1)
+                when (VpnBridge.nativeWaitProxyLoopReady(slice)) {
+                    1 -> return true
+                    -1 -> return false
+                    else -> continue
                 }
             }
+            return false
+        }
+
+        private fun stopGvisorOnce() {
+            if (gvisorActive.compareAndSet(true, false)) {
+                runCatching { VpnBridge.nativeGvisorStop() }
+            }
+        }
+
+        override fun teardownAttempt(preserveKillSwitch: Boolean) {
+            wakeLock.release()
         }
 
         override fun prepareShutdown(stopReason: String) {
             proxyHost.stop(supervisor.currentConfig()?.toProxyRuntimeConfig())
-            bridge?.stop()
-            bridge = null
+            stopGvisorOnce()
+            wakeLock.release()
         }
 
         override fun closeAfterWorkerExit(stopReason: String) {
@@ -614,9 +725,11 @@ class ProxyTunnelService : Service() {
         const val DEFAULT_LINK_MTU = TunnelLaunchConfig.DEFAULT_TUN_MTU
         internal const val WORKER_JOIN_TIMEOUT_MS = 5_000L
         private const val LOOP_JOIN_TIMEOUT_MS = 5_000L
-        internal val PROXY_ONLY_MAX_CONCURRENT_CLIENTS: Int? = null
-        internal const val PROXY_ONLY_CONNECT_TIMEOUT_MS = 60_000L
-        internal const val PROXY_PACKET_MAX_BYTES = GvisorDataplaneBridge.MAX_PACKET_BYTES
+        private const val READY_TIMEOUT_MS = 4_000L
+        private const val READY_POLL_SLICE_MS = 250
+        internal val PROXY_ONLY_MAX_CONCURRENT_CLIENTS: Int? = 256
+        internal const val PROXY_ONLY_CONNECT_TIMEOUT_MS = 15_000L
+        internal const val PROXY_PACKET_MAX_BYTES = 4096
 
         private const val CHANNEL_ID = "tunnel_forge_proxy"
         private const val NOTIFICATION_ID = 7111
@@ -627,9 +740,20 @@ class ProxyTunnelService : Service() {
 
         @JvmStatic
         fun bindSocketToPhysicalNetwork(fd: Int): Boolean {
-            if (fd < 0) return false
-            val port = instance?.supervisor?.activeNetworkPort as? ActiveNetworkMonitorPort ?: return false
-            return port.monitor.bindSocketFd(fd, TAG, "bindSocketToPhysicalNetwork fd=$fd", noNetworkLogLevel = Log.WARN)
+            if (fd < 0) {
+                VpnTunnelEvents.emitEngineLog(Log.WARN, TAG, "bindSocketToPhysicalNetwork invalid fd=$fd")
+                return false
+            }
+            val port = instance?.supervisor?.activeNetworkPort as? ActiveNetworkMonitorPort
+            if (port == null) {
+                VpnTunnelEvents.emitEngineLog(Log.WARN, TAG, "bindSocketToPhysicalNetwork fd=$fd no active network port")
+                return false
+            }
+            val bound = port.monitor.bindSocketFd(fd, TAG, "bindSocketToPhysicalNetwork fd=$fd", noNetworkLogLevel = Log.WARN)
+            if (!bound) {
+                VpnTunnelEvents.emitEngineLog(Log.WARN, TAG, "bindSocketToPhysicalNetwork fd=$fd bind failed (fail-closed)")
+            }
+            return bound
         }
 
         @JvmStatic

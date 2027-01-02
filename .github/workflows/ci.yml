@@ -445,7 +445,7 @@ jobs:
         uses: actions/cache/restore@v6
         with:
           path: build/app/androidGoJniLibs/arm64-v8a
-          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/main.go') }}
+          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/*.go', '!android/gvisor/*_test.go') }}
 
       - name: Prepare Android Go dependencies
         if: steps.cache-gvisor.outputs.cache-hit != 'true'
@@ -557,7 +557,7 @@ jobs:
         uses: actions/cache/save@v6
         with:
           path: build/app/androidGoJniLibs/arm64-v8a
-          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/main.go') }}
+          key: gvisor-so-arm64-v8a-${{ env.ANDROID_NDK }}-${{ hashFiles('android/gvisor/go.mod', 'android/gvisor/go.sum', 'android/gvisor/*.go', '!android/gvisor/*_test.go') }}
 
       - name: Save native C ccache
         if: github.event_name == 'push' && steps.cache-ccache.outputs.cache-hit != 'true'

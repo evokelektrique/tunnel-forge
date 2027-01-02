@@ -3748,7 +3748,41 @@ int ppp_send_lcp_echo_request_over_transport(ppp_transport_t *transport, ppp_ses
   return ppp_transport_send(transport, buf, ppp_prefix + 8u);
 }
 
-static int ppp_deliver_ipv4_payload(const uint8_t *p, size_t len, packet_endpoint_t *endpoint) {
+static uint64_t g_ppp_rx_oversize_drops;
+static uint64_t g_ppp_rx_congestion_drops;
+
+static int ppp_write_endpoint_with_backpressure(const uint8_t *p, size_t write_len, packet_endpoint_t *endpoint,
+                                                int is_ipv6) {
+  if (packet_endpoint_write(endpoint, p, write_len) == 0)
+    return 0;
+  int err = errno;
+  if (err == EAGAIN || err == EWOULDBLOCK || err == ENOBUFS) {
+    g_ppp_rx_congestion_drops++;
+    static time_t s_last_cong_warn;
+    time_t now = time(NULL);
+    if (now - s_last_cong_warn >= 3) {
+      s_last_cong_warn = now;
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG,
+                        "ppp %s write dropped on backpressure errno=%d len=%zu drops=%llu endpoint=%s",
+                        is_ipv6 ? "ipv6" : "ipv4", err, write_len, (unsigned long long)g_ppp_rx_congestion_drops,
+                        endpoint != NULL && endpoint->name != NULL ? endpoint->name : "unknown");
+    }
+    return 0;
+  }
+  static time_t s_last_write_warn;
+  time_t now = time(NULL);
+  if (now - s_last_write_warn >= 3) {
+    s_last_write_warn = now;
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp %s write endpoint=%s failed errno=%d len=%zu",
+                      is_ipv6 ? "ipv6" : "ip", endpoint != NULL && endpoint->name != NULL ? endpoint->name : "unknown",
+                      err, write_len);
+  }
+  errno = err;
+  return -1;
+}
+
+static int ppp_deliver_ipv4_payload(const ppp_session_t *ppp, const uint8_t *p, size_t len,
+                                    packet_endpoint_t *endpoint) {
   tf_ipv4_info_t ipv4_info;
   if (tf_ipv4_parse(p, len, &ipv4_info) != 0) {
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp inbound malformed ipv4 dropped len=%zu", len);
@@ -3759,46 +3793,72 @@ static int ppp_deliver_ipv4_payload(const uint8_t *p, size_t len, packet_endpoin
    * to TUN/gVisor so trailing bytes do not become part of the packet stream.
    */
   size_t write_len = ipv4_info.total_len;
+  if (write_len > PROXY_MAX_PACKET_BYTES) {
+    g_ppp_rx_oversize_drops++;
+    static time_t s_last_v4_oversize_warn;
+    time_t now = time(NULL);
+    if (now - s_last_v4_oversize_warn >= 3) {
+      s_last_v4_oversize_warn = now;
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp inbound oversize ipv4 dropped len=%zu drops=%llu", write_len,
+                        (unsigned long long)g_ppp_rx_oversize_drops);
+    }
+    return 0;
+  }
   if (write_len < len) {
     tunnel_engine_log(ANDROID_LOG_DEBUG, LOG_TAG, "ppp inbound ipv4 trimmed original_len=%zu total_len=%zu", len,
                       write_len);
   }
-  if (packet_endpoint_write(endpoint, p, write_len) != 0) {
-    static time_t s_last_tun_write_warn;
-    time_t now = time(NULL);
-    if (now - s_last_tun_write_warn >= 3) {
-      s_last_tun_write_warn = now;
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ip write endpoint=%s failed errno=%d len=%zu",
-                        endpoint != NULL && endpoint->name != NULL ? endpoint->name : "unknown", errno, write_len);
+  uint8_t clamped[PROXY_MAX_PACKET_BYTES];
+  const uint8_t *deliver_ptr = p;
+  if (ppp != NULL && (ppp->tcp_mss >= 536u || ppp->link_mtu >= 576u) && ipv4_info.protocol == TF_IPPROTO_TCP &&
+      (util_read_be16(p + 6u) & 0x3fffu) == 0u && ipv4_info.ihl + 20u <= write_len &&
+      (p[ipv4_info.ihl + 13u] & 0x02u) != 0u) {
+    memcpy(clamped, p, write_len);
+    uint16_t mss_v4 = (ppp->tcp_mss >= 536u) ? ppp->tcp_mss : ppp_tcp_mss_for_link_mtu(ppp->link_mtu);
+    if (ppp_clamp_tcp_syn_mss(clamped, write_len, mss_v4, NULL, NULL) > 0) {
+      (void)ppp_fix_tun_ipv4_checksums(clamped, write_len, NULL);
+      deliver_ptr = clamped;
     }
-    return -1;
   }
-  return 0;
+  return ppp_write_endpoint_with_backpressure(deliver_ptr, write_len, endpoint, 0);
 }
 
-static int ppp_deliver_ipv6_payload(const uint8_t *p, size_t len, packet_endpoint_t *endpoint) {
+static int ppp_deliver_ipv6_payload(const ppp_session_t *ppp, const uint8_t *p, size_t len,
+                                    packet_endpoint_t *endpoint) {
   tf_ipv6_info_t ipv6_info;
   if (tf_ipv6_parse(p, len, &ipv6_info) != 0) {
     tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp inbound malformed ipv6 dropped len=%zu", len);
     return 0;
   }
   size_t write_len = ipv6_info.total_len;
+  if (write_len > PROXY_MAX_PACKET_BYTES) {
+    g_ppp_rx_oversize_drops++;
+    static time_t s_last_v6_oversize_warn;
+    time_t now = time(NULL);
+    if (now - s_last_v6_oversize_warn >= 3) {
+      s_last_v6_oversize_warn = now;
+      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp inbound oversize ipv6 dropped len=%zu drops=%llu", write_len,
+                        (unsigned long long)g_ppp_rx_oversize_drops);
+    }
+    return 0;
+  }
   /* Absorb link-local ICMPv6 Router Advertisement refreshes so they are not injected into TUN/gVisor. */
   if (ipv6_info.protocol == TF_IPPROTO_ICMPV6 && !ipv6_info.non_first_fragment && p[8] == 0xfeu &&
       (p[9] & 0xc0u) == 0x80u && ipv6_info.l4_offset + 4u <= write_len && p[ipv6_info.l4_offset] == 134u) {
     return 0;
   }
-  if (packet_endpoint_write(endpoint, p, write_len) != 0) {
-    static time_t s_last_tun6_write_warn;
-    time_t now = time(NULL);
-    if (now - s_last_tun6_write_warn >= 3) {
-      s_last_tun6_write_warn = now;
-      tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "ppp ipv6 write endpoint=%s failed errno=%d len=%zu",
-                        endpoint != NULL && endpoint->name != NULL ? endpoint->name : "unknown", errno, write_len);
+  uint8_t clamped[PROXY_MAX_PACKET_BYTES];
+  const uint8_t *deliver_ptr = p;
+  if (ppp != NULL && (ppp->tcp_mss_v6 >= 1220u || ppp->link_mtu >= 1280u) && ipv6_info.protocol == TF_IPPROTO_TCP &&
+      !ipv6_info.is_fragmented && ipv6_info.l4_offset + 20u <= write_len &&
+      (p[ipv6_info.l4_offset + 13u] & 0x02u) != 0u) {
+    memcpy(clamped, p, write_len);
+    uint16_t mss_v6 = (ppp->tcp_mss_v6 >= 1220u) ? ppp->tcp_mss_v6 : ppp_tcp_mss_v6_for_link_mtu(ppp->link_mtu);
+    if (tf_ipv6_clamp_tcp_syn_mss(clamped, write_len, mss_v6, NULL, NULL) > 0) {
+      deliver_ptr = clamped;
     }
-    return -1;
   }
-  return 0;
+  return ppp_write_endpoint_with_backpressure(deliver_ptr, write_len, endpoint, 1);
 }
 
 static int ppp_deliver_network_inner(ppp_session_t *ppp, uint16_t proto, const uint8_t *payload, size_t payload_len,
@@ -3808,12 +3868,12 @@ static int ppp_deliver_network_inner(ppp_session_t *ppp, uint16_t proto, const u
   if (proto == PROTO_IP) {
     if (ppp != NULL && !ppp->have_ipv4 && ppp->have_ipv6)
       return 0;
-    return ppp_deliver_ipv4_payload(payload, payload_len, endpoint);
+    return ppp_deliver_ipv4_payload(ppp, payload, payload_len, endpoint);
   }
   if (proto == PROTO_IPV6) {
     if (ppp != NULL && !ppp->have_ipv6)
       return 0;
-    return ppp_deliver_ipv6_payload(payload, payload_len, endpoint);
+    return ppp_deliver_ipv6_payload(ppp, payload, payload_len, endpoint);
   }
   if (proto == PROTO_VJ_COMP || proto == PROTO_VJ_UNCOMP) {
     if (ppp == NULL || !ppp->vj.rx_enabled || (!ppp->have_ipv4 && ppp->have_ipv6))
@@ -3821,7 +3881,7 @@ static int ppp_deliver_network_inner(ppp_session_t *ppp, uint16_t proto, const u
     uint8_t ip_out[4096];
     size_t ip_len = 0u;
     if (ppp_vj_decompress(&ppp->vj, proto, payload, payload_len, ip_out, sizeof(ip_out), &ip_len) == 0)
-      return ppp_deliver_ipv4_payload(ip_out, ip_len, endpoint);
+      return ppp_deliver_ipv4_payload(ppp, ip_out, ip_len, endpoint);
   }
   return 0;
 }

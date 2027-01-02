@@ -361,7 +361,6 @@ configure<ApplicationExtension> {
         }
         resources {
             excludes += "META-INF/INDEX.LIST"
-            excludes += "META-INF/io.netty.versions.properties"
         }
     }
 
@@ -404,8 +403,6 @@ dependencies {
     implementation("androidx.annotation:annotation:1.11.0")
     implementation("androidx.core:core-ktx:1.20.0")
     implementation("androidx.work:work-runtime-ktx:2.12.0")
-    implementation("io.netty:netty-codec-http:4.2.20.Final")
-    implementation("io.netty:netty-codec-socks:4.2.20.Final")
     testImplementation("junit:junit:4.13.2")
     androidTestImplementation("androidx.test.ext:junit:1.3.0")
     debugImplementation("androidx.test:runner:1.7.0")
@@ -472,7 +469,12 @@ val skipGoBuildIfPresent =
 tasks.register("buildAndroidGoNative") {
     group = "build"
     description = "Builds the Android Go native shared library for Android ABIs."
-    inputs.files(androidGoModuleDir.resolve("go.mod"), androidGoModuleDir.resolve("go.sum"), androidGoModuleDir.resolve("main.go"))
+    inputs.files(
+        fileTree(androidGoModuleDir) {
+            include("go.mod", "go.sum", "*.go")
+            exclude("*_test.go")
+        },
+    )
     outputs.dirs(androidGoAbis.map { androidGoJniLibsDir.get().asFile.resolve(it.abi) })
     doLast {
         if (!androidGoModuleDir.resolve("go.mod").isFile) {

@@ -81,6 +81,41 @@ typedef struct {
   size_t last_len;
 } audit_ep_ctx_t;
 
+static int audit_ep_write_errno(void *ctx, const uint8_t *buf, size_t len) {
+  (void)ctx;
+  (void)buf;
+  (void)len;
+  errno = EAGAIN;
+  return -1;
+}
+
+static int audit_ep_write_enobufs(void *ctx, const uint8_t *buf, size_t len) {
+  (void)ctx;
+  (void)buf;
+  (void)len;
+  errno = ENOBUFS;
+  return -1;
+}
+
+typedef struct {
+  size_t attempts;
+  size_t fail_on_attempt;
+  size_t write_count;
+} flaky_ep_ctx_t;
+
+static int audit_ep_write_fail_once_eagain(void *ctx, const uint8_t *buf, size_t len) {
+  flaky_ep_ctx_t *f = (flaky_ep_ctx_t *)ctx;
+  (void)buf;
+  (void)len;
+  f->attempts++;
+  if (f->attempts == f->fail_on_attempt) {
+    errno = EAGAIN;
+    return -1;
+  }
+  f->write_count++;
+  return 0;
+}
+
 static int audit_ep_write(void *ctx, const uint8_t *buf, size_t len) {
   audit_ep_ctx_t *ep = (audit_ep_ctx_t *)ctx;
   ep->write_count++;
@@ -1826,6 +1861,182 @@ int main(void) {
     assert(asym.mppe.enabled == 1 && asym.mppe_tx_mppc == 0 && asym.mppe_rx_mppc == 1 &&
            asym.comp_rx_separate == 1 && asym.comp_rx.enabled == 1);
     ppp_session_clear_secrets(&asym);
+  }
+
+  /* 4. Inbound SYN-ACK MSS clamping (IPv4 & IPv6), oversize > 4096 drop, and EAGAIN/ENOBUFS non-fatal drops. */
+  {
+    ppp_session_t sess;
+    memset(&sess, 0, sizeof(sess));
+    sess.have_ipv4 = 1;
+    sess.have_ipv6 = 1;
+    sess.link_mtu = 1380u;
+    sess.tcp_mss = ppp_tcp_mss_for_link_mtu(1380u);       /* 1340 */
+    sess.tcp_mss_v6 = ppp_tcp_mss_v6_for_link_mtu(1380u); /* 1320 */
+
+    /* IPv4 SYN-ACK with MSS=1460 is clamped to 1340 with valid recomputed TCP checksum. */
+    uint8_t syn4[44];
+    memset(syn4, 0, sizeof(syn4));
+    syn4[0] = 0x45u;
+    util_write_be16(syn4 + 2u, sizeof(syn4));
+    syn4[8] = 64u;
+    syn4[9] = TF_IPPROTO_TCP;
+    syn4[12] = 93u;
+    syn4[15] = 34u;
+    syn4[16] = 10u;
+    syn4[19] = 2u;
+    util_write_be16(syn4 + 10u, tf_inet_checksum_fold(tf_csum_acc_bytes(0u, syn4, 20u)));
+    util_write_be16(syn4 + 20u, 443u);
+    util_write_be16(syn4 + 22u, 42000u);
+    syn4[32] = 0x60u; /* 24-byte TCP header */
+    syn4[33] = 0x12u; /* SYN|ACK */
+    syn4[40] = 2u;
+    syn4[41] = 4u;
+    util_write_be16(syn4 + 42u, 1460u);
+    uint32_t s4 = tf_csum_acc_bytes(0u, syn4 + 12u, 4u);
+    s4 = tf_csum_acc_bytes(s4, syn4 + 16u, 4u);
+    s4 += (uint32_t)TF_IPPROTO_TCP + 24u;
+    s4 = tf_csum_acc_bytes(s4, syn4 + 20u, 24u);
+    util_write_be16(syn4 + 36u, tf_inet_checksum_fold(s4));
+
+    audit_ep_ctx_t ep_ctx = {0};
+    packet_endpoint_t ep = {.ctx = &ep_ctx, .write_packet = audit_ep_write, .name = "clamp_v4"};
+    assert(ppp_deliver_ipv4_payload(&sess, syn4, sizeof(syn4), &ep) == 0);
+    assert(ep_ctx.write_count == 1u && ep_ctx.last_len == sizeof(syn4));
+    assert(util_read_be16(ep_ctx.last + 42u) == 1340u);
+    tf_ipv4_info_t v4info;
+    assert(tf_ipv4_parse(ep_ctx.last, ep_ctx.last_len, &v4info) == 0);
+    assert(tf_ipv4_l4_checksum_status(ep_ctx.last, ep_ctx.last_len, &v4info) == TF_L4_CHECKSUM_VALID);
+
+    /* IPv6 SYN-ACK with MSS=1440 is clamped to 1320 with valid recomputed checksum. */
+    uint8_t syn6[64];
+    memset(syn6, 0, sizeof(syn6));
+    syn6[0] = 0x60u;
+    util_write_be16(syn6 + 4u, 24u);
+    syn6[6] = TF_IPPROTO_TCP;
+    syn6[7] = 64u;
+    syn6[8] = 0x20u;
+    syn6[9] = 0x01u;
+    syn6[23] = 1u;
+    syn6[24] = 0x20u;
+    syn6[25] = 0x01u;
+    syn6[39] = 2u;
+    util_write_be16(syn6 + 40u, 443u);
+    util_write_be16(syn6 + 42u, 42000u);
+    syn6[52] = 0x60u;
+    syn6[53] = 0x12u;
+    syn6[60] = 2u;
+    syn6[61] = 4u;
+    util_write_be16(syn6 + 62u, 1440u);
+    uint16_t c6 = tf_ipv6_l4_checksum(syn6 + 8u, syn6 + 24u, TF_IPPROTO_TCP, syn6 + 40u, 24u);
+    util_write_be16(syn6 + 56u, c6);
+
+    memset(&ep_ctx, 0, sizeof(ep_ctx));
+    ep.name = "clamp_v6";
+    assert(ppp_deliver_ipv6_payload(&sess, syn6, sizeof(syn6), &ep) == 0);
+    assert(ep_ctx.write_count == 1u && ep_ctx.last_len == sizeof(syn6));
+    assert(util_read_be16(ep_ctx.last + 62u) == 1320u);
+    assert(tf_ipv6_l4_checksum(ep_ctx.last + 8u, ep_ctx.last + 24u, TF_IPPROTO_TCP, ep_ctx.last + 40u, 24u) == 0u);
+
+    /* Inbound IPv4 packet exceeding PROXY_MAX_PACKET_BYTES (4096) is dropped cleanly (returns 0). */
+    uint8_t oversize[PROXY_MAX_PACKET_BYTES + 16u];
+    memset(oversize, 0, sizeof(oversize));
+    oversize[0] = 0x45u;
+    util_write_be16(oversize + 2u, (uint16_t)sizeof(oversize));
+    oversize[9] = TF_IPPROTO_UDP;
+    memset(&ep_ctx, 0, sizeof(ep_ctx));
+    uint64_t drops_before = g_ppp_rx_oversize_drops;
+    assert(ppp_deliver_ipv4_payload(&sess, oversize, sizeof(oversize), &ep) == 0);
+    assert(ep_ctx.write_count == 0u && g_ppp_rx_oversize_drops == drops_before + 1u);
+
+    /* EAGAIN and ENOBUFS from endpoint write drop single packet without returning -1. */
+    packet_endpoint_t ep_eagain = {.ctx = NULL, .write_packet = audit_ep_write_errno, .name = "eagain"};
+    packet_endpoint_t ep_enobufs = {.ctx = NULL, .write_packet = audit_ep_write_enobufs, .name = "enobufs"};
+    uint64_t cong_before = g_ppp_rx_congestion_drops;
+    assert(ppp_deliver_ipv4_payload(&sess, syn4, sizeof(syn4), &ep_eagain) == 0);
+    assert(ppp_deliver_ipv6_payload(&sess, syn6, sizeof(syn6), &ep_enobufs) == 0);
+    assert(g_ppp_rx_congestion_drops == cong_before + 2u);
+
+    /* Multilink drain continues after EAGAIN on the first drained packet. */
+    {
+      ppp_session_t mp_tx, mp_rx;
+      memset(&mp_tx, 0, sizeof(mp_tx));
+      memset(&mp_rx, 0, sizeof(mp_rx));
+      assert(ppp_mp_init(&mp_tx.mp, 1, 0, 0, 0, 1400u, 1400u) == 0);
+      assert(ppp_mp_init(&mp_rx.mp, 0, 1, 0, 0, 1400u, 1400u) == 0);
+      mp_tx.have_ipv4 = 1;
+      mp_tx.peer_mru = 1400u;
+      mp_tx.link_mtu = 1380u;
+      mp_rx.have_ipv4 = 1;
+      mp_rx.link_mtu = 1380u;
+      mp_rx.mp.rx_seq_initialized = 1;
+      mp_rx.mp.rx_next_seq = 0u;
+      dp_mock_t tx_cap = {0};
+      ppp_transport_t t_cap = {.ctx = &tx_cap, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+      for (uint16_t k = 0u; k < 5u; k++) {
+        uint8_t ip_pkt[64];
+        size_t ip_len = make_test_tcp_ipv4(ip_pkt, (uint16_t)(3000u + k), 443u, 24u);
+        assert(ppp_encapsulate_and_send_over_transport(&t_cap, &mp_tx, ip_pkt, ip_len) == 0);
+      }
+      assert(tx_cap.tx_count == 5u);
+      flaky_ep_ctx_t flaky = {.attempts = 0u, .fail_on_attempt = 1u, .write_count = 0u};
+      packet_endpoint_t ep_flaky = {.ctx = &flaky, .write_packet = audit_ep_write_fail_once_eagain, .name = "mp_flaky"};
+      /* Drop seq 0; buffer seq 1..3; seq 4 skips gap and drains all 4 while first hits EAGAIN. */
+      for (size_t i = 1u; i <= 3u; i++) {
+        assert(ppp_dispatch_ppp_frame_over_transport(NULL, &mp_rx, tx_cap.tx[i], tx_cap.tx_lens[i], &ep_flaky) == 0);
+      }
+      uint64_t mp_cong_before = g_ppp_rx_congestion_drops;
+      assert(ppp_dispatch_ppp_frame_over_transport(NULL, &mp_rx, tx_cap.tx[4], tx_cap.tx_lens[4], &ep_flaky) == 0);
+      assert(g_ppp_rx_congestion_drops == mp_cong_before + 1u);
+      assert(flaky.write_count == 3u);
+      ppp_session_clear_secrets(&mp_tx);
+      ppp_session_clear_secrets(&mp_rx);
+    }
+
+    /* Compression OOO drain continues after EAGAIN on the in-order packet (seq 0). */
+    {
+      ppp_comp_state_t peer_tx;
+      memset(&peer_tx, 0, sizeof(peer_tx));
+      assert(ppp_comp_init(&peer_tx, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+      ppp_session_t comp_rx;
+      memset(&comp_rx, 0, sizeof(comp_rx));
+      assert(ppp_comp_init(&comp_rx.comp, PPP_COMP_ALGO_DEFLATE, 1, 15u) == 0);
+      comp_rx.ccp_algo = PPP_COMP_ALGO_DEFLATE;
+      comp_rx.ccp_rx_algo = PPP_COMP_ALGO_DEFLATE;
+      comp_rx.ccp_rx_reset_id = 1u;
+      comp_rx.have_ipv4 = 1;
+      comp_rx.link_mtu = 1360u;
+
+      dp_mock_t tx_out = {0};
+      ppp_transport_t t_out = {.ctx = &tx_out, .send_frame = dp_mock_send, .recv_frame = dp_mock_recv};
+      uint8_t ip_pkts[3][160], ppp_frames[3][260];
+      size_t ppp_lens[3];
+      for (int j = 0; j < 3; j++) {
+        size_t ilen = make_test_tcp_ipv4(ip_pkts[j], (uint16_t)(7000 + j), 443u, 80u);
+        uint8_t in[162];
+        util_write_be16(in, PROTO_IP);
+        memcpy(in + 2u, ip_pkts[j], ilen);
+        int sc = 0;
+        int clen = ppp_comp_compress(&peer_tx, in, 2u + ilen, ppp_frames[j] + 4u, 250u, &sc);
+        assert(clen > 0 && sc == 1);
+        ppp_frames[j][0] = 0xffu;
+        ppp_frames[j][1] = 0x03u;
+        util_write_be16(ppp_frames[j] + 2u, PROTO_MPPE_DATA);
+        ppp_lens[j] = 4u + (size_t)clen;
+      }
+
+      flaky_ep_ctx_t flaky = {.attempts = 0u, .fail_on_attempt = 1u, .write_count = 0u};
+      packet_endpoint_t ep_flaky = {.ctx = &flaky, .write_packet = audit_ep_write_fail_once_eagain, .name = "comp_flaky"};
+      assert(ppp_dispatch_ppp_frame_over_transport(&t_out, &comp_rx, ppp_frames[1], ppp_lens[1], &ep_flaky) == 0);
+      assert(ppp_dispatch_ppp_frame_over_transport(&t_out, &comp_rx, ppp_frames[2], ppp_lens[2], &ep_flaky) == 0);
+      assert(flaky.attempts == 0u);
+      uint64_t comp_cong_before = g_ppp_rx_congestion_drops;
+      assert(ppp_dispatch_ppp_frame_over_transport(&t_out, &comp_rx, ppp_frames[0], ppp_lens[0], &ep_flaky) == 0);
+      assert(g_ppp_rx_congestion_drops == comp_cong_before + 1u);
+      assert(flaky.write_count == 2u);
+      assert(comp_rx.comp.rx_seq == 3u);
+      ppp_comp_free(&peer_tx);
+      ppp_session_clear_secrets(&comp_rx);
+    }
   }
   return 0;
 }

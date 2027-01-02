@@ -2849,4 +2849,432 @@ class ProxyServerRuntimeTest {
     private object PassthroughSecureSocketFactory : ProxySecureSocketFactory {
         override fun create(socket: Socket, host: String, port: Int): Socket = socket
     }
+
+    @Test
+    fun httpConnectRejectsZoneIdInIpv6Target() {
+        val requests = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                            requests.add(request)
+                            return successfulSession(request)
+                        }
+                    },
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 2_000
+                val output = BufferedOutputStream(socket.getOutputStream())
+                val input = BufferedInputStream(socket.getInputStream())
+                output.write(
+                    "CONNECT [fe80::1%wlan0]:443 HTTP/1.1\r\nHost: [fe80::1%wlan0]:443\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                output.flush()
+                assertTrue(readResponse(input).startsWith("HTTP/1.1 400"))
+            }
+            assertTrue(requests.isEmpty())
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun proxyRejectsMalformedFramingAndEnforcesHttpAndSocksAuth() {
+        val probeHttpPort = findFreePort()
+        val framingRuntime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = probeHttpPort, socksEnabled = false, socksPort = 0),
+                transport = StubProxyTransport(),
+            )
+        framingRuntime.start()
+        try {
+            val badRequests =
+                listOf(
+                    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n",
+                    buildString {
+                        append("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n")
+                        for (i in 1..130) append("X-Test-$i: value\r\n")
+                        append("\r\n")
+                    },
+                    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nX-Bare: foo\rbar\r\n\r\n",
+                    "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\nContent-Length: -1\r\n\r\n",
+                )
+            for (req in badRequests) {
+                Socket("127.0.0.1", probeHttpPort).use { client ->
+                    client.soTimeout = 3000
+                    client.getOutputStream().write(req.toByteArray(StandardCharsets.US_ASCII))
+                    client.getOutputStream().flush()
+                    val resp = client.getInputStream().bufferedReader().readLine() ?: ""
+                    assertTrue("Expected 400 Bad Request, got: $resp", resp.startsWith("HTTP/1.1 400"))
+                }
+            }
+        } finally {
+            framingRuntime.stop()
+        }
+
+        val authUser = "alice"
+        val authPass = "s3cr3t!"
+        val goodBasic = java.util.Base64.getEncoder().encodeToString("$authUser:$authPass".toByteArray(StandardCharsets.UTF_8))
+        val badBasic = java.util.Base64.getEncoder().encodeToString("$authUser:wrong".toByteArray(StandardCharsets.UTF_8))
+        val hp = findFreePort()
+        val sp = findFreePort()
+        val rt =
+            ProxyServerRuntime(
+                config =
+                    ProxyRuntimeConfig(
+                        httpEnabled = true,
+                        httpPort = hp,
+                        socksEnabled = true,
+                        socksPort = sp,
+                        authEnabled = true,
+                        authUsername = authUser,
+                        authPassword = authPass,
+                    ),
+                transport = StubProxyTransport(),
+            )
+        rt.start()
+        try {
+            for ((hdr, expectPass) in listOf("" to false, "Proxy-Authorization: Basic $badBasic\r\n" to false, "Proxy-Authorization: Basic $goodBasic\r\n" to true)) {
+                Socket("127.0.0.1", hp).use { client ->
+                    client.soTimeout = 3000
+                    client.getOutputStream().write(
+                        "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n$hdr\r\n".toByteArray(StandardCharsets.US_ASCII),
+                    )
+                    client.getOutputStream().flush()
+                    val resp = client.getInputStream().bufferedReader().readLine() ?: ""
+                    if (expectPass) {
+                        assertTrue("Expected 200 or 503, got: $resp", resp.startsWith("HTTP/1.1 200") || resp.startsWith("HTTP/1.1 503"))
+                    } else {
+                        assertTrue("Expected 407, got: $resp", resp.startsWith("HTTP/1.1 407"))
+                    }
+                }
+            }
+            Socket("127.0.0.1", sp).use { client ->
+                client.soTimeout = 3000
+                client.getOutputStream().write(byteArrayOf(0x05, 0x01, 0x00))
+                client.getOutputStream().flush()
+                val reply = ByteArray(2)
+                assertEquals(2, client.getInputStream().read(reply))
+                assertEquals(0xff, reply[1].toInt() and 0xff)
+            }
+            for (pass in listOf("wrong", authPass)) {
+                Socket("127.0.0.1", sp).use { client ->
+                    client.soTimeout = 3000
+                    val out = client.getOutputStream()
+                    val inp = client.getInputStream()
+                    out.write(byteArrayOf(0x05, 0x01, 0x02))
+                    out.flush()
+                    val methodReply = ByteArray(2)
+                    assertEquals(2, inp.read(methodReply))
+                    assertEquals(0x02, methodReply[1].toInt() and 0xff)
+                    val u = authUser.toByteArray(StandardCharsets.UTF_8)
+                    val p = pass.toByteArray(StandardCharsets.UTF_8)
+                    out.write(byteArrayOf(0x01, u.size.toByte()) + u + byteArrayOf(p.size.toByte()) + p)
+                    out.flush()
+                    val authReply = ByteArray(2)
+                    assertEquals(2, inp.read(authReply))
+                    if (pass == authPass) {
+                        assertEquals(0x00, authReply[1].toInt() and 0xff)
+                    } else {
+                        assertTrue((authReply[1].toInt() and 0xff) != 0)
+                    }
+                }
+            }
+        } finally {
+            rt.stop()
+        }
+    }
+
+    @Test
+    fun stopWhileConnectInFlightCancelsActiveTransportSession() {
+        val awaitEntered = CountDownLatch(1)
+        val closeCalled = CountDownLatch(1)
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
+                            object : StubProxyTransportSession() {
+                                override val descriptor = ProxySessionDescriptor(77, request, System.currentTimeMillis())
+
+                                override fun awaitConnected(timeoutMs: Long) {
+                                    awaitEntered.countDown()
+                                    assertTrue(closeCalled.await(2, TimeUnit.SECONDS))
+                                    throw ProxyTransportException(ProxyTransportFailureReason.clientAborted, "stopped")
+                                }
+
+                                override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+
+                                override fun close() {
+                                    closeCalled.countDown()
+                                }
+                            }
+                    },
+                connectTimeoutMs = 5_000,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                val out = BufferedOutputStream(socket.getOutputStream())
+                out.write("CONNECT 198.51.100.2:443 HTTP/1.1\r\nHost: 198.51.100.2:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                assertTrue(awaitEntered.await(2, TimeUnit.SECONDS))
+                runtime.stop()
+                assertTrue(closeCalled.await(2, TimeUnit.SECONDS))
+            }
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun clientRstDuringAwaitConnectedCancelsPendingOpen() {
+        val awaitEntered = CountDownLatch(1)
+        val closeCalled = CountDownLatch(1)
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
+                            object : StubProxyTransportSession() {
+                                override val descriptor = ProxySessionDescriptor(88, request, System.currentTimeMillis())
+
+                                override fun awaitConnected(timeoutMs: Long) {
+                                    awaitEntered.countDown()
+                                    assertTrue(closeCalled.await(3, TimeUnit.SECONDS))
+                                    throw ProxyTransportException(ProxyTransportFailureReason.clientAborted, "rst")
+                                }
+
+                                override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+
+                                override fun close() {
+                                    closeCalled.countDown()
+                                }
+                            }
+                    },
+                connectTimeoutMs = 5_000,
+            )
+        runtime.start()
+        try {
+            val socket = Socket("127.0.0.1", port)
+            val out = BufferedOutputStream(socket.getOutputStream())
+            out.write("CONNECT 198.51.100.3:443 HTTP/1.1\r\nHost: 198.51.100.3:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            out.flush()
+            assertTrue(awaitEntered.await(2, TimeUnit.SECONDS))
+            // Force TCP RST on close.
+            socket.setSoLinger(true, 0)
+            socket.close()
+            assertTrue("Expected RST during awaitConnected to cancel session", closeCalled.await(3, TimeUnit.SECONDS))
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun clientHalfCloseDuringAwaitConnectedIsPreservedAndDeliversResponse() {
+        val awaitEntered = CountDownLatch(1)
+        val allowConnect = CountDownLatch(1)
+        val closedPrematurely = AtomicBoolean(false)
+        val connected = AtomicBoolean(false)
+        val observedClientEof = AtomicBoolean(false)
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
+                            object : StubProxyTransportSession() {
+                                override val descriptor = ProxySessionDescriptor(89, request, System.currentTimeMillis())
+
+                                override fun awaitConnected(timeoutMs: Long) {
+                                    awaitEntered.countDown()
+                                    assertTrue(allowConnect.await(3, TimeUnit.SECONDS))
+                                    connected.set(true)
+                                }
+
+                                override fun pumpBidirectional(client: ProxyClientConnection) {
+                                    observedClientEof.set(client.clientEofAlreadySeen)
+                                    client.output.write("srv-ok".toByteArray(StandardCharsets.US_ASCII))
+                                    client.output.flush()
+                                }
+
+                                override fun close() {
+                                    if (!connected.get()) closedPrematurely.set(true)
+                                }
+                            }
+                    },
+                connectTimeoutMs = 5_000,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+                out.write("CONNECT 198.51.100.4:443 HTTP/1.1\r\nHost: 198.51.100.4:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                assertTrue(awaitEntered.await(2, TimeUnit.SECONDS))
+                socket.shutdownOutput()
+                Thread.sleep(100)
+                allowConnect.countDown()
+                assertTrue(readResponse(inp).startsWith("HTTP/1.1 200 Connection Established"))
+                assertEquals("srv-ok", String(inp.readNBytes(6), StandardCharsets.US_ASCII))
+            }
+            assertFalse("Clean client FIN must not cancel pending connect", closedPrematurely.get())
+            assertTrue("Expected clientEofAlreadySeen=true", observedClientEof.get())
+        } finally {
+            allowConnect.countDown()
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun earlyPipelinedBytesDuringAwaitConnectedStayFifo() {
+        val awaitEntered = CountDownLatch(1)
+        val allowConnect = CountDownLatch(1)
+        val received = CopyOnWriteArrayList<String>()
+        val readDone = CountDownLatch(1)
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
+                            object : StubProxyTransportSession() {
+                                override val descriptor = ProxySessionDescriptor(90, request, System.currentTimeMillis())
+
+                                override fun awaitConnected(timeoutMs: Long) {
+                                    awaitEntered.countDown()
+                                    assertTrue(allowConnect.await(3, TimeUnit.SECONDS))
+                                }
+
+                                override fun pumpBidirectional(client: ProxyClientConnection) {
+                                    received.add(String(client.input.readNBytes(10), StandardCharsets.US_ASCII))
+                                    readDone.countDown()
+                                }
+
+                                override fun close() = Unit
+                            }
+                    },
+                connectTimeoutMs = 5_000,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+                out.write("CONNECT 198.51.100.5:443 HTTP/1.1\r\nHost: 198.51.100.5:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                assertTrue(awaitEntered.await(2, TimeUnit.SECONDS))
+                out.write("01234".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                Thread.sleep(50)
+                out.write("56789".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                allowConnect.countDown()
+                assertTrue(readResponse(inp).startsWith("HTTP/1.1 200 Connection Established"))
+                assertTrue(readDone.await(2, TimeUnit.SECONDS))
+            }
+            assertEquals(listOf("0123456789"), received)
+        } finally {
+            allowConnect.countDown()
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun stopDuringActiveWriteClosesSessionAndUnblocksClient() {
+        val writeEntered = CountDownLatch(1)
+        val backendClosed = CountDownLatch(1)
+        val writeExited = CountDownLatch(1)
+        val closedSessionId = java.util.concurrent.atomic.AtomicLong(-1L)
+        val blockingWriteBackend =
+            object : GvisorTcpBackend {
+                override fun open(
+                    expectedGen: Long,
+                    openId: Long,
+                    af: Int,
+                    remoteIp: ByteArray,
+                    port: Int,
+                    timeoutMs: Int,
+                ): Long = 77L
+
+                override fun read(sessionId: Long, maxLen: Int, timeoutMs: Int): ByteArray? {
+                    if (backendClosed.await(timeoutMs.toLong().coerceAtLeast(1L), TimeUnit.MILLISECONDS)) {
+                        throw java.io.IOException("gVisor TCP read failed: session closed locally.")
+                    }
+                    return null
+                }
+
+                override fun write(sessionId: Long, bytes: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int {
+                    assertEquals(77L, sessionId)
+                    assertEquals("ping", String(bytes, offset, length, StandardCharsets.US_ASCII))
+                    writeEntered.countDown()
+                    assertTrue(backendClosed.await(2, TimeUnit.SECONDS))
+                    writeExited.countDown()
+                    return -2
+                }
+
+                override fun close(sessionId: Long) {
+                    closedSessionId.set(sessionId)
+                    backendClosed.countDown()
+                }
+            }
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport = GvisorProxyTransport(backend = blockingWriteBackend, stackGeneration = 3L),
+                connectTimeoutMs = 5_000,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+                out.write("CONNECT 198.51.100.6:443 HTTP/1.1\r\nHost: 198.51.100.6:443\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                assertTrue(readResponse(inp).startsWith("HTTP/1.1 200 Connection Established"))
+                out.write("ping".toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+                assertTrue(writeEntered.await(2, TimeUnit.SECONDS))
+                runtime.stop()
+                assertTrue("Expected runtime.stop() to close session during blocked write", backendClosed.await(2, TimeUnit.SECONDS))
+                assertEquals(77L, closedSessionId.get())
+                assertTrue("Expected blocked upstream write to unblock after stop()", writeExited.await(2, TimeUnit.SECONDS))
+                val clientEnded =
+                    try {
+                        assertEquals(-1, inp.read())
+                        true
+                    } catch (e: SocketTimeoutException) {
+                        throw AssertionError("Client socket did not close after runtime.stop()", e)
+                    } catch (_: java.io.IOException) {
+                        true
+                    }
+                assertTrue(clientEnded)
+            }
+        } finally {
+            runtime.stop()
+        }
+    }
+}
+
+internal abstract class StubProxyTransportSession : ProxyTransportSession {
+    override fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray? = null
+
+    override fun writeClientBytes(bytes: ByteArray, timeoutMs: Int): Int = bytes.size
 }

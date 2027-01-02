@@ -193,27 +193,29 @@ static ssize_t proxy_queue_read(void *ctx, uint8_t *buf, size_t len) {
   pthread_mutex_lock(&queue->mutex);
   packet_node_t **outbound_head = (packet_node_t **)&queue->outbound_head;
   packet_node_t **outbound_tail = (packet_node_t **)&queue->outbound_tail;
-  packet_node_t *node = packet_queue_pop(outbound_head, outbound_tail);
-  proxy_queue_consume_signal(queue);
-  if (node == NULL) {
+  packet_node_t *head = *outbound_head;
+  if (head == NULL) {
+    proxy_queue_consume_signal(queue);
     pthread_mutex_unlock(&queue->mutex);
     errno = EAGAIN;
     return -1;
   }
+  if (head->len > len) {
+    pthread_mutex_unlock(&queue->mutex);
+    errno = EMSGSIZE;
+    return -1;
+  }
+  packet_node_t *node = packet_queue_pop(outbound_head, outbound_tail);
+  proxy_queue_consume_signal(queue);
   queue->outbound_count--;
   queue->outbound_bytes -= node->len;
-  const size_t original_len = node->len;
-  const size_t copy_len = node->len > len ? len : node->len;
+  const size_t copy_len = node->len;
   memcpy(buf, node->data, copy_len);
   if (queue->outbound_count > 0) {
     (void)proxy_queue_signal(queue);
   }
   pthread_mutex_unlock(&queue->mutex);
   free(node);
-  if (copy_len < original_len) {
-    errno = EMSGSIZE;
-    return -1;
-  }
   return (ssize_t)copy_len;
 }
 
@@ -318,7 +320,17 @@ int packet_endpoint_init_proxy_queue(packet_endpoint_t *endpoint, proxy_packet_q
     errno = EBUSY;
     return -1;
   }
-  if (pthread_cond_init(&ctx->inbound_cond, NULL) != 0) {
+  pthread_condattr_t cond_attr;
+  int attr_ready = (pthread_condattr_init(&cond_attr) == 0);
+  ctx->inbound_cond_monotonic = 0;
+  if (attr_ready && pthread_condattr_setclock(&cond_attr, CLOCK_MONOTONIC) == 0) {
+    ctx->inbound_cond_monotonic = 1;
+  }
+  int cond_rc = pthread_cond_init(&ctx->inbound_cond, ctx->inbound_cond_monotonic ? &cond_attr : NULL);
+  if (attr_ready) {
+    pthread_condattr_destroy(&cond_attr);
+  }
+  if (cond_rc != 0) {
     pthread_mutex_destroy(&ctx->mutex);
     errno = EBUSY;
     return -1;
@@ -366,7 +378,7 @@ void packet_endpoint_destroy_proxy_queue(proxy_packet_queue_ctx_t *ctx) {
   pthread_mutex_lock(&ctx->mutex);
   ctx->closing = 1;
   pthread_cond_broadcast(&ctx->inbound_cond);
-  /* Do not destroy condition variables while nativeReadProxyInboundPacket is still waking up. */
+  /* Do not destroy condition variables while tunnel_vpn_dns_dequeue_query_wait is still waking up. */
   while (ctx->inbound_waiters > 0) {
     pthread_cond_wait(&ctx->inbound_idle_cond, &ctx->mutex);
   }
@@ -413,15 +425,32 @@ int packet_endpoint_proxy_enqueue_outbound(proxy_packet_queue_ctx_t *ctx, const 
     errno = ENOBUFS;
     return -1;
   }
+  packet_node_t *prev_tail = (packet_node_t *)ctx->outbound_tail;
+  const size_t prev_high_water = ctx->outbound_high_water;
   packet_queue_push((packet_node_t **)&ctx->outbound_head, (packet_node_t **)&ctx->outbound_tail, node);
   ctx->outbound_count++;
   ctx->outbound_bytes += len;
   if (ctx->outbound_count > ctx->outbound_high_water)
     ctx->outbound_high_water = ctx->outbound_count;
   const int rc = (ctx->outbound_count == 1u) ? proxy_queue_signal(ctx) : 0;
-  pthread_mutex_unlock(&ctx->mutex);
-  if (rc != 0)
+  if (rc != 0) {
+    int saved_err = errno;
+    if (prev_tail == NULL) {
+      ctx->outbound_head = NULL;
+      ctx->outbound_tail = NULL;
+    } else {
+      prev_tail->next = NULL;
+      ctx->outbound_tail = prev_tail;
+    }
+    ctx->outbound_count--;
+    ctx->outbound_bytes -= len;
+    ctx->outbound_high_water = prev_high_water;
+    pthread_mutex_unlock(&ctx->mutex);
+    free(node);
+    errno = saved_err;
     return -1;
+  }
+  pthread_mutex_unlock(&ctx->mutex);
   return 0;
 }
 
@@ -443,7 +472,8 @@ ssize_t packet_endpoint_proxy_dequeue_inbound_wait(proxy_packet_queue_ctx_t *ctx
   if (ctx->inbound_head == NULL && !ctx->closing && timeout_ms > 0) {
     /* Timed waits reduce Kotlin-side polling latency without blocking tunnel shutdown indefinitely. */
     struct timespec deadline;
-    if (clock_gettime(CLOCK_REALTIME, &deadline) == 0) {
+    clockid_t clk = ctx->inbound_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    if (clock_gettime(clk, &deadline) == 0) {
       add_ms_to_timespec(&deadline, timeout_ms);
       ctx->inbound_waiters++;
       while (ctx->inbound_head == NULL && !ctx->closing) {
@@ -457,23 +487,24 @@ ssize_t packet_endpoint_proxy_dequeue_inbound_wait(proxy_packet_queue_ctx_t *ctx
       }
     }
   }
-  packet_node_t *node = packet_queue_pop((packet_node_t **)&ctx->inbound_head, (packet_node_t **)&ctx->inbound_tail);
-  if (node == NULL) {
+  packet_node_t *head = (packet_node_t *)ctx->inbound_head;
+  if (head == NULL) {
     const int closing = ctx->closing;
     pthread_mutex_unlock(&ctx->mutex);
     errno = closing ? ECANCELED : EAGAIN;
     return -1;
   }
-  ctx->inbound_count--;
-  ctx->inbound_bytes -= node->len;
-  const size_t copy_len = node->len > len ? len : node->len;
-  memcpy(buf, node->data, copy_len);
-  pthread_mutex_unlock(&ctx->mutex);
-  const size_t original_len = node->len;
-  free(node);
-  if (copy_len < original_len) {
+  if (head->len > len) {
+    pthread_mutex_unlock(&ctx->mutex);
     errno = EMSGSIZE;
     return -1;
   }
+  packet_node_t *node = packet_queue_pop((packet_node_t **)&ctx->inbound_head, (packet_node_t **)&ctx->inbound_tail);
+  ctx->inbound_count--;
+  ctx->inbound_bytes -= node->len;
+  const size_t copy_len = node->len;
+  memcpy(buf, node->data, copy_len);
+  pthread_mutex_unlock(&ctx->mutex);
+  free(node);
   return (ssize_t)copy_len;
 }

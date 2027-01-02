@@ -18,7 +18,8 @@
 #define NATIVE_TUNNEL_CONFIG_CLASS "io/github/evokelektrique/tunnelforge/NativeTunnelConfig"
 #define NATIVE_NEGOTIATED_TUNNEL_CLASS "io/github/evokelektrique/tunnelforge/NativeNegotiatedTunnel"
 #define NATIVE_NEGOTIATED_CTOR_SIG "(IZZ[I[I[I[BI[B[BI[BIIII)V"
-#define GVISOR_STATS_COUNT 17
+#define GVISOR_STATS_COUNT 20
+#define GVISOR_STACK_IO_BUF_BYTES 32768u
 
 static void throw_io_exception(JNIEnv *env, const char *message) {
   jclass clazz = (*env)->FindClass(env, "java/io/IOException");
@@ -342,8 +343,14 @@ static jint native_start_proxy_loop(JNIEnv *env, jclass clazz) {
   return (jint)tunnel_run_proxy_loop();
 }
 
-static jint native_gvisor_start(JNIEnv *env, jclass clazz, jintArray jclient_ipv4, jboolean jhas_ipv4,
-                                jbyteArray jclient_ipv6, jint jprefix_len, jboolean jhas_ipv6, jint mtu) {
+static jint native_wait_proxy_loop_ready(JNIEnv *env, jclass clazz, jint timeout_ms) {
+  (void)env;
+  (void)clazz;
+  return (jint)tunnel_proxy_wait_loop_ready((int)timeout_ms);
+}
+
+static jlong native_gvisor_start(JNIEnv *env, jclass clazz, jintArray jclient_ipv4, jboolean jhas_ipv4,
+                                 jbyteArray jclient_ipv6, jint jprefix_len, jboolean jhas_ipv6, jint mtu) {
   (void)clazz;
   uint8_t client_ipv4[4] = {0, 0, 0, 0};
   int has_ipv4 = (jhas_ipv4 == JNI_TRUE) ? 1 : 0;
@@ -365,7 +372,7 @@ static jint native_gvisor_start(JNIEnv *env, jclass clazz, jintArray jclient_ipv
       return -1;
     (*env)->GetByteArrayRegion(env, jclient_ipv6, 0, 16, (jbyte *)client_ipv6);
   }
-  return (jint)gvisor_bridge_start(client_ipv4, has_ipv4, client_ipv6, (int)jprefix_len, has_ipv6, (int)mtu);
+  return (jlong)gvisor_bridge_start(client_ipv4, has_ipv4, client_ipv6, (int)jprefix_len, has_ipv6, (int)mtu);
 }
 
 static void native_gvisor_stop(JNIEnv *env, jclass clazz) {
@@ -374,45 +381,10 @@ static void native_gvisor_stop(JNIEnv *env, jclass clazz) {
   gvisor_bridge_stop();
 }
 
-static jint native_gvisor_inject_inbound(JNIEnv *env, jclass clazz, jbyteArray jpacket) {
+static jlong native_gvisor_tcp_open_cancelable(JNIEnv *env, jclass clazz, jlong expected_gen, jlong open_id, jint af,
+                                               jbyteArray jremote_ip, jint port, jint timeout_ms) {
   (void)clazz;
-  if (jpacket == NULL)
-    return -1;
-  jsize len = (*env)->GetArrayLength(env, jpacket);
-  if (len <= 0)
-    return -1;
-  jbyte *bytes = (*env)->GetByteArrayElements(env, jpacket, NULL);
-  if (bytes == NULL)
-    return -1;
-  int rc = gvisor_bridge_inject_inbound((const uint8_t *)bytes, (size_t)len);
-  (*env)->ReleaseByteArrayElements(env, jpacket, bytes, JNI_ABORT);
-  return (jint)rc;
-}
-
-static jbyteArray native_gvisor_read_outbound(JNIEnv *env, jclass clazz, jint max_len, jint timeout_ms) {
-  (void)clazz;
-  if (max_len <= 0)
-    return NULL;
-  uint8_t *buf = (uint8_t *)malloc((size_t)max_len);
-  if (buf == NULL)
-    return NULL;
-  ssize_t n = gvisor_bridge_read_outbound(buf, (size_t)max_len, (int)timeout_ms);
-  if (n <= 0) {
-    free(buf);
-    return NULL;
-  }
-  jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
-  if (out != NULL) {
-    (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)buf);
-  }
-  free(buf);
-  return out;
-}
-
-static jint native_gvisor_tcp_open_cancelable(JNIEnv *env, jclass clazz, jint open_id, jint af, jbyteArray jremote_ip,
-                                              jint port, jint timeout_ms) {
-  (void)clazz;
-  if (open_id <= 0 || jremote_ip == NULL || (af != 4 && af != 6) || port <= 0 || port > 65535)
+  if (expected_gen <= 0 || open_id <= 0 || jremote_ip == NULL || (af != 4 && af != 6) || port <= 0 || port > 65535)
     return -1;
   jsize rlen = (*env)->GetArrayLength(env, jremote_ip);
   jsize need = (af == 6) ? 16 : 4;
@@ -420,25 +392,28 @@ static jint native_gvisor_tcp_open_cancelable(JNIEnv *env, jclass clazz, jint op
     return -1;
   uint8_t remote_ip[16] = {0};
   (*env)->GetByteArrayRegion(env, jremote_ip, 0, need, (jbyte *)remote_ip);
-  return (jint)gvisor_bridge_tcp_open_cancelable((int)open_id, (int)af, remote_ip, (uint16_t)port, (int)timeout_ms);
+  return (jlong)gvisor_bridge_tcp_open_cancelable((int64_t)expected_gen, (int64_t)open_id, (int)af, remote_ip,
+                                                  (uint16_t)port, (int)timeout_ms);
 }
 
-static jint native_gvisor_tcp_cancel_open(JNIEnv *env, jclass clazz, jint open_id) {
+static jint native_gvisor_tcp_cancel_open(JNIEnv *env, jclass clazz, jlong expected_gen, jlong open_id) {
   (void)env;
   (void)clazz;
-  return (jint)gvisor_bridge_tcp_cancel_open((int)open_id);
+  return (jint)gvisor_bridge_tcp_cancel_open((int64_t)expected_gen, (int64_t)open_id);
 }
 
-static jbyteArray native_gvisor_tcp_read(JNIEnv *env, jclass clazz, jint session_id, jint max_len, jint timeout_ms) {
+static jbyteArray native_gvisor_tcp_read(JNIEnv *env, jclass clazz, jlong session_id, jint max_len, jint timeout_ms) {
   (void)clazz;
   if (session_id <= 0 || max_len <= 0)
     return NULL;
-  uint8_t *buf = (uint8_t *)malloc((size_t)max_len);
+  uint8_t stack_buf[GVISOR_STACK_IO_BUF_BYTES];
+  uint8_t *buf = ((size_t)max_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)max_len);
   if (buf == NULL)
     return NULL;
-  ssize_t n = gvisor_bridge_tcp_read((int)session_id, buf, (size_t)max_len, (int)timeout_ms);
+  ssize_t n = gvisor_bridge_tcp_read((int64_t)session_id, buf, (size_t)max_len, (int)timeout_ms);
   if (n <= 0) {
-    free(buf);
+    if (buf != stack_buf)
+      free(buf);
     if (n == 0)
       return (*env)->NewByteArray(env, 0);
     if (n == -4)
@@ -456,92 +431,163 @@ static jbyteArray native_gvisor_tcp_read(JNIEnv *env, jclass clazz, jint session
   if (out != NULL) {
     (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)buf);
   }
-  free(buf);
+  if (buf != stack_buf)
+    free(buf);
   return out;
 }
 
-static jint native_gvisor_tcp_write(JNIEnv *env, jclass clazz, jint session_id, jbyteArray jbytes, jint timeout_ms) {
+static jint native_gvisor_tcp_write(JNIEnv *env, jclass clazz, jlong session_id, jbyteArray jbytes, jint offset,
+                                    jint length, jint timeout_ms) {
   (void)clazz;
   if (session_id <= 0 || jbytes == NULL)
     return -1;
-  jsize len = (*env)->GetArrayLength(env, jbytes);
-  if (len <= 0)
-    return 0;
-  jbyte *bytes = (*env)->GetByteArrayElements(env, jbytes, NULL);
-  if (bytes == NULL)
+  jsize arr_len = (*env)->GetArrayLength(env, jbytes);
+  if (offset < 0 || length < 0 || offset > arr_len || length > arr_len - offset)
     return -1;
-  ssize_t n = gvisor_bridge_tcp_write((int)session_id, (const uint8_t *)bytes, (size_t)len, (int)timeout_ms);
-  (*env)->ReleaseByteArrayElements(env, jbytes, bytes, JNI_ABORT);
+  if (length == 0)
+    return 0;
+  uint8_t stack_buf[GVISOR_STACK_IO_BUF_BYTES];
+  uint8_t *buf = ((size_t)length <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)length);
+  if (buf == NULL)
+    return -1;
+  (*env)->GetByteArrayRegion(env, jbytes, offset, length, (jbyte *)buf);
+  if ((*env)->ExceptionCheck(env)) {
+    if (buf != stack_buf)
+      free(buf);
+    return -1;
+  }
+  ssize_t n = gvisor_bridge_tcp_write((int64_t)session_id, buf, (size_t)length, (int)timeout_ms);
+  if (buf != stack_buf)
+    free(buf);
   return (jint)n;
 }
 
-static void native_gvisor_tcp_close(JNIEnv *env, jclass clazz, jint session_id) {
+static jint native_gvisor_tcp_close_write(JNIEnv *env, jclass clazz, jlong session_id) {
+  (void)env;
+  (void)clazz;
+  if (session_id <= 0)
+    return -1;
+  return (jint)gvisor_bridge_tcp_close_write((int64_t)session_id);
+}
+
+static void native_gvisor_tcp_close(JNIEnv *env, jclass clazz, jlong session_id) {
   (void)env;
   (void)clazz;
   if (session_id > 0)
-    gvisor_bridge_tcp_close((int)session_id);
+    gvisor_bridge_tcp_close((int64_t)session_id);
 }
 
-static jintArray native_gvisor_stats(JNIEnv *env, jclass clazz) {
+static jlong native_gvisor_udp_open(JNIEnv *env, jclass clazz, jlong expected_gen, jint ip_family) {
+  (void)env;
   (void)clazz;
-  int stats[GVISOR_STATS_COUNT] = {0};
+  if (expected_gen <= 0 || (ip_family != 4 && ip_family != 6))
+    return -1;
+  return (jlong)gvisor_bridge_udp_open((int64_t)expected_gen, (int)ip_family);
+}
+
+static jint native_gvisor_udp_send_to(JNIEnv *env, jclass clazz, jlong handle, jstring jdst_ip, jint dst_port,
+                                      jbyteArray jdata, jint offset, jint length, jint timeout_ms) {
+  (void)clazz;
+  if (handle <= 0 || jdst_ip == NULL || jdata == NULL || dst_port <= 0 || dst_port > 65535)
+    return -1;
+  jsize arr_len = (*env)->GetArrayLength(env, jdata);
+  if (offset < 0 || length < 0 || offset > arr_len || length > arr_len - offset)
+    return -1;
+  const char *dst_ip = get_utf_chars_safe(env, jdst_ip);
+  if (dst_ip == NULL)
+    return -1;
+  uint8_t stack_buf[GVISOR_STACK_IO_BUF_BYTES];
+  uint8_t *buf = stack_buf;
+  if (length > 0) {
+    if ((size_t)length > sizeof(stack_buf)) {
+      buf = (uint8_t *)malloc((size_t)length);
+      if (buf == NULL) {
+        (*env)->ReleaseStringUTFChars(env, jdst_ip, dst_ip);
+        return -1;
+      }
+    }
+    (*env)->GetByteArrayRegion(env, jdata, offset, length, (jbyte *)buf);
+    if ((*env)->ExceptionCheck(env)) {
+      if (buf != stack_buf)
+        free(buf);
+      (*env)->ReleaseStringUTFChars(env, jdst_ip, dst_ip);
+      return -1;
+    }
+  }
+  int rc = gvisor_bridge_udp_send_to((int64_t)handle, dst_ip, (uint16_t)dst_port, length > 0 ? buf : NULL,
+                                     (size_t)length, (int)timeout_ms);
+  if (buf != stack_buf)
+    free(buf);
+  (*env)->ReleaseStringUTFChars(env, jdst_ip, dst_ip);
+  return (jint)rc;
+}
+
+static jint native_gvisor_udp_recv_from(JNIEnv *env, jclass clazz, jlong handle, jbyteArray jout_buf,
+                                        jobjectArray jout_src_ip, jintArray jout_src_port, jint timeout_ms) {
+  (void)clazz;
+  if (handle <= 0 || jout_buf == NULL)
+    return -1;
+  jsize max_len = (*env)->GetArrayLength(env, jout_buf);
+  if (max_len <= 0)
+    return -1;
+  uint8_t stack_buf[GVISOR_STACK_IO_BUF_BYTES];
+  uint8_t *buf = ((size_t)max_len <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc((size_t)max_len);
+  if (buf == NULL)
+    return -1;
+  char src_ip[64] = {0};
+  int src_port = 0;
+  int n = gvisor_bridge_udp_recv_from((int64_t)handle, buf, (size_t)max_len, src_ip, sizeof(src_ip), &src_port,
+                                      (int)timeout_ms);
+  if (n >= 0) {
+    if (n > 0) {
+      (*env)->SetByteArrayRegion(env, jout_buf, 0, (jsize)n, (const jbyte *)buf);
+    }
+    if (!(*env)->ExceptionCheck(env) && jout_src_ip != NULL && (*env)->GetArrayLength(env, jout_src_ip) >= 1) {
+      jstring jip = (*env)->NewStringUTF(env, src_ip);
+      if (jip != NULL) {
+        (*env)->SetObjectArrayElement(env, jout_src_ip, 0, jip);
+        (*env)->DeleteLocalRef(env, jip);
+      }
+    }
+    if (!(*env)->ExceptionCheck(env) && jout_src_port != NULL && (*env)->GetArrayLength(env, jout_src_port) >= 1) {
+      jint p = (jint)src_port;
+      (*env)->SetIntArrayRegion(env, jout_src_port, 0, 1, &p);
+    }
+  }
+  if (buf != stack_buf)
+    free(buf);
+  return (jint)n;
+}
+
+static jint native_gvisor_udp_close(JNIEnv *env, jclass clazz, jlong handle) {
+  (void)env;
+  (void)clazz;
+  return (jint)gvisor_bridge_udp_close((int64_t)handle);
+}
+
+static jlongArray native_gvisor_stats(JNIEnv *env, jclass clazz) {
+  (void)clazz;
+  int64_t stats[GVISOR_STATS_COUNT] = {0};
   gvisor_bridge_stats(stats, GVISOR_STATS_COUNT);
-  jintArray out = (*env)->NewIntArray(env, GVISOR_STATS_COUNT);
+  jlongArray out = (*env)->NewLongArray(env, GVISOR_STATS_COUNT);
   if (out == NULL)
     return NULL;
-  (*env)->SetIntArrayRegion(env, out, 0, GVISOR_STATS_COUNT, stats);
+  jlong tmp[GVISOR_STATS_COUNT];
+  for (int i = 0; i < GVISOR_STATS_COUNT; i++) {
+    tmp[i] = (jlong)stats[i];
+  }
+  (*env)->SetLongArrayRegion(env, out, 0, GVISOR_STATS_COUNT, tmp);
   return out;
 }
 
-static jstring native_gvisor_open_diagnostics(JNIEnv *env, jclass clazz, jint open_id) {
+static jstring native_gvisor_open_diagnostics(JNIEnv *env, jclass clazz, jlong open_id) {
   (void)clazz;
   char buf[512];
-  int n = gvisor_bridge_open_diagnostics((int)open_id, buf, sizeof(buf));
+  int n = gvisor_bridge_open_diagnostics((int64_t)open_id, buf, sizeof(buf));
   if (n <= 0)
     return (*env)->NewStringUTF(env, "");
   buf[sizeof(buf) - 1u] = '\0';
   return (*env)->NewStringUTF(env, buf);
-}
-
-static jboolean native_is_proxy_packet_bridge_active(JNIEnv *env, jclass clazz) {
-  (void)env;
-  (void)clazz;
-  return tunnel_proxy_is_bridge_active() ? JNI_TRUE : JNI_FALSE;
-}
-
-static jint native_queue_proxy_outbound_packet(JNIEnv *env, jclass clazz, jbyteArray jpacket) {
-  (void)clazz;
-  if (jpacket == NULL)
-    return (jint)TUNNEL_EXIT_BAD_ARGS;
-  jsize len = (*env)->GetArrayLength(env, jpacket);
-  if (len <= 0)
-    return (jint)TUNNEL_EXIT_BAD_ARGS;
-  jbyte *bytes = (*env)->GetByteArrayElements(env, jpacket, NULL);
-  if (bytes == NULL)
-    return (jint)TUNNEL_EXIT_BAD_ARGS;
-  int rc = tunnel_proxy_enqueue_outbound_packet((const uint8_t *)bytes, (size_t)len);
-  (*env)->ReleaseByteArrayElements(env, jpacket, bytes, JNI_ABORT);
-  return (jint)rc;
-}
-
-static jbyteArray native_read_proxy_inbound_packet(JNIEnv *env, jclass clazz, jint max_len) {
-  (void)clazz;
-  if (max_len <= 0)
-    return NULL;
-  uint8_t *buf = (uint8_t *)malloc((size_t)max_len);
-  if (buf == NULL)
-    return NULL;
-  ssize_t n = tunnel_proxy_dequeue_inbound_packet_wait(buf, (size_t)max_len, 50);
-  if (n <= 0) {
-    free(buf);
-    return NULL;
-  }
-  jbyteArray out = (*env)->NewByteArray(env, (jsize)n);
-  if (out != NULL) {
-    (*env)->SetByteArrayRegion(env, out, 0, (jsize)n, (const jbyte *)buf);
-  }
-  free(buf);
-  return out;
 }
 
 static jint native_set_vpn_dns_intercept_ipv4(JNIEnv *env, jclass clazz, jstring jipv4) {
@@ -630,20 +676,21 @@ static int register_vpn_bridge(JNIEnv *env) {
        (void *)native_normalize_private_key_pem},
       {"nativeStartLoop", "(I)I", (void *)native_start_loop},
       {"nativeStartProxyLoop", "()I", (void *)native_start_proxy_loop},
-      {"nativeGvisorStart", "([IZ[BIZI)I", (void *)native_gvisor_start},
+      {"nativeWaitProxyLoopReady", "(I)I", (void *)native_wait_proxy_loop_ready},
+      {"nativeGvisorStart", "([IZ[BIZI)J", (void *)native_gvisor_start},
       {"nativeGvisorStop", "()V", (void *)native_gvisor_stop},
-      {"nativeGvisorInjectInbound", "([B)I", (void *)native_gvisor_inject_inbound},
-      {"nativeGvisorReadOutbound", "(II)[B", (void *)native_gvisor_read_outbound},
-      {"nativeGvisorTcpOpenCancelable", "(II[BII)I", (void *)native_gvisor_tcp_open_cancelable},
-      {"nativeGvisorTcpCancelOpen", "(I)I", (void *)native_gvisor_tcp_cancel_open},
-      {"nativeGvisorTcpRead", "(III)[B", (void *)native_gvisor_tcp_read},
-      {"nativeGvisorTcpWrite", "(I[BI)I", (void *)native_gvisor_tcp_write},
-      {"nativeGvisorTcpClose", "(I)V", (void *)native_gvisor_tcp_close},
-      {"nativeGvisorStats", "()[I", (void *)native_gvisor_stats},
-      {"nativeGvisorOpenDiagnostics", "(I)Ljava/lang/String;", (void *)native_gvisor_open_diagnostics},
-      {"nativeIsProxyPacketBridgeActive", "()Z", (void *)native_is_proxy_packet_bridge_active},
-      {"nativeQueueProxyOutboundPacket", "([B)I", (void *)native_queue_proxy_outbound_packet},
-      {"nativeReadProxyInboundPacket", "(I)[B", (void *)native_read_proxy_inbound_packet},
+      {"nativeGvisorTcpOpenCancelable", "(JJI[BII)J", (void *)native_gvisor_tcp_open_cancelable},
+      {"nativeGvisorTcpCancelOpen", "(JJ)I", (void *)native_gvisor_tcp_cancel_open},
+      {"nativeGvisorTcpRead", "(JII)[B", (void *)native_gvisor_tcp_read},
+      {"nativeGvisorTcpWrite", "(J[BIII)I", (void *)native_gvisor_tcp_write},
+      {"nativeGvisorTcpCloseWrite", "(J)I", (void *)native_gvisor_tcp_close_write},
+      {"nativeGvisorTcpClose", "(J)V", (void *)native_gvisor_tcp_close},
+      {"nativeGvisorUdpOpen", "(JI)J", (void *)native_gvisor_udp_open},
+      {"nativeGvisorUdpSendTo", "(JLjava/lang/String;I[BIII)I", (void *)native_gvisor_udp_send_to},
+      {"nativeGvisorUdpRecvFrom", "(J[B[Ljava/lang/String;[II)I", (void *)native_gvisor_udp_recv_from},
+      {"nativeGvisorUdpClose", "(J)I", (void *)native_gvisor_udp_close},
+      {"nativeGvisorStats", "()[J", (void *)native_gvisor_stats},
+      {"nativeGvisorOpenDiagnostics", "(J)Ljava/lang/String;", (void *)native_gvisor_open_diagnostics},
       {"nativeSetVpnDnsInterceptIpv4", "(Ljava/lang/String;)I", (void *)native_set_vpn_dns_intercept_ipv4},
       {"nativeSetVpnDnsInterceptIpv6", "(Ljava/lang/String;)I", (void *)native_set_vpn_dns_intercept_ipv6},
       {"nativeReadVpnDnsQuery", "(I)[B", (void *)native_read_vpn_dns_query},

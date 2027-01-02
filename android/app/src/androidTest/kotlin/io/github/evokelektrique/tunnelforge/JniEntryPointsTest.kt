@@ -2,7 +2,6 @@ package io.github.evokelektrique.tunnelforge
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -46,20 +45,26 @@ class JniEntryPointsTest {
 
     @Test
     fun nativeBridgeMethodsAreRegisteredAndCallable() {
-        assertFalse(VpnBridge.nativeIsProxyPacketBridgeActive())
-        assertNull(VpnBridge.nativeReadProxyInboundPacket(0))
+        assertTrue(VpnBridge.nativeWaitProxyLoopReady(0) <= 0)
         VpnBridge.nativeStopTunnel()
     }
 
     @Test
     fun nativeBridgeStartsAndStopsThePackagedGoStack() {
-        assertEquals(0, VpnBridge.nativeGvisorStart(intArrayOf(192, 0, 2, 1), true, null, 0, false, 1500))
+        val gen = VpnBridge.nativeGvisorStart(intArrayOf(192, 0, 2, 1), true, null, 0, false, 1500)
+        assertTrue("expected positive stack generation, got $gen", gen > 0L)
         try {
-            assertEquals(1, VpnBridge.nativeGvisorStats()[0])
-            assertNull(VpnBridge.nativeGvisorReadOutbound(1500, 0))
+            assertEquals(0, VpnBridge.nativeWaitProxyLoopReady(0))
+            val stats = VpnBridge.nativeGvisorStats()
+            assertEquals(20, stats.size)
+            assertEquals(1L, stats[0])
+            val udpHandle = VpnBridge.nativeGvisorUdpOpen(gen, 4)
+            assertTrue("expected positive UDP handle, got $udpHandle", udpHandle > 0L)
+            assertEquals(0, VpnBridge.nativeGvisorUdpClose(udpHandle))
         } finally {
             VpnBridge.nativeGvisorStop()
         }
-        assertEquals(0, VpnBridge.nativeGvisorStats()[0])
+        assertEquals(0L, VpnBridge.nativeGvisorStats()[0])
+        assertEquals(-1, VpnBridge.nativeWaitProxyLoopReady(0))
     }
 }

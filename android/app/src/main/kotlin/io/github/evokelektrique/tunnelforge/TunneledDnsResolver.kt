@@ -1,6 +1,7 @@
 package io.github.evokelektrique.tunnelforge
 
 import android.util.Log
+import java.io.Closeable
 import java.io.IOException
 import java.net.IDN
 import java.net.Inet4Address
@@ -9,24 +10,64 @@ import java.net.InetAddress
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.SecureRandom
+import java.util.LinkedHashMap
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
-import javax.net.ssl.SSLSocket
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 internal class TunneledDnsResolver(
-    private val bridge: TunneledOutboundPacketSink,
-    private val clientIpv4: String? = null,
     private val dnsServers: List<ResolvedDnsServerConfig>,
     private val openTunneledSocket: (ResolvedDnsServerConfig) -> Socket,
     private val logger: (Int, String) -> Unit,
-    private val clientIpv6: String? = null,
-    private val hasIpv4: Boolean = !clientIpv4.isNullOrBlank(),
-    private val hasIpv6: Boolean = !clientIpv6.isNullOrBlank(),
-) {
+    private val udpBackend: GvisorUdpBackend = VpnBridgeGvisorUdpBackend,
+    private val stackGeneration: Long = 1L,
+    private val hasIpv4: Boolean = true,
+    private val hasIpv6: Boolean = false,
+    private val clockMs: () -> Long = { System.nanoTime() / 1_000_000L },
+) : Closeable {
     private val secureRandom = SecureRandom()
-    private val pendingQueries = ConcurrentHashMap<Int, PendingDnsQuery>()
+    private val closed = AtomicBoolean(false)
+    private val cacheLock = Any()
+    private val cache =
+        object : LinkedHashMap<CacheKey, CacheEntry>(64, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<CacheKey, CacheEntry>): Boolean =
+                size > MAX_CACHE_ENTRIES
+        }
+    private val inFlightQueries = ConcurrentHashMap<CacheKey, CompletableFuture<FamilyQueryResult>>()
+    private val workerSeq = AtomicInteger(1)
+    private val executor =
+        ThreadPoolExecutor(
+            DNS_WORKER_THREADS,
+            DNS_WORKER_THREADS,
+            30L,
+            TimeUnit.SECONDS,
+            LinkedBlockingQueue(DNS_QUEUE_CAPACITY),
+            { runnable ->
+                Thread(runnable, "proxy-dns-worker-${workerSeq.getAndIncrement()}").apply {
+                    isDaemon = true
+                }
+            },
+        ).apply {
+            allowCoreThreadTimeOut(true)
+        }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        synchronized(cacheLock) {
+            cache.clear()
+        }
+        for ((key, future) in inFlightQueries) {
+            future.complete(FamilyQueryResult(error = IOException("DNS resolver closed.")))
+            inFlightQueries.remove(key, future)
+        }
+        executor.shutdownNow()
+    }
 
     @Throws(IOException::class)
     fun resolve(host: String, family: ProxyIpFamily = ProxyIpFamily.AUTO): String =
@@ -42,6 +83,7 @@ internal class TunneledDnsResolver(
 
     @Throws(IOException::class)
     fun resolveCandidates(host: String, family: ProxyIpFamily = ProxyIpFamily.AUTO): List<InetAddress> {
+        if (closed.get()) throw IOException("DNS resolver is closed.")
         val trimmed = host.trim()
         val allowV4 = hasIpv4 && family != ProxyIpFamily.IPV6
         val allowV6 = hasIpv6 && family != ProxyIpFamily.IPV4
@@ -63,11 +105,24 @@ internal class TunneledDnsResolver(
         if (queryOrder.isEmpty()) {
             throw IOException("No active tunnel address family available for DNS resolution.")
         }
+        val waitMs =
+            maxOf(COALESCED_WAIT_MS, dnsServers.size * PER_SERVER_WAIT_MS)
+                .coerceAtMost(MAX_SINGLE_FAMILY_WAIT_MS)
         val results =
             if (queryOrder.size == 1) {
-                listOf(resolveFamily(queryHost, queryOrder.first()))
+                val future = startFamilyQuery(queryHost, queryOrder.first())
+                val singleResult =
+                    try {
+                        future.get(waitMs, TimeUnit.MILLISECONDS)
+                    } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        FamilyQueryResult(error = IOException("DNS lookup interrupted for $queryHost."))
+                    } catch (_: Exception) {
+                        FamilyQueryResult(error = IOException("Tunneled DNS lookup timed out for $queryHost."))
+                    }
+                listOf(singleResult)
             } else {
-                resolveFamiliesConcurrently(queryHost, queryOrder)
+                resolveFamiliesConcurrently(queryHost, queryOrder, waitMs)
             }
         val resolvedAll = mutableListOf<InetAddress>()
         val seenIps = linkedSetOf<String>()
@@ -90,47 +145,105 @@ internal class TunneledDnsResolver(
         throw lastError ?: IOException("Tunneled DNS lookup timed out for $queryHost.")
     }
 
-    private data class FamilyQueryResult(
+    internal data class FamilyQueryResult(
         val addresses: List<InetAddress> = emptyList(),
         val error: IOException? = null,
     )
 
+    private data class CacheKey(val host: String, val qType: Int)
+
+    private data class CacheEntry(val result: FamilyQueryResult, val expiresAtMs: Long)
+
+    private fun lookupCache(key: CacheKey): FamilyQueryResult? {
+        val now = clockMs()
+        synchronized(cacheLock) {
+            val entry = cache[key] ?: return null
+            if (now >= entry.expiresAtMs) {
+                cache.remove(key)
+                return null
+            }
+            return entry.result
+        }
+    }
+
+    private fun storeCache(key: CacheKey, result: FamilyQueryResult, ttlSeconds: Long) {
+        if (ttlSeconds <= 0L || closed.get()) return
+        val boundedTtl = ttlSeconds.coerceAtMost(MAX_CACHE_TTL_SECONDS)
+        val expiresAt = clockMs() + boundedTtl * 1_000L
+        synchronized(cacheLock) {
+            if (!closed.get()) {
+                cache[key] = CacheEntry(result = result, expiresAtMs = expiresAt)
+            }
+        }
+    }
+
+    private fun startFamilyQuery(queryHost: String, qType: Int): CompletableFuture<FamilyQueryResult> {
+        val key = CacheKey(queryHost, qType)
+        lookupCache(key)?.let { return CompletableFuture.completedFuture(it) }
+
+        val created = CompletableFuture<FamilyQueryResult>()
+        val existing = inFlightQueries.putIfAbsent(key, created)
+        if (existing != null) {
+            return existing
+        }
+        try {
+            executor.execute {
+                try {
+                    val resolved = resolveFamily(queryHost, qType, key)
+                    created.complete(resolved)
+                } catch (t: Throwable) {
+                    val wrapped = IOException(t.message ?: "DNS lookup failed for $queryHost.", t)
+                    created.complete(FamilyQueryResult(error = wrapped))
+                } finally {
+                    inFlightQueries.remove(key, created)
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            inFlightQueries.remove(key, created)
+            val msg = if (closed.get()) "DNS resolver closed." else "Tunneled DNS resolver overloaded."
+            created.complete(FamilyQueryResult(error = IOException(msg)))
+        }
+        return created
+    }
+
     private fun resolveFamiliesConcurrently(
         queryHost: String,
         queryOrder: List<Int>,
+        waitMs: Long,
     ): List<FamilyQueryResult> {
-        val slots = Array(queryOrder.size) { AtomicReference<FamilyQueryResult?>(null) }
         val allDone = CountDownLatch(queryOrder.size)
         val firstSuccess = CountDownLatch(1)
-        val threads =
-            queryOrder.mapIndexed { index, qType ->
-                Thread(
-                    {
-                        val result = resolveFamily(queryHost, qType)
-                        slots[index].set(result)
-                        if (result.addresses.isNotEmpty()) {
+        val futures =
+            queryOrder.map { qType ->
+                startFamilyQuery(queryHost, qType).also { future ->
+                    future.whenComplete { result, _ ->
+                        if (result != null && result.addresses.isNotEmpty()) {
                             firstSuccess.countDown()
                         }
                         allDone.countDown()
-                    },
-                    "proxy-dns-q$qType",
-                ).apply {
-                    isDaemon = true
-                    start()
+                    }
                 }
             }
-        while (true) {
-            if (allDone.await(50, TimeUnit.MILLISECONDS)) break
-            if (firstSuccess.count == 0L) {
-                allDone.await(SECONDARY_FAMILY_GRACE_MS, TimeUnit.MILLISECONDS)
+        val deadlineMs = System.nanoTime() / 1_000_000L + waitMs
+        while (!closed.get()) {
+            val remainingMs = deadlineMs - System.nanoTime() / 1_000_000L
+            if (remainingMs <= 0L) break
+            try {
+                if (allDone.await(minOf(50L, remainingMs), TimeUnit.MILLISECONDS)) break
+                if (firstSuccess.count == 0L) {
+                    val graceMs = minOf(SECONDARY_FAMILY_GRACE_MS, (deadlineMs - System.nanoTime() / 1_000_000L).coerceAtLeast(0L))
+                    allDone.await(graceMs, TimeUnit.MILLISECONDS)
+                    break
+                }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
                 break
             }
-            if (threads.none { it.isAlive }) break
         }
-        return slots.map { it.get() ?: FamilyQueryResult() }
+        return futures.map { it.getNow(null) ?: FamilyQueryResult() }
     }
 
-    private fun resolveFamily(queryHost: String, qType: Int): FamilyQueryResult {
+    private fun resolveFamily(queryHost: String, qType: Int, cacheKey: CacheKey): FamilyQueryResult {
         val addresses = mutableListOf<InetAddress>()
         var lastError: IOException? = null
         var lastRetryableMessage: String? = null
@@ -138,19 +251,23 @@ internal class TunneledDnsResolver(
             when (val outcome = queryServer(queryHost, dnsServer, qType)) {
                 is QueryOutcome.Success -> {
                     addresses.addAll(outcome.resolvedAddresses)
+                    val result = FamilyQueryResult(addresses = addresses.toList())
+                    storeCache(cacheKey, result, outcome.cacheTtlSeconds)
                     logger(
                         Log.DEBUG,
-                        "proxy dns resolved host=$queryHost qtype=$qType count=${outcome.resolvedAddresses.size} first=${outcome.resolvedAddresses.first().hostAddress} server=${dnsServer.host}[${dnsServer.protocol.shortLabel}]=>${dnsServer.resolvedIp.ifEmpty { dnsServer.resolvedIpv4 }}",
+                        "proxy dns resolved host=$queryHost qtype=$qType count=${outcome.resolvedAddresses.size} ttl=${outcome.cacheTtlSeconds}s first=${outcome.resolvedAddresses.first().hostAddress} server=${dnsServer.host}[${dnsServer.protocol.shortLabel}]=>${dnsServer.resolvedIp.ifEmpty { dnsServer.resolvedIpv4 }}",
                     )
-                    break
+                    return result
                 }
                 is QueryOutcome.TerminalFailure -> {
-                    lastError = IOException(outcome.message)
+                    val result = FamilyQueryResult(error = IOException(outcome.message))
+                    storeCache(cacheKey, result, outcome.cacheTtlSeconds)
+                    lastError = result.error
                     logger(
                         Log.WARN,
-                        "proxy dns negative host=$queryHost qtype=$qType server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}",
+                        "proxy dns negative host=$queryHost qtype=$qType ttl=${outcome.cacheTtlSeconds}s server=${dnsServer.host}[${dnsServer.protocol.shortLabel}] reason=${outcome.message}",
                     )
-                    break
+                    return result
                 }
                 is QueryOutcome.RetryableFailure -> {
                     lastRetryableMessage = outcome.message
@@ -168,57 +285,27 @@ internal class TunneledDnsResolver(
         return FamilyQueryResult(addresses = addresses, error = lastError)
     }
 
-    fun handleInboundPacket(ipv4: ParsedIpv4Packet, udp: ParsedUdpDatagram, packet: ByteArray): Boolean =
-        handleInboundSource(ipv4.sourceIp, udp, packet)
-
-    fun handleInboundPacket(ipv6: ParsedIpv6Packet, udp: ParsedUdpDatagram, packet: ByteArray): Boolean =
-        handleInboundSource(ipv6.sourceIp, udp, packet)
-
-    private fun handleInboundSource(sourceIp: String, udp: ParsedUdpDatagram, packet: ByteArray): Boolean {
-        val query = pendingQueries[udp.destinationPort] ?: return false
-        val canonicalSource = sourceIp.toIpLiteralOrNull() ?: sourceIp
-        if (canonicalSource != query.serverIp || udp.sourcePort != query.expectedPort) {
-            logger(
-                Log.DEBUG,
-                "proxy dns ignore source=$canonicalSource:${udp.sourcePort} expected=${query.serverIp}:${query.expectedPort} sport=${query.sourcePort}",
-            )
-            return false
-        }
-        if (udp.payloadLength < DNS_HEADER_LEN) {
-            return false
-        }
-        val responseTxId = readUint16(packet, udp.payloadOffset)
-        if (responseTxId != query.txId) {
-            logger(
-                Log.DEBUG,
-                "proxy dns ignore txid mismatch got=$responseTxId expected=${query.txId} sport=${query.sourcePort}",
-            )
-            return false
-        }
-        val payload = packet.copyOfRange(udp.payloadOffset, udp.payloadOffset + udp.payloadLength)
-        query.completePayload(payload)
-        return true
-    }
-
     private fun queryServer(host: String, dnsServer: ResolvedDnsServerConfig, qType: Int): QueryOutcome {
         return try {
             val txId = secureRandom.nextInt(0x10000)
             val payload = buildQueryPayload(txId, host, qType)
             val responsePayload =
                 when (dnsServer.protocol) {
-                    DnsProtocol.dnsOverUdp -> exchangeUdp(payload, host, dnsServer)
+                    DnsProtocol.dnsOverUdp -> exchangeUdp(payload, host, dnsServer, txId, qType)
                     DnsProtocol.dnsOverTcp -> exchangeTcp(payload, dnsServer)
                     DnsProtocol.dnsOverTls -> exchangeTls(payload, dnsServer)
                     DnsProtocol.dnsOverHttps -> exchangeHttps(payload, dnsServer)
                 }
-            val response = parseResponse(responsePayload, txId, qType)
+            val response = parseResponse(responsePayload, txId, host, qType)
             when {
                 response == null ->
                     QueryOutcome.RetryableFailure("Unexpected DNS response for $host from ${dnsServer.host}.")
-                response.answerAddresses.isNotEmpty() -> QueryOutcome.Success(response.answerAddresses)
+                response.answerAddresses.isNotEmpty() ->
+                    QueryOutcome.Success(response.answerAddresses, response.cacheTtlSeconds)
                 response.terminalFailure ->
                     QueryOutcome.TerminalFailure(
-                        response.failureMessage ?: "DNS lookup failed for $host.",
+                        message = response.failureMessage ?: "DNS lookup failed for $host.",
+                        cacheTtlSeconds = response.cacheTtlSeconds,
                     )
                 else ->
                     QueryOutcome.RetryableFailure(
@@ -235,6 +322,8 @@ internal class TunneledDnsResolver(
         payload: ByteArray,
         host: String,
         dnsServer: ResolvedDnsServerConfig,
+        txId: Int,
+        qType: Int,
     ): ByteArray {
         val candidates = dnsServer.ipCandidates
         var lastError: IOException? = null
@@ -242,61 +331,74 @@ internal class TunneledDnsResolver(
             val targetIp = rawTargetIp.toIpLiteralOrNull() ?: rawTargetIp
             val isV6 = targetIp.toIpv6LiteralOrNull() != null
             if ((isV6 && !hasIpv6) || (!isV6 && !hasIpv4)) continue
-            val txId = readUint16(payload, 0)
-            val query =
-                PendingDnsQuery(
-                    txId = txId,
-                    host = host,
-                    serverIp = targetIp,
-                    expectedPort = dnsServer.port,
-                )
-            val sourcePort = allocateAndRegisterQuery(query)
-            query.sourcePort = sourcePort
+            val af = if (isV6) 6 else 4
+            val handle = udpBackend.open(stackGeneration, af)
+            if (handle <= 0L) {
+                lastError = IOException("gVisor DNS UDP open failed code=$handle for $targetIp.")
+                continue
+            }
             logger(
                 Log.DEBUG,
-                "proxy dns start host=$host server=${dnsServer.host}[UDP] ip=$targetIp txid=$txId sport=$sourcePort dport=${dnsServer.port}",
+                "proxy dns start host=$host server=${dnsServer.host}[UDP] ip=$targetIp txid=$txId dport=${dnsServer.port}",
             )
-            val packet =
-                if (isV6) {
-                    val src6 = clientIpv6 ?: run {
-                        pendingQueries.remove(sourcePort, query)
-                        throw IOException("Tunnel IPv6 address missing for IPv6 UDP DNS.")
-                    }
-                    UdpPacketBuilder.buildIpv6UdpPacket(
-                        sourceIp = src6,
-                        destinationIp = targetIp,
-                        sourcePort = sourcePort,
-                        destinationPort = dnsServer.port,
-                        payload = payload,
-                    )
-                } else {
-                    val src4 = clientIpv4 ?: run {
-                        pendingQueries.remove(sourcePort, query)
-                        throw IOException("Tunnel IPv4 address missing for IPv4 UDP DNS.")
-                    }
-                    UdpPacketBuilder.buildIpv4UdpPacket(
-                        sourceIp = src4,
-                        destinationIp = targetIp,
-                        sourcePort = sourcePort,
-                        destinationPort = dnsServer.port,
-                        payload = payload,
-                    )
-                }
+            val recvBuf = ByteArray(MAX_UDP_DNS_BYTES)
             try {
                 for (attempt in 0 until MAX_QUERY_ATTEMPTS) {
-                    if (!bridge.queueOutboundPacket(packet)) {
-                        throw IOException("Failed to queue tunneled DNS query for $host.")
+                    if (closed.get()) throw IOException("DNS resolver closed.")
+                    val sent =
+                        udpBackend.sendTo(
+                            handle = handle,
+                            dstIp = targetIp,
+                            dstPort = dnsServer.port,
+                            data = payload,
+                            offset = 0,
+                            length = payload.size,
+                            timeoutMs = SEND_TIMEOUT_MS,
+                        )
+                    if (sent < 0) {
+                        throw IOException("Failed to send tunneled DNS query for $host code=$sent.")
                     }
-                    logger(
-                        Log.DEBUG,
-                        "proxy dns query host=$host server=${dnsServer.host}[UDP] sport=$sourcePort attempt=${attempt + 1}",
-                    )
-                    if (query.await(RESPONSE_WAIT_MS)) break
+                    val deadlineMs = clockMs() + RESPONSE_WAIT_MS
+                    while (!closed.get()) {
+                        val remainingMs = deadlineMs - clockMs()
+                        if (remainingMs <= 0L) break
+                        val recv = udpBackend.recvFrom(handle, recvBuf, remainingMs.toInt()) ?: break
+                        val canonicalSource = recv.sourceIp.toIpLiteralOrNull() ?: recv.sourceIp
+                        if (canonicalSource != targetIp || recv.sourcePort != dnsServer.port) {
+                            logger(
+                                Log.DEBUG,
+                                "proxy dns ignore source=$canonicalSource:${recv.sourcePort} expected=$targetIp:${dnsServer.port}",
+                            )
+                            if (clockMs() >= deadlineMs) break
+                            continue
+                        }
+                        if (recv.length < DNS_HEADER_LEN) {
+                            if (clockMs() >= deadlineMs) break
+                            continue
+                        }
+                        val respBytes = recvBuf.copyOf(recv.length)
+                        if (readUint16(respBytes, 0) != txId) {
+                            logger(
+                                Log.DEBUG,
+                                "proxy dns ignore txid mismatch got=${readUint16(respBytes, 0)} expected=$txId",
+                            )
+                            if (clockMs() >= deadlineMs) break
+                            continue
+                        }
+                        if (!responseQuestionMatches(respBytes, host, qType)) {
+                            logger(
+                                Log.DEBUG,
+                                "proxy dns ignore question mismatch host=$host qtype=$qType",
+                            )
+                            if (clockMs() >= deadlineMs) break
+                            continue
+                        }
+                        return respBytes
+                    }
                 }
-                query.responsePayload?.let { return it }
                 lastError = IOException("Tunneled DNS lookup timed out for $host.")
             } finally {
-                pendingQueries.remove(sourcePort, query)
+                runCatching { udpBackend.close(handle) }
             }
         }
         throw lastError ?: IOException("No compatible DNS server IP available for ${dnsServer.host}.")
@@ -324,18 +426,6 @@ internal class TunneledDnsResolver(
             }
         }
 
-    private fun allocateAndRegisterQuery(query: PendingDnsQuery): Int {
-        val span = MAX_SOURCE_PORT - INITIAL_SOURCE_PORT + 1
-        val maxAttempts = minOf(span, MAX_PORT_ALLOC_ATTEMPTS)
-        repeat(maxAttempts) {
-            val candidate = INITIAL_SOURCE_PORT + secureRandom.nextInt(span)
-            if (pendingQueries.putIfAbsent(candidate, query) == null) {
-                return candidate
-            }
-        }
-        throw IOException("Exhausted ephemeral UDP source ports for tunneled DNS.")
-    }
-
     @Throws(IOException::class)
     private fun canonicalizeHostname(host: String): String {
         val trimmed = host.trim().trimEnd('.')
@@ -344,7 +434,7 @@ internal class TunneledDnsResolver(
         }
         return try {
             IDN.toASCII(trimmed).lowercase()
-        } catch (e: IllegalArgumentException) {
+        } catch (_: IllegalArgumentException) {
             throw IOException("Invalid hostname: $host")
         }
     }
@@ -378,7 +468,24 @@ internal class TunneledDnsResolver(
         return payload
     }
 
-    private fun parseResponse(payload: ByteArray, expectedTxId: Int, expectedType: Int): ParsedDnsResponse? {
+    private fun responseQuestionMatches(payload: ByteArray, expectedHost: String, expectedType: Int): Boolean {
+        if (payload.size < DNS_HEADER_LEN) return false
+        val qdCount = readUint16(payload, 4)
+        if (qdCount != 1) return false
+        val nameResult = readName(payload, DNS_HEADER_LEN) ?: return false
+        val afterName = nameResult.second
+        if (afterName + 4 > payload.size) return false
+        val qType = readUint16(payload, afterName)
+        val qClass = readUint16(payload, afterName + 2)
+        return qType == expectedType && qClass == CLASS_IN && nameResult.first.equals(expectedHost, ignoreCase = true)
+    }
+
+    private fun parseResponse(
+        payload: ByteArray,
+        expectedTxId: Int,
+        expectedHost: String,
+        expectedType: Int,
+    ): ParsedDnsResponse? {
         if (payload.size < DNS_HEADER_LEN) return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
         val txId = readUint16(payload, 0)
         if (txId != expectedTxId) return null
@@ -387,23 +494,50 @@ internal class TunneledDnsResolver(
         if (!isResponse) return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
         val isTruncated = (flags and 0x0200) != 0
         val rcode = flags and 0x000f
-        if (rcode != 0) {
-            return ParsedDnsResponse(
-                failureMessage = "DNS response code $rcode.",
-                terminalFailure = isAuthoritativeNegativeRcode(rcode),
-            )
-        }
         val questionCount = readUint16(payload, 4)
         val answerCount = readUint16(payload, 6)
+        val authorityCount = readUint16(payload, 8)
         var offset = DNS_HEADER_LEN
-        repeat(questionCount) {
-            offset = skipName(payload, offset) ?: return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
+        for (qIdx in 0 until questionCount) {
+            val nameResult = readName(payload, offset)
+                ?: return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
+            offset = nameResult.second
             if (offset + 4 > payload.size) {
                 return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
             }
+            if (qIdx == 0) {
+                val qType = readUint16(payload, offset)
+                val qClass = readUint16(payload, offset + 2)
+                if (qType != expectedType || qClass != CLASS_IN || !nameResult.first.equals(expectedHost, ignoreCase = true)) {
+                    return null
+                }
+            }
             offset += 4
         }
+        if (rcode != 0) {
+            if (rcode == DNS_RCODE_NXDOMAIN) {
+                val negTtl =
+                    if (isTruncated) {
+                        0L
+                    } else {
+                        skipResourceRecords(payload, offset, answerCount)?.let { authOffset ->
+                            extractSoaNegativeTtlSeconds(payload, authOffset, authorityCount)
+                        } ?: 0L
+                    }
+                return ParsedDnsResponse(
+                    failureMessage = "DNS response code $rcode.",
+                    terminalFailure = true,
+                    cacheTtlSeconds = negTtl,
+                )
+            }
+            return ParsedDnsResponse(
+                failureMessage = "DNS response code $rcode.",
+                terminalFailure = false,
+                cacheTtlSeconds = 0L,
+            )
+        }
         val answers = mutableListOf<InetAddress>()
+        var minAnswerTtl: Long? = null
         repeat(answerCount) {
             offset = skipName(payload, offset) ?: return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
             if (offset + 10 > payload.size) {
@@ -411,22 +545,38 @@ internal class TunneledDnsResolver(
             }
             val type = readUint16(payload, offset)
             val recordClass = readUint16(payload, offset + 2)
+            val rrTtl = readUint32(payload, offset + 4)
             val rdLength = readUint16(payload, offset + 8)
             offset += 10
             if (offset + rdLength > payload.size) {
                 return ParsedDnsResponse(failureMessage = "Malformed tunneled DNS response.")
             }
-            if (recordClass == CLASS_IN && type == TYPE_A && expectedType == TYPE_A && rdLength == 4) {
-                answers.add(InetAddress.getByAddress(payload.copyOfRange(offset, offset + 4)))
-            }
-            if (recordClass == CLASS_IN && type == TYPE_AAAA && expectedType == TYPE_AAAA && rdLength == 16) {
-                answers.add(InetAddress.getByAddress(payload.copyOfRange(offset, offset + 16)))
+            if (recordClass == CLASS_IN &&
+                ((type == TYPE_A && expectedType == TYPE_A && rdLength == 4) ||
+                    (type == TYPE_AAAA && expectedType == TYPE_AAAA && rdLength == 16))
+            ) {
+                answers.add(InetAddress.getByAddress(payload.copyOfRange(offset, offset + rdLength)))
+                minAnswerTtl = minAnswerTtl?.let { minOf(it, rrTtl) } ?: rrTtl
+            } else if (recordClass == CLASS_IN && type == TYPE_CNAME) {
+                minAnswerTtl = minAnswerTtl?.let { minOf(it, rrTtl) } ?: rrTtl
             }
             offset += rdLength
         }
         if (answers.isNotEmpty()) {
-            return ParsedDnsResponse(answerAddresses = answers)
+            val cacheTtl =
+                if (isTruncated) {
+                    0L
+                } else {
+                    (minAnswerTtl ?: 0L).coerceAtMost(MAX_CACHE_TTL_SECONDS)
+                }
+            return ParsedDnsResponse(answerAddresses = answers, cacheTtlSeconds = cacheTtl)
         }
+        val negTtl =
+            if (isTruncated) {
+                0L
+            } else {
+                extractSoaNegativeTtlSeconds(payload, offset, authorityCount)
+            }
         return ParsedDnsResponse(
             failureMessage =
                 if (isTruncated) {
@@ -435,23 +585,93 @@ internal class TunneledDnsResolver(
                     "No ${if (expectedType == TYPE_AAAA) "IPv6" else "IPv4"} DNS answer returned."
                 },
             terminalFailure = !isTruncated,
+            cacheTtlSeconds = negTtl,
         )
     }
 
-    private fun skipName(payload: ByteArray, start: Int): Int? {
+    private fun skipResourceRecords(payload: ByteArray, startOffset: Int, count: Int): Int? {
+        var offset = startOffset
+        repeat(count) {
+            offset = skipName(payload, offset) ?: return null
+            if (offset + 10 > payload.size) return null
+            val rdLength = readUint16(payload, offset + 8)
+            offset += 10
+            if (offset + rdLength > payload.size) return null
+            offset += rdLength
+        }
+        return offset
+    }
+
+    // RFC 2308 §5: negative caching requires an Authority SOA record and uses min(SOA RR TTL, SOA MINIMUM).
+    private fun extractSoaNegativeTtlSeconds(payload: ByteArray, startOffset: Int, authorityCount: Int): Long {
+        var offset = startOffset
+        repeat(authorityCount) {
+            offset = skipName(payload, offset) ?: return 0L
+            if (offset + 10 > payload.size) return 0L
+            val type = readUint16(payload, offset)
+            val recordClass = readUint16(payload, offset + 2)
+            val rrTtl = readUint32(payload, offset + 4)
+            val rdLength = readUint16(payload, offset + 8)
+            val rdataStart = offset + 10
+            val rdataEnd = rdataStart + rdLength
+            if (rdataEnd > payload.size) return 0L
+            if (recordClass == CLASS_IN && type == TYPE_SOA) {
+                var rdataPos = skipNameBounded(payload, rdataStart, rdataEnd) ?: return 0L
+                rdataPos = skipNameBounded(payload, rdataPos, rdataEnd) ?: return 0L
+                if (rdataPos + 20 > rdataEnd) return 0L
+                val soaMinimum = readUint32(payload, rdataPos + 16)
+                val negTtl = minOf(rrTtl, soaMinimum, MAX_CACHE_TTL_SECONDS)
+                return if (negTtl > 0L) negTtl else 0L
+            }
+            offset = rdataEnd
+        }
+        return 0L
+    }
+
+    private fun readName(payload: ByteArray, start: Int): Pair<String, Int>? {
+        val labels = mutableListOf<String>()
         var offset = start
+        var endOffset = -1
         var jumps = 0
         while (offset < payload.size) {
             val len = payload[offset].toInt() and 0xff
-            if (len == 0) return offset + 1
+            if (len == 0) {
+                if (endOffset < 0) endOffset = offset + 1
+                return labels.joinToString(".") to endOffset
+            }
             if ((len and 0xc0) == 0xc0) {
                 if (offset + 1 >= payload.size) return null
+                val ptr = ((len and 0x3f) shl 8) or (payload[offset + 1].toInt() and 0xff)
+                if (endOffset < 0) endOffset = offset + 2
+                if (ptr >= payload.size || ++jumps > MAX_NAME_JUMPS) return null
+                offset = ptr
+                continue
+            }
+            if ((len and 0xc0) != 0 || len > MAX_DNS_LABEL_LEN) return null
+            if (offset + 1 + len > payload.size) return null
+            labels.add(String(payload, offset + 1, len, StandardCharsets.US_ASCII))
+            offset += 1 + len
+            if (labels.size > MAX_NAME_LABELS) return null
+        }
+        return null
+    }
+
+    private fun skipName(payload: ByteArray, start: Int): Int? = skipNameBounded(payload, start, payload.size)
+
+    private fun skipNameBounded(payload: ByteArray, start: Int, limit: Int): Int? {
+        var offset = start
+        var labels = 0
+        while (offset < limit) {
+            val len = payload[offset].toInt() and 0xff
+            if (len == 0) return offset + 1
+            if ((len and 0xc0) == 0xc0) {
+                if (offset + 1 >= limit) return null
                 return offset + 2
             }
-            if ((len and 0xc0) != 0 || len > 63) return null
+            if ((len and 0xc0) != 0 || len > MAX_DNS_LABEL_LEN) return null
             offset += 1 + len
-            jumps += 1
-            if (offset > payload.size || jumps > MAX_NAME_LABELS) return null
+            labels += 1
+            if (offset > limit || labels > MAX_NAME_LABELS) return null
         }
         return null
     }
@@ -459,70 +679,55 @@ internal class TunneledDnsResolver(
     private fun readUint16(buf: ByteArray, offset: Int): Int =
         ((buf[offset].toInt() and 0xff) shl 8) or (buf[offset + 1].toInt() and 0xff)
 
+    private fun readUint32(buf: ByteArray, offset: Int): Long =
+        ((buf[offset].toLong() and 0xffL) shl 24) or
+            ((buf[offset + 1].toLong() and 0xffL) shl 16) or
+            ((buf[offset + 2].toLong() and 0xffL) shl 8) or
+            (buf[offset + 3].toLong() and 0xffL)
+
     private fun writeUint16(buf: ByteArray, offset: Int, value: Int) {
         buf[offset] = ((value ushr 8) and 0xff).toByte()
         buf[offset + 1] = (value and 0xff).toByte()
-    }
-
-    private fun isAuthoritativeNegativeRcode(rcode: Int): Boolean =
-        rcode == DNS_RCODE_NXDOMAIN
-
-    private data class PendingDnsQuery(
-        val txId: Int,
-        val host: String,
-        val serverIp: String,
-        val expectedPort: Int = DNS_PORT,
-        @Volatile var sourcePort: Int = 0,
-    ) {
-        private val responseLatch = CountDownLatch(1)
-
-        @Volatile
-        var responsePayload: ByteArray? = null
-            private set
-
-        fun await(timeoutMs: Long): Boolean =
-            try {
-                responseLatch.await(timeoutMs, TimeUnit.MILLISECONDS)
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-                false
-            }
-
-        fun completePayload(payload: ByteArray) {
-            responsePayload = payload
-            responseLatch.countDown()
-        }
     }
 
     private data class ParsedDnsResponse(
         val answerAddresses: List<InetAddress> = emptyList(),
         val failureMessage: String? = null,
         val terminalFailure: Boolean = false,
+        val cacheTtlSeconds: Long = 0L,
     )
 
     private sealed interface QueryOutcome {
-        data class Success(val resolvedAddresses: List<InetAddress>) : QueryOutcome
+        data class Success(val resolvedAddresses: List<InetAddress>, val cacheTtlSeconds: Long) : QueryOutcome
 
         data class RetryableFailure(val message: String) : QueryOutcome
 
-        data class TerminalFailure(val message: String) : QueryOutcome
+        data class TerminalFailure(val message: String, val cacheTtlSeconds: Long) : QueryOutcome
     }
 
     companion object {
-        private const val DNS_PORT = 53
-        private const val INITIAL_SOURCE_PORT = 32000
-        private const val MAX_SOURCE_PORT = 65000
-        private const val MAX_PORT_ALLOC_ATTEMPTS = 512
+        private const val DNS_WORKER_THREADS = 16
+        private const val DNS_QUEUE_CAPACITY = 64
+        private const val MAX_CACHE_ENTRIES = 512
+        private const val MAX_CACHE_TTL_SECONDS = 300L
+        private const val COALESCED_WAIT_MS = 6_000L
+        private const val PER_SERVER_WAIT_MS = 5_000L
+        private const val MAX_SINGLE_FAMILY_WAIT_MS = 15_000L
         private const val SECONDARY_FAMILY_GRACE_MS = 150L
+        private const val SEND_TIMEOUT_MS = 2_000
         private const val RESPONSE_WAIT_MS = 2_000L
         private const val MAX_QUERY_ATTEMPTS = 2
+        private const val MAX_UDP_DNS_BYTES = 4_096
         private const val DNS_HEADER_LEN = 12
         private const val DNS_QUESTION_SUFFIX_LEN = 4
         private const val TYPE_A = 1
+        private const val TYPE_CNAME = 5
+        private const val TYPE_SOA = 6
         private const val TYPE_AAAA = 28
         private const val CLASS_IN = 1
         private const val DNS_RCODE_NXDOMAIN = 3
         private const val MAX_NAME_LABELS = 64
+        private const val MAX_NAME_JUMPS = 16
         private const val MAX_DNS_LABEL_LEN = 63
     }
 }

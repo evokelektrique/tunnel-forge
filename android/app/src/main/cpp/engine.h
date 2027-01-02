@@ -152,12 +152,14 @@ void tunnel_get_failure(int out[3]);
 /** Phase 2: poll loop over TUN + carrier. Call after VPN establish(). Requires prior tunnel_negotiate() success. */
 int tunnel_run_loop(int tun_fd);
 
+/** Shared packet size ceiling aligned with Go proxyMaxPacketBytes and PPP inbound scratch. */
+#define PROXY_MAX_PACKET_BYTES 4096u
+
 /** Proxy-only packet bridge. Requires prior tunnel_negotiate(). */
 int tunnel_run_proxy_loop(void);
-int tunnel_proxy_is_bridge_active(void);
-int tunnel_proxy_enqueue_outbound_packet(const uint8_t *packet, size_t len);
-ssize_t tunnel_proxy_dequeue_inbound_packet(uint8_t *packet, size_t len);
-ssize_t tunnel_proxy_dequeue_inbound_packet_wait(uint8_t *packet, size_t len, int timeout_ms);
+void tunnel_proxy_attach_packet_fd(int packet_fd);
+void tunnel_proxy_discard_packet_fd(void);
+int tunnel_proxy_wait_loop_ready(int timeout_ms);
 /** Configure DNS intercept forward addresses (used with tunnel VPN DNS queue). */
 int tunnel_vpn_dns_set_intercept_ipv4(const char *ipv4);
 int tunnel_vpn_dns_set_intercept_ipv6(const char *ipv6);

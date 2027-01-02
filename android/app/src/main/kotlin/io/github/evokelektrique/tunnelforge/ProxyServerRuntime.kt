@@ -8,6 +8,7 @@ import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.io.PushbackInputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -17,16 +18,29 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.AsynchronousCloseException
+import java.nio.channels.CancelledKeyException
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.ClosedSelectorException
+import java.nio.channels.IllegalBlockingModeException
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
+import java.nio.channels.ServerSocketChannel
+import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.Future
 import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
@@ -126,8 +140,15 @@ class ProxyServerRuntime(
 ) : LocalProxyRuntime {
     private val running = AtomicBoolean(false)
     private val listenerThreads = CopyOnWriteArrayList<Thread>()
-    private val serverSockets = CopyOnWriteArrayList<ServerSocket>()
+    private val serverChannels = CopyOnWriteArrayList<ServerSocketChannel>()
     private val activeClientSockets = ConcurrentHashMap.newKeySet<Socket>()
+    private val activeTransports = ConcurrentHashMap.newKeySet<Closeable>()
+    private val selectorTasks = ConcurrentLinkedQueue<Runnable>()
+    private val selectorActive = AtomicBoolean(false)
+    @Volatile
+    private var pendingConnectSelector: Selector? = null
+    @Volatile
+    private var selectorThread: Thread? = null
     private val clientExecutor: ExecutorService =
         Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "proxy-client-worker").apply { isDaemon = true }
@@ -152,6 +173,7 @@ class ProxyServerRuntime(
             "proxy runtime start binds=${bindHosts.joinToString("|")} display=${config.exposure.displayAddress} http=${if (config.httpEnabled) config.httpPort else "off"} socks=${if (config.socksEnabled) config.socksPort else "off"}",
         )
         try {
+            startPendingConnectSelector()
             for (bindHost in bindHosts) {
                 if (config.httpEnabled) {
                     startListener("http", bindHost, config.httpPort, ::handleHttpClient)
@@ -168,11 +190,17 @@ class ProxyServerRuntime(
 
     override fun stop() {
         running.set(false)
-        debug("proxy runtime stop listeners=${listenerThreads.size} clients=${activeClientWorkers.get()} sockets=${activeClientSockets.size}")
-        for (socket in serverSockets) {
-            closeQuietly(socket)
+        debug(
+            "proxy runtime stop listeners=${listenerThreads.size} clients=${activeClientWorkers.get()} sockets=${activeClientSockets.size} transports=${activeTransports.size}",
+        )
+        for (channel in serverChannels) {
+            closeQuietly(channel)
         }
-        serverSockets.clear()
+        serverChannels.clear()
+        for (transportSession in activeTransports) {
+            closeQuietly(transportSession)
+        }
+        activeTransports.clear()
         for (socket in activeClientSockets) {
             closeQuietly(socket)
         }
@@ -181,7 +209,223 @@ class ProxyServerRuntime(
             thread.interrupt()
         }
         listenerThreads.clear()
+        stopPendingConnectSelector()
         clientExecutor.shutdownNow()
+    }
+
+    private fun startPendingConnectSelector() {
+        val selector = Selector.open()
+        pendingConnectSelector = selector
+        selectorActive.set(true)
+        val thread =
+            Thread(
+                {
+                    try {
+                        while (selectorActive.get() && selector.isOpen) {
+                            drainSelectorTasks()
+                            try {
+                                selector.select()
+                            } catch (_: ClosedSelectorException) {
+                                break
+                            } catch (_: IOException) {
+                                if (!selectorActive.get()) break
+                                continue
+                            }
+                            drainSelectorTasks()
+                            val iter =
+                                try {
+                                    selector.selectedKeys().iterator()
+                                } catch (_: ClosedSelectorException) {
+                                    break
+                                }
+                            while (iter.hasNext()) {
+                                val key = iter.next()
+                                iter.remove()
+                                if (!key.isValid) continue
+                                val watcher = key.attachment() as? PendingConnectWatcher ?: continue
+                                watcher.onReadable(key)
+                            }
+                        }
+                    } finally {
+                        selectorActive.set(false)
+                        drainSelectorTasks()
+                    }
+                },
+                "proxy-connect-selector",
+            ).apply {
+                isDaemon = true
+            }
+        selectorThread = thread
+        thread.start()
+    }
+
+    private fun stopPendingConnectSelector() {
+        selectorActive.set(false)
+        val selector = pendingConnectSelector
+        pendingConnectSelector = null
+        selector?.wakeup()
+        val thread = selectorThread
+        selectorThread = null
+        if (thread != null && thread !== Thread.currentThread() && thread.isAlive) {
+            try {
+                thread.join(SELECTOR_JOIN_TIMEOUT_MS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
+        selector?.let(::closeQuietly)
+        drainSelectorTasks()
+    }
+
+    private fun drainSelectorTasks() {
+        while (true) {
+            val task = selectorTasks.poll() ?: return
+            try {
+                task.run()
+            } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun runOnPendingConnectSelector(block: (Selector) -> Unit) {
+        val selector = pendingConnectSelector ?: return
+        if (!selectorActive.get() || !selector.isOpen) return
+        val latch = CountDownLatch(1)
+        selectorTasks.add(
+            Runnable {
+                try {
+                    if (selector.isOpen) {
+                        block(selector)
+                    }
+                } finally {
+                    latch.countDown()
+                }
+            },
+        )
+        selector.wakeup()
+        if (!selectorActive.get()) {
+            drainSelectorTasks()
+            return
+        }
+        try {
+            latch.await(SELECTOR_TASK_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+        }
+    }
+
+    private class PendingConnectWatcher(
+        private val pushbackInput: PushbackInputStream,
+        private val session: ProxyTransportSession,
+        private val cancelOnEof: Boolean,
+    ) {
+        val canceled = AtomicBoolean(false)
+        val clientEofSeen = AtomicBoolean(false)
+        @Volatile
+        var key: SelectionKey? = null
+
+        fun onReadable(selectionKey: SelectionKey) {
+            if (canceled.get()) {
+                selectionKey.cancel()
+                return
+            }
+            val ch = selectionKey.channel() as? SocketChannel ?: return
+            val buf = ByteBuffer.allocate(1)
+            try {
+                val read = ch.read(buf)
+                when {
+                    read < 0 -> {
+                        selectionKey.cancel()
+                        clientEofSeen.set(true)
+                        if (cancelOnEof) {
+                            runCatching { session.close() }
+                        }
+                    }
+                    read == 1 -> {
+                        selectionKey.cancel()
+                        pushbackInput.unread(buf.get(0).toInt() and 0xff)
+                    }
+                }
+            } catch (_: IOException) {
+                selectionKey.cancel()
+                runCatching { session.close() }
+            }
+        }
+    }
+
+    private fun awaitConnectedWithClientWatch(
+        client: Socket,
+        pushbackInput: PushbackInputStream,
+        bufferedInput: BufferedInputStream,
+        session: ProxyTransportSession,
+        timeoutMs: Long,
+    ): Boolean {
+        val channel = client.channel
+        val selector = pendingConnectSelector
+        val canWatch =
+            channel != null &&
+                selector != null &&
+                selectorActive.get() &&
+                running.get() &&
+                bufferedInput.available() == 0
+        if (!canWatch) {
+            session.awaitConnected(timeoutMs)
+            return false
+        }
+        val watcher = PendingConnectWatcher(pushbackInput, session, cancelOnEof = false)
+        var switchedNonBlocking = false
+        try {
+            channel.configureBlocking(false)
+            switchedNonBlocking = true
+            runOnPendingConnectSelector { sel ->
+                if (!watcher.canceled.get() && channel.isOpen && !channel.isBlocking) {
+                    try {
+                        watcher.key = channel.register(sel, SelectionKey.OP_READ, watcher)
+                    } catch (_: ClosedChannelException) {
+                    } catch (_: ClosedSelectorException) {
+                    } catch (_: CancelledKeyException) {
+                    }
+                }
+            }
+            session.awaitConnected(timeoutMs)
+            return watcher.clientEofSeen.get()
+        } finally {
+            watcher.canceled.set(true)
+            runOnPendingConnectSelector { sel ->
+                watcher.key?.cancel()
+                watcher.key = null
+                try {
+                    sel.selectNow()
+                } catch (_: IOException) {
+                } catch (_: ClosedSelectorException) {
+                }
+            }
+            if (switchedNonBlocking && channel.isOpen) {
+                try {
+                    channel.configureBlocking(true)
+                } catch (_: IOException) {
+                    closeQuietly(channel)
+                } catch (_: IllegalBlockingModeException) {
+                    closeQuietly(channel)
+                }
+            }
+        }
+    }
+
+    private fun trackTransport(resource: Closeable) {
+        activeTransports.add(resource)
+        if (!running.get()) {
+            activeTransports.remove(resource)
+            closeQuietly(resource)
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.clientAborted,
+                "Proxy runtime is stopping.",
+            )
+        }
+    }
+
+    private fun untrackTransport(resource: Closeable) {
+        activeTransports.remove(resource)
     }
 
     override fun endpointSummary(): String {
@@ -199,21 +443,27 @@ class ProxyServerRuntime(
         port: Int,
         handler: (Socket) -> Unit,
     ) {
-        val socket =
-            ServerSocket().apply {
-                reuseAddress = true
-                bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
+        val serverChannel =
+            ServerSocketChannel.open().apply {
+                configureBlocking(true)
+                socket().reuseAddress = true
+                socket().bind(InetSocketAddress(InetAddress.getByName(bindHost), port), LISTENER_BACKLOG)
             }
-        serverSockets.add(socket)
+        serverChannels.add(serverChannel)
         debug("Listening on $name://$bindHost:$port")
         val thread = Thread(
             {
                 try {
                     while (running.get() && !Thread.currentThread().isInterrupted) {
                         try {
-                            val client = socket.accept()
+                            val clientChannel = serverChannel.accept()
+                            val client = clientChannel.socket()
                             client.soTimeout = CLIENT_SO_TIMEOUT_MS
                             startClientThread(name, client, handler)
+                        } catch (_: AsynchronousCloseException) {
+                            break
+                        } catch (_: ClosedChannelException) {
+                            break
                         } catch (_: SocketException) {
                             break
                         } catch (e: IOException) {
@@ -304,7 +554,8 @@ class ProxyServerRuntime(
     }
 
     private fun handleHttpClient(client: Socket) {
-        val input = BufferedInputStream(client.getInputStream())
+        val pushbackInput = PushbackInputStream(client.getInputStream(), 1)
+        val input = BufferedInputStream(pushbackInput)
         val output = BufferedOutputStream(client.getOutputStream())
         var upstream: PlainHttpUpstream? = null
         try {
@@ -317,10 +568,10 @@ class ProxyServerRuntime(
                 authorizeHttpRequest(request)
                 if (request.method == "CONNECT") {
                     upstream?.close()
-                    handleHttpConnect(client, input, output, request)
+                    handleHttpConnect(client, pushbackInput, input, output, request)
                     return
                 }
-                val keepClientOpen = handleHttpForward(client, input, output, request, upstream)?.also {
+                val keepClientOpen = handleHttpForward(client, pushbackInput, input, output, request, upstream)?.also {
                     upstream = it.upstream
                 }?.keepClientOpen ?: false
                 if (!keepClientOpen) return
@@ -403,6 +654,7 @@ class ProxyServerRuntime(
 
     private fun handleHttpConnect(
         client: Socket,
+        pushbackInput: PushbackInputStream,
         input: BufferedInputStream,
         output: BufferedOutputStream,
         request: ParsedHttpRequest,
@@ -443,21 +695,34 @@ class ProxyServerRuntime(
         try {
             transport.openTcpSession(connectRequest).use { session ->
                 sessionId = session.descriptor.sessionId
-                session.awaitConnected(connectResponseTimeoutMs.coerceAtLeast(1L))
-                debug("proxy connect ok proto=http-connect sid=${session.descriptor.sessionId} target=${connectRequest.host}:${connectRequest.port}")
-                output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
-                output.flush()
-                tunnelEstablished = true
-                // Keep a short timeout while parsing the proxy handshake, then return the tunnel socket
-                // to blocking mode so CONNECT sessions can stay idle without tripping read timeouts.
-                client.soTimeout = 0
-                session.pumpBidirectional(
-                    ProxyClientConnection(
-                        socket = client,
-                        input = input,
-                        output = output,
-                    ),
-                )
+                trackTransport(session)
+                try {
+                    val clientEofSeen =
+                        awaitConnectedWithClientWatch(
+                            client = client,
+                            pushbackInput = pushbackInput,
+                            bufferedInput = input,
+                            session = session,
+                            timeoutMs = connectResponseTimeoutMs.coerceAtLeast(1L),
+                        )
+                    debug("proxy connect ok proto=http-connect sid=${session.descriptor.sessionId} target=${connectRequest.host}:${connectRequest.port}")
+                    output.write("HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+                    output.flush()
+                    tunnelEstablished = true
+                    // Keep a short timeout while parsing the proxy handshake, then return the tunnel socket
+                    // to blocking mode so CONNECT sessions can stay idle without tripping read timeouts.
+                    client.soTimeout = 0
+                    session.pumpBidirectional(
+                        ProxyClientConnection(
+                            socket = client,
+                            input = input,
+                            output = output,
+                            clientEofAlreadySeen = clientEofSeen,
+                        ),
+                    )
+                } finally {
+                    untrackTransport(session)
+                }
             }
         } catch (e: IOException) {
             val failure = categorizeTransportFailure(e)
@@ -493,6 +758,7 @@ class ProxyServerRuntime(
 
     private fun handleHttpForward(
         client: Socket,
+        pushbackInput: PushbackInputStream,
         input: BufferedInputStream,
         output: BufferedOutputStream,
         request: ParsedHttpRequest,
@@ -513,7 +779,7 @@ class ProxyServerRuntime(
         }
         try {
             if (upstream == null) {
-                upstream = openPlainHttpUpstream(connectRequest, target)
+                upstream = openPlainHttpUpstream(client, pushbackInput, input, connectRequest, target)
                 sessionId = upstream.descriptor.sessionId
                 debug("proxy connect ok proto=${connectRequest.protocol} sid=${upstream.descriptor.sessionId} target=${connectRequest.host}:${connectRequest.port}")
             } else {
@@ -562,10 +828,13 @@ class ProxyServerRuntime(
     }
 
     private fun openPlainHttpUpstream(
+        client: Socket,
+        pushbackInput: PushbackInputStream,
+        bufferedInput: BufferedInputStream,
         request: ProxyConnectRequest,
         target: HttpForwardTarget,
     ): PlainHttpUpstream {
-        val connected = openConnectedTransportSocket(request)
+        val connected = openConnectedTransportSocket(client, pushbackInput, bufferedInput, request)
         return try {
             val socket =
                 if (target.secureUpstream) {
@@ -640,7 +909,8 @@ class ProxyServerRuntime(
     }
 
     private fun handleSocksClient(client: Socket) {
-        val input = BufferedInputStream(client.getInputStream())
+        val pushbackInput = PushbackInputStream(client.getInputStream(), 1)
+        val input = BufferedInputStream(pushbackInput)
         val output = BufferedOutputStream(client.getOutputStream())
         val version = input.read()
         if (version != 0x05) return
@@ -730,19 +1000,32 @@ class ProxyServerRuntime(
         try {
             transport.openTcpSession(request).use { session ->
                 sessionId = session.descriptor.sessionId
-                session.awaitConnected(connectTimeoutMs)
-                debug("proxy connect ok proto=socks5-connect sid=${session.descriptor.sessionId} target=${request.host}:${request.port}")
-                writeSocksReply(output, SOCKS_REPLY_SUCCEEDED)
-                handshakeSucceeded = true
-                // Only the SOCKS handshake uses the listener timeout; the tunneled stream should block normally.
-                client.soTimeout = 0
-                session.pumpBidirectional(
-                    ProxyClientConnection(
-                        socket = client,
-                        input = input,
-                        output = output,
-                    ),
-                )
+                trackTransport(session)
+                try {
+                    val clientEofSeen =
+                        awaitConnectedWithClientWatch(
+                            client = client,
+                            pushbackInput = pushbackInput,
+                            bufferedInput = input,
+                            session = session,
+                            timeoutMs = connectTimeoutMs,
+                        )
+                    debug("proxy connect ok proto=socks5-connect sid=${session.descriptor.sessionId} target=${request.host}:${request.port}")
+                    writeSocksReply(output, SOCKS_REPLY_SUCCEEDED)
+                    handshakeSucceeded = true
+                    // Only the SOCKS handshake uses the listener timeout; the tunneled stream should block normally.
+                    client.soTimeout = 0
+                    session.pumpBidirectional(
+                        ProxyClientConnection(
+                            socket = client,
+                            input = input,
+                            output = output,
+                            clientEofAlreadySeen = clientEofSeen,
+                        ),
+                    )
+                } finally {
+                    untrackTransport(session)
+                }
             }
         } catch (e: IOException) {
             warn(
@@ -779,89 +1062,94 @@ class ProxyServerRuntime(
                 ),
             ).use { association ->
                 sessionId = association.descriptor.sessionId
-                DatagramSocket(0, client.localAddress).use { relaySocket ->
-                    relaySocket.soTimeout = UDP_RELAY_POLL_TIMEOUT_MS
-                    writeSocksReply(
-                        output = output,
-                        status = SOCKS_REPLY_SUCCEEDED,
-                        bindAddress = relaySocket.localAddress,
-                        bindPort = relaySocket.localPort,
-                    )
-                    associationEstablished = true
-                    debug("proxy udp associate ok sid=${association.descriptor.sessionId} relay=${relaySocket.localAddress.hostAddress}:${relaySocket.localPort}")
-                    client.soTimeout = 0
-                    val closed = AtomicBoolean(false)
-                    val clientAddress = AtomicReference(requestedClientEndpoint)
-                    val controlWatcher =
-                        submitClientWorker {
-                            try {
-                                while (!closed.get() && input.read() >= 0) {
+                trackTransport(association)
+                try {
+                    DatagramSocket(0, client.localAddress).use { relaySocket ->
+                        relaySocket.soTimeout = UDP_RELAY_POLL_TIMEOUT_MS
+                        writeSocksReply(
+                            output = output,
+                            status = SOCKS_REPLY_SUCCEEDED,
+                            bindAddress = relaySocket.localAddress,
+                            bindPort = relaySocket.localPort,
+                        )
+                        associationEstablished = true
+                        debug("proxy udp associate ok sid=${association.descriptor.sessionId} relay=${relaySocket.localAddress.hostAddress}:${relaySocket.localPort}")
+                        client.soTimeout = 0
+                        val closed = AtomicBoolean(false)
+                        val clientAddress = AtomicReference(requestedClientEndpoint)
+                        val controlWatcher =
+                            submitClientWorker {
+                                try {
+                                    while (!closed.get() && input.read() >= 0) {
+                                    }
+                                } catch (_: IOException) {
+                                } finally {
+                                    closed.set(true)
+                                    relaySocket.close()
                                 }
-                            } catch (_: IOException) {
-                            } finally {
-                                closed.set(true)
-                                relaySocket.close()
                             }
-                        }
-                    val remotePump =
-                        submitClientWorker {
-                            try {
-                                while (!closed.get()) {
-                                    val datagram = association.receive(UDP_RELAY_POLL_TIMEOUT_MS.toLong()) ?: continue
-                                    val response = buildSocksUdpPacket(datagram) ?: continue
-                                    val targetClient = clientAddress.get() ?: continue
-                                    relaySocket.send(
-                                        DatagramPacket(
-                                            response,
-                                            response.size,
-                                            targetClient.address,
-                                            targetClient.port,
-                                        ),
-                                    )
+                        val remotePump =
+                            submitClientWorker {
+                                try {
+                                    while (!closed.get()) {
+                                        val datagram = association.receive(UDP_RELAY_POLL_TIMEOUT_MS.toLong()) ?: continue
+                                        val response = buildSocksUdpPacket(datagram) ?: continue
+                                        val targetClient = clientAddress.get() ?: continue
+                                        relaySocket.send(
+                                            DatagramPacket(
+                                                response,
+                                                response.size,
+                                                targetClient.address,
+                                                targetClient.port,
+                                            ),
+                                        )
+                                    }
+                                } catch (_: SocketException) {
+                                } catch (e: IOException) {
+                                    if (!closed.get()) warn("proxy udp remote pump error: ${e.message}")
+                                } finally {
+                                    closed.set(true)
                                 }
+                            }
+                        val buffer = ByteArray(MAX_UDP_RELAY_PACKET_BYTES)
+                        while (running.get() && !closed.get()) {
+                            val packet = DatagramPacket(buffer, buffer.size)
+                            try {
+                                relaySocket.receive(packet)
+                            } catch (_: SocketTimeoutException) {
+                                continue
                             } catch (_: SocketException) {
-                            } catch (e: IOException) {
-                                if (!closed.get()) warn("proxy udp remote pump error: ${e.message}")
-                            } finally {
-                                closed.set(true)
+                                break
                             }
-                        }
-                    val buffer = ByteArray(MAX_UDP_RELAY_PACKET_BYTES)
-                    while (running.get() && !closed.get()) {
-                        val packet = DatagramPacket(buffer, buffer.size)
-                        try {
-                            relaySocket.receive(packet)
-                        } catch (_: SocketTimeoutException) {
-                            continue
-                        } catch (_: SocketException) {
-                            break
-                        }
-                        val observedClient = java.net.InetSocketAddress(packet.address, packet.port)
-                        val existingClient = clientAddress.get()
-                        if (existingClient == null) {
-                            if (packet.address != client.inetAddress) {
-                                warn("proxy udp drop reason=unexpected-client source=${packet.address.hostAddress}:${packet.port}")
+                            val observedClient = java.net.InetSocketAddress(packet.address, packet.port)
+                            val existingClient = clientAddress.get()
+                            if (existingClient == null) {
+                                if (packet.address != client.inetAddress) {
+                                    warn("proxy udp drop reason=unexpected-client source=${packet.address.hostAddress}:${packet.port}")
+                                    continue
+                                }
+                                clientAddress.compareAndSet(null, observedClient)
+                            } else if (existingClient != observedClient) {
+                                warn("proxy udp drop reason=client-endpoint-mismatch source=${packet.address.hostAddress}:${packet.port} expected=${existingClient.address.hostAddress}:${existingClient.port}")
                                 continue
                             }
-                            clientAddress.compareAndSet(null, observedClient)
-                        } else if (existingClient != observedClient) {
-                            warn("proxy udp drop reason=client-endpoint-mismatch source=${packet.address.hostAddress}:${packet.port} expected=${existingClient.address.hostAddress}:${existingClient.port}")
-                            continue
+                            val datagram = parseSocksUdpPacket(packet.data, packet.offset, packet.length)
+                            if (datagram == null) {
+                                warn("proxy udp drop reason=malformed-or-unsupported len=${packet.length}")
+                                continue
+                            }
+                            try {
+                                association.send(datagram)
+                            } catch (e: IOException) {
+                                warn("proxy udp drop reason=send-failed target=${datagram.host}:${datagram.port} error=${e.message}")
+                            }
                         }
-                        val datagram = parseSocksUdpPacket(packet.data, packet.offset, packet.length)
-                        if (datagram == null) {
-                            warn("proxy udp drop reason=malformed-or-unsupported len=${packet.length}")
-                            continue
-                        }
-                        try {
-                            association.send(datagram)
-                        } catch (e: IOException) {
-                            warn("proxy udp drop reason=send-failed target=${datagram.host}:${datagram.port} error=${e.message}")
-                        }
+                        closed.set(true)
+                        controlWatcher.cancel(true)
+                        remotePump.cancel(true)
                     }
-                    closed.set(true)
-                    controlWatcher.cancel(true)
-                    remotePump.cancel(true)
+                } finally {
+                    untrackTransport(association)
                 }
             }
         } catch (e: IOException) {
@@ -1731,10 +2019,24 @@ class ProxyServerRuntime(
         return if (port == defaultPort) formattedHost else "$formattedHost:$port"
     }
 
-    private fun openConnectedTransportSocket(request: ProxyConnectRequest): ConnectedProxySocket {
+    private fun openConnectedTransportSocket(
+        client: Socket,
+        pushbackInput: PushbackInputStream,
+        bufferedInput: BufferedInputStream,
+        request: ProxyConnectRequest,
+    ): ConnectedProxySocket {
         val session = transport.openTcpSession(request)
+        var tracked = false
         try {
-            session.awaitConnected(upstreamConnectTimeoutMs.coerceAtLeast(1L))
+            trackTransport(session)
+            tracked = true
+            awaitConnectedWithClientWatch(
+                client = client,
+                pushbackInput = pushbackInput,
+                bufferedInput = bufferedInput,
+                session = session,
+                timeoutMs = upstreamConnectTimeoutMs.coerceAtLeast(1L),
+            )
             val listener = ServerSocket(0, 1, InetAddress.getByName(LOOPBACK_HOST))
             var clientSocket: Socket? = null
             var accepted: Socket? = null
@@ -1750,22 +2052,27 @@ class ProxyServerRuntime(
                 val bridgeSocket = accepted
                 val externalSocket = clientSocket
                 submitClientWorker {
-                    bridgeSocket.use { socket ->
-                        session.use {
-                            it.pumpBidirectional(
-                                ProxyClientConnection(
-                                    socket = socket,
-                                    input = socket.getInputStream(),
-                                    output = socket.getOutputStream(),
-                                ),
-                            )
+                    try {
+                        bridgeSocket.use { socket ->
+                            session.use {
+                                it.pumpBidirectional(
+                                    ProxyClientConnection(
+                                        socket = socket,
+                                        input = socket.getInputStream(),
+                                        output = socket.getOutputStream(),
+                                    ),
+                                )
+                            }
                         }
+                    } finally {
+                        untrackTransport(session)
                     }
                 }
                 return ConnectedProxySocket(
                     descriptor = session.descriptor,
                     socket = externalSocket,
                     onClose = {
+                        untrackTransport(session)
                         closeQuietly(externalSocket)
                         session.close()
                     },
@@ -1777,6 +2084,7 @@ class ProxyServerRuntime(
                 throw t
             }
         } catch (t: Throwable) {
+            if (tracked) untrackTransport(session)
             session.close()
             if (t is IOException) throw t
             throw IOException("Failed to open internal transport bridge", t)
@@ -1993,6 +2301,8 @@ class ProxyServerRuntime(
         private const val SOCKS_UDP_FIXED_PREFIX_LEN = 4
         private const val UDP_RELAY_POLL_TIMEOUT_MS = 500
         private const val MAX_UDP_RELAY_PACKET_BYTES = 65535
+        private const val SELECTOR_JOIN_TIMEOUT_MS = 1_000L
+        private const val SELECTOR_TASK_TIMEOUT_MS = 2_000L
         private val HTTP_REQUEST_LINE_WHITESPACE = Regex("\\s+")
         private val CRLF = "\r\n".toByteArray(StandardCharsets.US_ASCII)
         private val HEADER_SEPARATOR = ": ".toByteArray(StandardCharsets.US_ASCII)

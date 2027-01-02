@@ -37,6 +37,7 @@ typedef struct proxy_packet_queue_ctx {
   pthread_mutex_t mutex;
   pthread_cond_t inbound_cond;
   pthread_cond_t inbound_idle_cond;
+  int inbound_cond_monotonic;
   size_t inbound_waiters;
   void *outbound_head;
   void *outbound_tail;

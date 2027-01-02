@@ -47,10 +47,76 @@ typedef struct {
 } tunnel_session_t;
 
 static tunnel_session_t g_session;
+static pthread_mutex_t g_session_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_session_in_loop = 0;
 
-static proxy_packet_queue_ctx_t g_proxy_queue;
-static atomic_int g_proxy_bridge_active;
-static atomic_int g_proxy_bridge_users;
+static pthread_mutex_t g_proxy_fd_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_proxy_ready_cond;
+static pthread_once_t g_proxy_ready_once = PTHREAD_ONCE_INIT;
+static int g_proxy_ready_cond_monotonic = 0;
+static int g_proxy_packet_fd = -1;
+static int g_proxy_ready_state = 0; /* 0=pending, 1=ready, -1=failed/stopped */
+
+static void init_proxy_ready_cond(void) {
+  pthread_condattr_t attr;
+  int attr_ready = (pthread_condattr_init(&attr) == 0);
+  if (attr_ready && pthread_condattr_setclock(&attr, CLOCK_MONOTONIC) == 0) {
+    g_proxy_ready_cond_monotonic = 1;
+  }
+  (void)pthread_cond_init(&g_proxy_ready_cond, g_proxy_ready_cond_monotonic ? &attr : NULL);
+  if (attr_ready) {
+    pthread_condattr_destroy(&attr);
+  }
+}
+
+void tunnel_proxy_attach_packet_fd(int packet_fd) {
+  (void)pthread_once(&g_proxy_ready_once, init_proxy_ready_cond);
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  if (g_proxy_packet_fd >= 0) {
+    close(g_proxy_packet_fd);
+  }
+  g_proxy_packet_fd = packet_fd;
+  g_proxy_ready_state = 0;
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+}
+
+void tunnel_proxy_discard_packet_fd(void) {
+  (void)pthread_once(&g_proxy_ready_once, init_proxy_ready_cond);
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  if (g_proxy_packet_fd >= 0) {
+    close(g_proxy_packet_fd);
+    g_proxy_packet_fd = -1;
+  }
+  g_proxy_ready_state = -1;
+  pthread_cond_broadcast(&g_proxy_ready_cond);
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+}
+
+int tunnel_proxy_wait_loop_ready(int timeout_ms) {
+  (void)pthread_once(&g_proxy_ready_once, init_proxy_ready_cond);
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  if (g_proxy_ready_state == 0 && timeout_ms > 0) {
+    struct timespec ts;
+    clockid_t clk = g_proxy_ready_cond_monotonic ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+    if (clock_gettime(clk, &ts) == 0) {
+      ts.tv_sec += timeout_ms / 1000;
+      ts.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+      if (ts.tv_nsec >= 1000000000L) {
+        ts.tv_sec += 1;
+        ts.tv_nsec -= 1000000000L;
+      }
+      while (g_proxy_ready_state == 0) {
+        int rc = pthread_cond_timedwait(&g_proxy_ready_cond, &g_proxy_fd_mu, &ts);
+        if (rc != 0)
+          break;
+      }
+    }
+  }
+  int st = g_proxy_ready_state;
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+  return st == 1 ? 1 : (st < 0 ? -1 : 0);
+}
+
 static proxy_packet_queue_ctx_t g_vpn_dns_queue;
 static atomic_int g_vpn_dns_bridge_active;
 static atomic_int g_vpn_dns_users;
@@ -298,9 +364,11 @@ static void tunnel_close_session(tunnel_session_t *s, const char *reason, int se
 }
 
 void tunnel_close_pending_session(void) {
-  if (g_session.ready) {
+  pthread_mutex_lock(&g_session_mu);
+  if (g_session.ready && !g_session_in_loop) {
     tunnel_close_session(&g_session, "aborted before loop", 1);
   }
+  pthread_mutex_unlock(&g_session_mu);
 }
 
 static void tunnel_fill_negotiated(const tunnel_session_t *s, int exit_code, tunnel_negotiated_t *out) {
@@ -389,16 +457,22 @@ static int tunnel_negotiate_pptp(tunnel_session_t *s, const tunnel_config_t *cfg
   if (ppp_rc != 0) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during PPTP PPP");
+      pthread_mutex_lock(&g_session_mu);
       tunnel_close_session(s, "canceled during PPTP PPP", 1);
+      pthread_mutex_unlock(&g_session_mu);
       return TUNNEL_EXIT_STOPPED;
     }
     tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "PPTP PPP negotiation failed rc=%d", ppp_rc);
+    pthread_mutex_lock(&g_session_mu);
     tunnel_close_session(s, "PPTP PPP negotiation failed", 1);
+    pthread_mutex_unlock(&g_session_mu);
     return tunnel_map_ppp_error(ppp_rc);
   }
 
   (void)pptp_flush_gre_ack(&s->pptp);
+  pthread_mutex_lock(&g_session_mu);
   s->ready = 1;
+  pthread_mutex_unlock(&g_session_mu);
   tunnel_log("tunnel negotiate ok (PPTP+GRE+PPP mppe=%d comp=%d ml=%d negotiated_mtu=%d)", s->ppp.mppe.enabled ? 1 : 0,
              s->ppp.ccp_algo, (s->ppp.mp.tx_enabled || s->ppp.mp.rx_enabled) ? 1 : 0, tunnel_session_mtu(s));
   return TUNNEL_EXIT_OK;
@@ -410,10 +484,17 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
     return TUNNEL_EXIT_BAD_ARGS;
   }
   /* Release the active tunnel before replacing the shared session state. */
+  pthread_mutex_lock(&g_session_mu);
+  if (g_session_in_loop) {
+    pthread_mutex_unlock(&g_session_mu);
+    tunnel_fill_negotiated(NULL, TUNNEL_EXIT_BAD_ARGS, out);
+    return TUNNEL_EXIT_BAD_ARGS;
+  }
   if (g_session.ready) {
     tunnel_close_session(&g_session, "new negotiation", 1);
   }
   g_session.ready = 0;
+  pthread_mutex_unlock(&g_session_mu);
   tunnel_set_failure(0, 0, 0);
   atomic_store(&g_stop, 0);
   engine_set_socket_protection_enabled(cfg->socket_protection_enabled ? 1 : 0);
@@ -456,7 +537,9 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
   /* PPTP negotiates GRE+PPP directly and bypasses the IKEv1+L2TP setup path below. */
   if (protocol == TUNNEL_PROTOCOL_PPTP) {
     int rc = tunnel_negotiate_pptp(&g_session, cfg, tun_mtu, lcp_extensions_mode);
+    pthread_mutex_lock(&g_session_mu);
     tunnel_fill_negotiated(&g_session, rc, out);
+    pthread_mutex_unlock(&g_session_mu);
     return rc;
   }
   if (protocol != TUNNEL_PROTOCOL_L2TP && protocol != TUNNEL_PROTOCOL_L2TPV3) {
@@ -527,12 +610,16 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during %s",
                         protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP");
+      pthread_mutex_lock(&g_session_mu);
       tunnel_close_session(&g_session, "canceled during L2TP", 0);
+      pthread_mutex_unlock(&g_session_mu);
       rc = TUNNEL_EXIT_STOPPED;
     } else {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "%s handshake failed",
                         protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP");
+      pthread_mutex_lock(&g_session_mu);
       tunnel_close_session(&g_session, "L2TP handshake failed", 0);
+      pthread_mutex_unlock(&g_session_mu);
     }
     tunnel_fill_negotiated(NULL, rc, out);
     return rc;
@@ -578,21 +665,27 @@ int tunnel_negotiate(const tunnel_config_t *cfg, tunnel_negotiated_t *out) {
     int rc;
     if (tunnel_should_stop()) {
       tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "tunnel negotiate canceled during PPP");
+      pthread_mutex_lock(&g_session_mu);
       tunnel_close_session(&g_session, "canceled during PPP", 1);
+      pthread_mutex_unlock(&g_session_mu);
       rc = TUNNEL_EXIT_STOPPED;
     } else {
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "PPP negotiation failed rc=%d", ppp_rc);
+      pthread_mutex_lock(&g_session_mu);
       tunnel_close_session(&g_session, "PPP negotiation failed", 1);
+      pthread_mutex_unlock(&g_session_mu);
       rc = tunnel_map_ppp_error(ppp_rc);
     }
     tunnel_fill_negotiated(NULL, rc, out);
     return rc;
   }
 
+  pthread_mutex_lock(&g_session_mu);
   g_session.ready = 1;
   tunnel_log("tunnel negotiate ok (IKE+%s+PPP negotiated_mtu=%d)",
              protocol == TUNNEL_PROTOCOL_L2TPV3 ? "L2TPv3" : "L2TP", tunnel_session_mtu(&g_session));
   tunnel_fill_negotiated(&g_session, TUNNEL_EXIT_OK, out);
+  pthread_mutex_unlock(&g_session_mu);
   return TUNNEL_EXIT_OK;
 }
 
@@ -874,7 +967,9 @@ static int session_carrier_flush_pending_rx(void *ctx, int64_t now_ms, packet_en
 }
 
 static void session_carrier_close(void *ctx, const char *reason, int send_teardown) {
+  pthread_mutex_lock(&g_session_mu);
   tunnel_close_session((tunnel_session_t *)ctx, reason, send_teardown);
+  pthread_mutex_unlock(&g_session_mu);
 }
 
 static void pptp_carrier_prepare(void *ctx, packet_endpoint_t *endpoint) {
@@ -1273,13 +1368,21 @@ static int tunnel_run_loop_with_carrier(tunnel_carrier_t *carrier, int tun_fd, p
 }
 
 static int tunnel_run_loop_with_endpoint(int tun_fd, packet_endpoint_t *endpoint) {
-  if (!g_session.ready) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "tunnel_run_loop: not negotiated");
+  pthread_mutex_lock(&g_session_mu);
+  if (!g_session.ready || g_session_in_loop) {
+    pthread_mutex_unlock(&g_session_mu);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "tunnel_run_loop: not negotiated or already running");
     return TUNNEL_EXIT_BAD_ARGS;
   }
+  g_session_in_loop = 1;
+  pthread_mutex_unlock(&g_session_mu);
   tunnel_carrier_t carrier;
   tunnel_init_carrier_for_session(&g_session, &carrier);
-  return tunnel_run_loop_with_carrier(&carrier, tun_fd, endpoint);
+  int rc = tunnel_run_loop_with_carrier(&carrier, tun_fd, endpoint);
+  pthread_mutex_lock(&g_session_mu);
+  g_session_in_loop = 0;
+  pthread_mutex_unlock(&g_session_mu);
+  return rc;
 }
 
 int tunnel_run_loop(int tun_fd) {
@@ -1290,51 +1393,76 @@ int tunnel_run_loop(int tun_fd) {
 }
 
 int tunnel_run_proxy_loop(void) {
-  if (!g_session.ready) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "tunnel_run_proxy_loop: not negotiated");
+  (void)pthread_once(&g_proxy_ready_once, init_proxy_ready_cond);
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  int packet_fd = g_proxy_packet_fd;
+  g_proxy_packet_fd = -1;
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+  if (packet_fd < 0) {
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "tunnel_run_proxy_loop: missing proxy packet fd");
+    pthread_mutex_lock(&g_proxy_fd_mu);
+    g_proxy_ready_state = -1;
+    pthread_cond_broadcast(&g_proxy_ready_cond);
+    pthread_mutex_unlock(&g_proxy_fd_mu);
+    tunnel_close_pending_session();
     return TUNNEL_EXIT_BAD_ARGS;
   }
+
+  pthread_mutex_lock(&g_session_mu);
+  if (!g_session.ready || g_session_in_loop) {
+    pthread_mutex_unlock(&g_session_mu);
+    close(packet_fd);
+    pthread_mutex_lock(&g_proxy_fd_mu);
+    g_proxy_ready_state = -1;
+    pthread_cond_broadcast(&g_proxy_ready_cond);
+    pthread_mutex_unlock(&g_proxy_fd_mu);
+    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "tunnel_run_proxy_loop: not negotiated or already running");
+    return TUNNEL_EXIT_BAD_ARGS;
+  }
+  if (atomic_load(&g_stop)) {
+    tunnel_close_session(&g_session, "stopped before proxy loop", 1);
+    pthread_mutex_unlock(&g_session_mu);
+    close(packet_fd);
+    pthread_mutex_lock(&g_proxy_fd_mu);
+    g_proxy_ready_state = -1;
+    pthread_cond_broadcast(&g_proxy_ready_cond);
+    pthread_mutex_unlock(&g_proxy_fd_mu);
+    return TUNNEL_EXIT_OK;
+  }
+  g_session_in_loop = 1;
+  pthread_mutex_unlock(&g_session_mu);
+
+  tun_packet_endpoint_ctx_t seq_ctx;
   packet_endpoint_t endpoint;
-  if (packet_endpoint_init_proxy_queue(&endpoint, &g_proxy_queue) != 0) {
-    tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "proxy queue init failed errno=%d", errno);
-    tunnel_close_session(&g_session, "proxy queue init failed", 1);
-    return TUNNEL_EXIT_PROXY_NOT_IMPLEMENTED;
+  packet_endpoint_init_tun(&endpoint, &seq_ctx, packet_fd);
+  endpoint.name = "proxy-seqpacket";
+  if (set_nonblock(packet_fd) != 0) {
+    tunnel_engine_log(ANDROID_LOG_WARN, LOG_TAG, "proxy seqpacket nonblock failed: errno=%d", errno);
   }
-  atomic_store(&g_proxy_bridge_active, 1);
-  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "proxy-only mode negotiated; native packet bridge active on endpoint=%s",
-                    endpoint.name != NULL ? endpoint.name : "unknown");
-  const int rc = tunnel_run_loop_with_endpoint(-1, &endpoint);
-  tunnel_teardown_proxy_queue(&g_proxy_bridge_active, &g_proxy_bridge_users, &g_proxy_queue);
-  return rc;
-}
 
-int tunnel_proxy_is_bridge_active(void) { return atomic_load(&g_proxy_bridge_active) ? 1 : 0; }
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  g_proxy_ready_state = 1;
+  pthread_cond_broadcast(&g_proxy_ready_cond);
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+  tunnel_engine_log(ANDROID_LOG_INFO, LOG_TAG, "proxy-only mode active on native seqpacket endpoint fd=%d", packet_fd);
 
-int tunnel_proxy_enqueue_outbound_packet(const uint8_t *packet, size_t len) {
-  atomic_fetch_add(&g_proxy_bridge_users, 1);
-  if (!atomic_load(&g_proxy_bridge_active)) {
-    atomic_fetch_sub(&g_proxy_bridge_users, 1);
-    errno = ENOSYS;
-    return -1;
+  tunnel_carrier_t carrier;
+  tunnel_init_carrier_for_session(&g_session, &carrier);
+  int rc = tunnel_run_loop_with_carrier(&carrier, -1, &endpoint);
+
+  pthread_mutex_lock(&g_session_mu);
+  g_session_in_loop = 0;
+  pthread_mutex_unlock(&g_session_mu);
+
+  close(packet_fd);
+  pthread_mutex_lock(&g_proxy_fd_mu);
+  g_proxy_ready_state = -1;
+  pthread_cond_broadcast(&g_proxy_ready_cond);
+  pthread_mutex_unlock(&g_proxy_fd_mu);
+
+  if (rc == TUNNEL_EXIT_OK && !atomic_load(&g_stop)) {
+    rc = TUNNEL_EXIT_NETWORK_LOST;
   }
-  int rc = packet_endpoint_proxy_enqueue_outbound(&g_proxy_queue, packet, len);
-  atomic_fetch_sub(&g_proxy_bridge_users, 1);
-  return rc;
-}
-
-ssize_t tunnel_proxy_dequeue_inbound_packet(uint8_t *packet, size_t len) {
-  return tunnel_proxy_dequeue_inbound_packet_wait(packet, len, 0);
-}
-
-ssize_t tunnel_proxy_dequeue_inbound_packet_wait(uint8_t *packet, size_t len, int timeout_ms) {
-  atomic_fetch_add(&g_proxy_bridge_users, 1);
-  if (!atomic_load(&g_proxy_bridge_active)) {
-    atomic_fetch_sub(&g_proxy_bridge_users, 1);
-    errno = ENOSYS;
-    return -1;
-  }
-  ssize_t rc = packet_endpoint_proxy_dequeue_inbound_wait(&g_proxy_queue, packet, len, timeout_ms);
-  atomic_fetch_sub(&g_proxy_bridge_users, 1);
   return rc;
 }
 

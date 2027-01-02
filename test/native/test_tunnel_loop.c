@@ -34,9 +34,12 @@ static int g_mock_poll_calls = 0;
 static int g_mock_poll_script_len = 0;
 static int g_mock_poll_rc[8];
 static short g_mock_poll_revents0[8];
+static void (*g_mock_poll_hook)(void) = NULL;
 
 static int tf_test_mock_poll(struct pollfd *fds, unsigned long nfds, int timeout) {
   (void)timeout;
+  if (g_mock_poll_hook != NULL)
+    g_mock_poll_hook();
   int idx = g_mock_poll_calls++;
   if (idx >= g_mock_poll_script_len) {
     if (nfds > 0 && fds != NULL)
@@ -416,6 +419,25 @@ static int mock_ep_poll_fd(void *ctx) {
   return 9;
 }
 
+/* Waiter helper verifying tunnel_proxy_wait_loop_ready transitions to 1 while loop polls. */
+static atomic_int g_ready_waiter_done;
+static atomic_int g_observed_ready_in_poll;
+
+static void *proxy_ready_waiter_thread(void *arg) {
+  int *out = (int *)arg;
+  *out = tunnel_proxy_wait_loop_ready(2000);
+  atomic_store(&g_ready_waiter_done, 1);
+  return NULL;
+}
+
+static void record_proxy_ready_in_poll(void) {
+  atomic_store(&g_observed_ready_in_poll, tunnel_proxy_wait_loop_ready(0));
+  for (int i = 0; i < 200 && !atomic_load(&g_ready_waiter_done); i++) {
+    struct timespec ts = {.tv_sec = 0, .tv_nsec = 1000000L};
+    (void)nanosleep(&ts, NULL);
+  }
+}
+
 int main(void) {
   packet_endpoint_t ep = {.ctx = NULL, .read_packet = mock_ep_read, .write_packet = mock_ep_write, .poll_fd = mock_ep_poll_fd, .name = "mock"};
 
@@ -502,6 +524,55 @@ int main(void) {
     assert(g_session.ready == 0);
     tunnel_close_pending_session();
     assert(g_pptp_close_calls == 1);
+  }
+
+  /* 5. Proxy attach/discard/wait_loop_ready and unexpected peer disconnect exit code. */
+  {
+    int fds_a[2] = {-1, -1};
+    int fds_b[2] = {-1, -1};
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds_a) == 0);
+    tunnel_proxy_attach_packet_fd(fds_a[0]);
+    assert(tunnel_proxy_wait_loop_ready(0) == 0);
+    tunnel_proxy_discard_packet_fd();
+    assert(tunnel_proxy_wait_loop_ready(0) == -1);
+    close(fds_a[1]);
+
+    /* Unexpected peer hangup (!g_stop) observes readiness == 1 and returns TUNNEL_EXIT_NETWORK_LOST. */
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds_b) == 0);
+    memset(&g_session, 0, sizeof(g_session));
+    g_session.ready = 1;
+    g_session.protocol = TUNNEL_PROTOCOL_PPTP;
+    atomic_store(&g_stop, 0);
+    atomic_store(&g_ready_waiter_done, 0);
+    atomic_store(&g_observed_ready_in_poll, -99);
+    g_mock_poll_calls = 0;
+    g_mock_poll_script_len = 1;
+    g_mock_poll_rc[0] = 1;
+    g_mock_poll_revents0[0] = POLLHUP;
+    g_mock_poll_hook = record_proxy_ready_in_poll;
+    tunnel_proxy_attach_packet_fd(fds_b[0]);
+    int waiter_rc = -99;
+    pthread_t waiter;
+    assert(pthread_create(&waiter, NULL, proxy_ready_waiter_thread, &waiter_rc) == 0);
+    int rc = tunnel_run_proxy_loop();
+    assert(pthread_join(waiter, NULL) == 0);
+    g_mock_poll_hook = NULL;
+    assert(atomic_load(&g_observed_ready_in_poll) == 1);
+    assert(waiter_rc == 1);
+    assert(rc == TUNNEL_EXIT_NETWORK_LOST);
+    assert(tunnel_proxy_wait_loop_ready(0) == -1);
+    close(fds_b[1]);
+
+    /* Explicit stop (g_stop == 1) returns TUNNEL_EXIT_OK. */
+    assert(socketpair(AF_UNIX, SOCK_DGRAM, 0, fds_b) == 0);
+    memset(&g_session, 0, sizeof(g_session));
+    g_session.ready = 1;
+    g_session.protocol = TUNNEL_PROTOCOL_PPTP;
+    atomic_store(&g_stop, 1);
+    tunnel_proxy_attach_packet_fd(fds_b[0]);
+    rc = tunnel_run_proxy_loop();
+    assert(rc == TUNNEL_EXIT_OK);
+    close(fds_b[1]);
   }
 
   return 0;

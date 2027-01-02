@@ -251,6 +251,57 @@ static int test_inbound_byte_cap_returns_enobufs(void) {
   return 0;
 }
 
+static int test_emsgsize_preserves_outbound_and_inbound_packets(void) {
+  packet_endpoint_t endpoint;
+  proxy_packet_queue_ctx_t ctx;
+  if (init_queue(&endpoint, &ctx) != 0) return 1;
+
+  const uint8_t pkt[] = {1, 2, 3, 4, 5, 6};
+  if (packet_endpoint_proxy_enqueue_outbound(&ctx, pkt, sizeof(pkt)) != 0) return 2;
+  uint8_t small[2] = {0};
+  if (packet_endpoint_read(&endpoint, small, sizeof(small)) != -1 || errno != EMSGSIZE) return 3;
+  if (ctx.outbound_count != 1u || ctx.outbound_bytes != sizeof(pkt)) return 4;
+  uint8_t full[8] = {0};
+  if (packet_endpoint_read(&endpoint, full, sizeof(full)) != (ssize_t)sizeof(pkt) ||
+      memcmp(full, pkt, sizeof(pkt)) != 0) {
+    return 5;
+  }
+
+  if (packet_endpoint_write(&endpoint, pkt, sizeof(pkt)) != 0) return 6;
+  if (packet_endpoint_proxy_dequeue_inbound_wait(&ctx, small, sizeof(small), 10) != -1 || errno != EMSGSIZE) {
+    return 7;
+  }
+  if (ctx.inbound_count != 1u || ctx.inbound_bytes != sizeof(pkt)) return 8;
+  memset(full, 0, sizeof(full));
+  if (packet_endpoint_proxy_dequeue_inbound_wait(&ctx, full, sizeof(full), 10) != (ssize_t)sizeof(pkt) ||
+      memcmp(full, pkt, sizeof(pkt)) != 0) {
+    return 9;
+  }
+
+  packet_endpoint_destroy_proxy_queue(&ctx);
+  return 0;
+}
+
+static int test_enqueue_signal_failure_rolls_back_node(void) {
+  packet_endpoint_t endpoint;
+  proxy_packet_queue_ctx_t ctx;
+  if (init_queue(&endpoint, &ctx) != 0) return 1;
+
+  /* Close notify pipe write end to force proxy_queue_signal() to fail with EBADF. */
+  close(ctx.notify_pipe[1]);
+  ctx.notify_pipe[1] = -1;
+
+  const uint8_t pkt[] = {7, 8, 9};
+  if (packet_endpoint_proxy_enqueue_outbound(&ctx, pkt, sizeof(pkt)) != -1) return 2;
+  if (ctx.outbound_count != 0u || ctx.outbound_bytes != 0u || ctx.outbound_head != NULL ||
+      ctx.outbound_tail != NULL || ctx.outbound_high_water != 0u) {
+    return 3;
+  }
+
+  packet_endpoint_destroy_proxy_queue(&ctx);
+  return 0;
+}
+
 int main(void) {
   int rc = test_fifo_and_byte_counters();
   if (rc != 0) {
@@ -295,6 +346,16 @@ int main(void) {
   rc = test_inbound_byte_cap_returns_enobufs();
   if (rc != 0) {
     fprintf(stderr, "test_inbound_byte_cap_returns_enobufs failed: %d\n", rc);
+    return rc;
+  }
+  rc = test_emsgsize_preserves_outbound_and_inbound_packets();
+  if (rc != 0) {
+    fprintf(stderr, "test_emsgsize_preserves_outbound_and_inbound_packets failed: %d\n", rc);
+    return rc;
+  }
+  rc = test_enqueue_signal_failure_rolls_back_node();
+  if (rc != 0) {
+    fprintf(stderr, "test_enqueue_signal_failure_rolls_back_node failed: %d\n", rc);
     return rc;
   }
   puts("test_packet_endpoint: ok");

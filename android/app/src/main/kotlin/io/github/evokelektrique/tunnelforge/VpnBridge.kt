@@ -171,9 +171,12 @@ object VpnBridge {
     @JvmStatic
     external fun nativeStartProxyLoop(): Int
 
+    @JvmStatic
+    external fun nativeWaitProxyLoopReady(timeoutMs: Int): Int
+
     /*
-     * gVisor bridge calls are used only by proxy-only mode. Packet direction is relative to
-     * gVisor: inbound packets are injected from PPP, outbound packets are read for PPP send.
+     * gVisor bridge calls are used only by proxy-only mode. Packets flow over a native
+     * AF_UNIX SOCK_SEQPACKET pair owned by C and Go; start returns a positive generation ID.
      */
     @JvmStatic
     external fun nativeGvisorStart(
@@ -183,52 +186,73 @@ object VpnBridge {
         prefixLen: Int,
         hasIpv6: Boolean,
         mtu: Int,
-    ): Int
+    ): Long
 
     @JvmStatic
     external fun nativeGvisorStop()
 
     @JvmStatic
-    external fun nativeGvisorInjectInbound(packet: ByteArray): Int
-
-    @JvmStatic
-    external fun nativeGvisorReadOutbound(maxBytes: Int, timeoutMs: Int): ByteArray?
-
-    @JvmStatic
     external fun nativeGvisorTcpOpenCancelable(
-        openId: Int,
+        expectedGen: Long,
+        openId: Long,
         af: Int,
         remoteIp: ByteArray,
         port: Int,
         timeoutMs: Int,
+    ): Long
+
+    @JvmStatic
+    external fun nativeGvisorTcpCancelOpen(expectedGen: Long, openId: Long): Int
+
+    @JvmStatic
+    external fun nativeGvisorTcpRead(sessionId: Long, maxLen: Int, timeoutMs: Int): ByteArray?
+
+    @JvmStatic
+    external fun nativeGvisorTcpWrite(
+        sessionId: Long,
+        bytes: ByteArray,
+        offset: Int,
+        length: Int,
+        timeoutMs: Int,
     ): Int
 
     @JvmStatic
-    external fun nativeGvisorTcpCancelOpen(openId: Int): Int
+    external fun nativeGvisorTcpCloseWrite(sessionId: Long): Int
 
     @JvmStatic
-    external fun nativeGvisorTcpRead(sessionId: Int, maxLen: Int, timeoutMs: Int): ByteArray?
+    external fun nativeGvisorTcpClose(sessionId: Long)
 
     @JvmStatic
-    external fun nativeGvisorTcpWrite(sessionId: Int, bytes: ByteArray, timeoutMs: Int): Int
+    external fun nativeGvisorUdpOpen(expectedGen: Long, ipFamily: Int): Long
 
     @JvmStatic
-    external fun nativeGvisorTcpClose(sessionId: Int)
+    external fun nativeGvisorUdpSendTo(
+        handle: Long,
+        dstIp: String,
+        dstPort: Int,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        timeoutMs: Int,
+    ): Int
 
     @JvmStatic
-    external fun nativeGvisorStats(): IntArray
+    external fun nativeGvisorUdpRecvFrom(
+        handle: Long,
+        outBuf: ByteArray,
+        outSrcIp: Array<String?>,
+        outSrcPort: IntArray,
+        timeoutMs: Int,
+    ): Int
 
     @JvmStatic
-    external fun nativeGvisorOpenDiagnostics(openId: Int): String
+    external fun nativeGvisorUdpClose(handle: Long): Int
 
     @JvmStatic
-    external fun nativeIsProxyPacketBridgeActive(): Boolean
+    external fun nativeGvisorStats(): LongArray
 
     @JvmStatic
-    external fun nativeQueueProxyOutboundPacket(packet: ByteArray): Int
-
-    @JvmStatic
-    external fun nativeReadProxyInboundPacket(maxLen: Int): ByteArray?
+    external fun nativeGvisorOpenDiagnostics(openId: Long): String
 
     @JvmStatic
     external fun nativeSetVpnDnsInterceptIpv4(ipv4: String?): Int

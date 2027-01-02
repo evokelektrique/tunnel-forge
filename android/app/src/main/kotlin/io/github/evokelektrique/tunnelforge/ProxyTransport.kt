@@ -17,6 +17,7 @@ import java.net.SocketTimeoutException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 enum class ProxyTransportFailureReason {
@@ -78,6 +79,7 @@ data class ProxyClientConnection(
     val socket: Socket,
     val input: InputStream,
     val output: OutputStream,
+    val clientEofAlreadySeen: Boolean = false,
 )
 
 data class ProxyUdpDatagram(
@@ -165,65 +167,127 @@ class DirectSocketProxyTransport(
 
 interface GvisorTcpBackend {
     /**
-     * Opens a native gVisor TCP session.
+     * Opens a native gVisor TCP session scoped to [expectedGen].
      *
-     * [openId] is the Android-side descriptor ID. The native bridge uses it for cancellation and
-     * diagnostics until it returns a positive native session ID.
+     * [openId] is the Android-side descriptor ID used for cancellation and diagnostics until
+     * gVisor returns a positive generation-tagged 64-bit session handle.
      */
-    fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int
+    fun open(expectedGen: Long, openId: Long, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Long
 
-    fun cancelOpen(openId: Int): Int = -2
+    fun cancelOpen(expectedGen: Long, openId: Long): Int = -2
 
-    fun read(sessionId: Int, maxLen: Int, timeoutMs: Int): ByteArray?
+    fun read(sessionId: Long, maxLen: Int, timeoutMs: Int): ByteArray?
 
-    fun write(sessionId: Int, bytes: ByteArray, timeoutMs: Int): Int
+    fun write(sessionId: Long, bytes: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int
 
-    fun close(sessionId: Int)
+    fun closeWrite(sessionId: Long): Int = 0
 
-    fun stats(): IntArray = IntArray(GVISOR_STATS_COUNT)
+    fun close(sessionId: Long)
 
-    fun openDiagnostics(openId: Int): String = ""
+    fun stats(): LongArray = LongArray(GVISOR_STATS_COUNT)
+
+    fun openDiagnostics(openId: Long): String = ""
 }
 
-private const val GVISOR_STATS_COUNT = 17
+data class GvisorUdpRecvResult(
+    val length: Int,
+    val sourceIp: String,
+    val sourcePort: Int,
+)
 
-/** Formats the positional native stats array; keep this order aligned with gvisor_bridge_stats. */
-fun formatGvisorStats(stats: IntArray): String {
-    fun at(index: Int): Int = stats.getOrElse(index) { -1 }
+interface GvisorUdpBackend {
+    fun open(expectedGen: Long, ipFamily: Int): Long
+
+    fun sendTo(
+        handle: Long,
+        dstIp: String,
+        dstPort: Int,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        timeoutMs: Int,
+    ): Int
+
+    fun recvFrom(handle: Long, outBuf: ByteArray, timeoutMs: Int): GvisorUdpRecvResult?
+
+    fun close(handle: Long): Int
+}
+
+private const val GVISOR_STATS_COUNT = 20
+
+/** Formats the positional native stats array; keep this order aligned with tf_gvisor_stats. */
+fun formatGvisorStats(stats: LongArray): String {
+    fun at(index: Int): Long = stats.getOrElse(index) { -1L }
     return "gvisorStats running=${at(0)} activeTcp=${at(1)} outboundQueued=${at(2)} openAttempts=${at(3)} " +
         "openOk=${at(4)} openFailed=${at(5)} outboundPackets=${at(6)} inboundPackets=${at(7)} " +
         "pendingOpens=${at(8)} openTimeouts=${at(9)} openImmediate=${at(10)} openResets=${at(11)} " +
-        "openInternal=${at(12)} openCanceled=${at(13)} openSynOut=${at(14)} openSynAckIn=${at(15)} openRstIn=${at(16)}"
+        "openInternal=${at(12)} openCanceled=${at(13)} openSynOut=${at(14)} openSynAckIn=${at(15)} " +
+        "openRstIn=${at(16)} outboundDrops=${at(17)} inboundDrops=${at(18)} activeUdp=${at(19)}"
 }
 
 object VpnBridgeGvisorTcpBackend : GvisorTcpBackend {
-    override fun open(openId: Int, af: Int, remoteIp: ByteArray, port: Int, timeoutMs: Int): Int =
-        VpnBridge.nativeGvisorTcpOpenCancelable(openId, af, remoteIp, port, timeoutMs)
+    override fun open(
+        expectedGen: Long,
+        openId: Long,
+        af: Int,
+        remoteIp: ByteArray,
+        port: Int,
+        timeoutMs: Int,
+    ): Long = VpnBridge.nativeGvisorTcpOpenCancelable(expectedGen, openId, af, remoteIp, port, timeoutMs)
 
-    override fun cancelOpen(openId: Int): Int =
-        VpnBridge.nativeGvisorTcpCancelOpen(openId)
+    override fun cancelOpen(expectedGen: Long, openId: Long): Int =
+        VpnBridge.nativeGvisorTcpCancelOpen(expectedGen, openId)
 
-    override fun read(sessionId: Int, maxLen: Int, timeoutMs: Int): ByteArray? =
+    override fun read(sessionId: Long, maxLen: Int, timeoutMs: Int): ByteArray? =
         VpnBridge.nativeGvisorTcpRead(sessionId, maxLen, timeoutMs)
 
-    override fun write(sessionId: Int, bytes: ByteArray, timeoutMs: Int): Int =
-        VpnBridge.nativeGvisorTcpWrite(sessionId, bytes, timeoutMs)
+    override fun write(sessionId: Long, bytes: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int =
+        VpnBridge.nativeGvisorTcpWrite(sessionId, bytes, offset, length, timeoutMs)
 
-    override fun close(sessionId: Int) {
+    override fun closeWrite(sessionId: Long): Int =
+        VpnBridge.nativeGvisorTcpCloseWrite(sessionId)
+
+    override fun close(sessionId: Long) {
         VpnBridge.nativeGvisorTcpClose(sessionId)
     }
 
-    override fun stats(): IntArray = VpnBridge.nativeGvisorStats()
+    override fun stats(): LongArray = VpnBridge.nativeGvisorStats()
 
-    override fun openDiagnostics(openId: Int): String = VpnBridge.nativeGvisorOpenDiagnostics(openId)
+    override fun openDiagnostics(openId: Long): String = VpnBridge.nativeGvisorOpenDiagnostics(openId)
+}
+
+object VpnBridgeGvisorUdpBackend : GvisorUdpBackend {
+    override fun open(expectedGen: Long, ipFamily: Int): Long =
+        VpnBridge.nativeGvisorUdpOpen(expectedGen, ipFamily)
+
+    override fun sendTo(
+        handle: Long,
+        dstIp: String,
+        dstPort: Int,
+        data: ByteArray,
+        offset: Int,
+        length: Int,
+        timeoutMs: Int,
+    ): Int = VpnBridge.nativeGvisorUdpSendTo(handle, dstIp, dstPort, data, offset, length, timeoutMs)
+
+    override fun recvFrom(handle: Long, outBuf: ByteArray, timeoutMs: Int): GvisorUdpRecvResult? {
+        val srcIp = arrayOfNulls<String>(1)
+        val srcPort = IntArray(1)
+        val rc = VpnBridge.nativeGvisorUdpRecvFrom(handle, outBuf, srcIp, srcPort, timeoutMs)
+        if (rc == -4) return null
+        if (rc == -2) throw IOException("gVisor UDP recv failed: session closed locally.")
+        if (rc < 0) throw IOException("gVisor UDP recv failed code=$rc.")
+        return GvisorUdpRecvResult(length = rc, sourceIp = srcIp[0].orEmpty(), sourcePort = srcPort[0])
+    }
+
+    override fun close(handle: Long): Int = VpnBridge.nativeGvisorUdpClose(handle)
 }
 
 /**
- * Proxy transport backed by the native gVisor TCP bridge.
+ * Proxy transport backed by the native gVisor TCP/UDP bridge.
  *
- * Hostname resolution may be provided by [tunneledResolver] so proxy-only mode does not leak DNS
- * to Android. The resulting IPv4 endpoint is opened through native gVisor; this class only adapts
- * listener sessions to the bridge API and owns Android-side cancellation.
+ * Hostname resolution uses [tunneledCandidatesResolver] / [tunneledResolver] so proxy-only mode
+ * does not leak DNS to Android.
  */
 class GvisorProxyTransport(
     private val resolver: (String) -> List<InetAddress> = { host -> InetAddress.getAllByName(host).toList() },
@@ -231,16 +295,20 @@ class GvisorProxyTransport(
     private val tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)? = null,
     private val requireTunneledDns: Boolean = false,
     private val backend: GvisorTcpBackend = VpnBridgeGvisorTcpBackend,
+    private val udpBackend: GvisorUdpBackend = VpnBridgeGvisorUdpBackend,
+    private val stackGeneration: Long = 1L,
     private val threadFactory: (String, Runnable) -> Thread = { name, task -> Thread(task, name) },
     private val logger: (Int, String) -> Unit = { _, _ -> },
     private val allowIpv4: Boolean = true,
     private val allowIpv6: Boolean = true,
     private val nextSessionId: AtomicInteger = AtomicInteger(1),
+    private val onActivity: () -> Unit = {},
 ) : ProxyTransport {
 
     override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
         GvisorProxyTransportSession(
             descriptor = ProxySessionDescriptor(nextSessionId.getAndIncrement(), request, System.currentTimeMillis()),
+            stackGeneration = stackGeneration,
             resolver = resolver,
             tunneledResolver = tunneledResolver,
             tunneledCandidatesResolver = tunneledCandidatesResolver,
@@ -250,11 +318,29 @@ class GvisorProxyTransport(
             logger = logger,
             allowIpv4 = allowIpv4,
             allowIpv6 = allowIpv6,
+            nextSessionId = nextSessionId,
+            onActivity = onActivity,
+        )
+
+    override fun openUdpAssociation(request: ProxyConnectRequest): ProxyUdpAssociation =
+        GvisorProxyUdpAssociation(
+            descriptor = ProxySessionDescriptor(nextSessionId.getAndIncrement(), request, System.currentTimeMillis()),
+            stackGeneration = stackGeneration,
+            resolver = resolver,
+            tunneledResolver = tunneledResolver,
+            tunneledCandidatesResolver = tunneledCandidatesResolver,
+            requireTunneledDns = requireTunneledDns,
+            udpBackend = udpBackend,
+            logger = logger,
+            allowIpv4 = allowIpv4,
+            allowIpv6 = allowIpv6,
+            onActivity = onActivity,
         )
 }
 
 private class GvisorProxyTransportSession(
     override val descriptor: ProxySessionDescriptor,
+    private val stackGeneration: Long,
     private val resolver: (String) -> List<InetAddress>,
     private val tunneledResolver: ((String) -> String)?,
     private val tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)?,
@@ -264,22 +350,21 @@ private class GvisorProxyTransportSession(
     private val logger: (Int, String) -> Unit,
     private val allowIpv4: Boolean,
     private val allowIpv6: Boolean,
+    private val nextSessionId: AtomicInteger,
+    private val onActivity: () -> Unit,
 ) : ProxyTransportSession {
     private val connected = AtomicBoolean(false)
-    private val closed = AtomicBoolean(false)
     private val tearingDown = AtomicBoolean(false)
-    private val nativeSessionId = AtomicInteger(0)
-    private val openStarted = AtomicBoolean(false)
+    private val openStateLock = Any()
+    private var closedFlag = false
+    private var openInFlight = false
+    private var activeOpenId: Long = descriptor.sessionId.toLong()
+    private val nativeSessionId = AtomicLong(0L)
 
-    /**
-     * Resolves candidate targets (IPv4-first with IPv6 fallback) and opens the native gVisor session.
-     *
-     * Native returns <= 0 for classified open failures and > 0 for a live session. If the client
-     * closes while native open is pending, [close] cancels by descriptor ID and this method reports
-     * the result as [ProxyTransportFailureReason.clientAborted].
-     */
     override fun awaitConnected(timeoutMs: Long) {
-        if (closed.get()) throw IOException("Proxy transport session is already closed.")
+        synchronized(openStateLock) {
+            if (closedFlag) throw IOException("Proxy transport session is already closed.")
+        }
         if (connected.get()) return
         val resolveStartMs = System.currentTimeMillis()
         val candidates = resolveTargets()
@@ -289,12 +374,6 @@ private class GvisorProxyTransportSession(
         var lastFailure: ProxyTransportException? = null
 
         for ((index, remoteAddress) in candidates.withIndex()) {
-            if (closed.get()) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.clientAborted,
-                    "gVisor TCP connect canceled because the client closed before establishment.",
-                )
-            }
             val remainingMs = (deadlineMs - System.currentTimeMillis()).coerceAtLeast(1L)
             val remainingCount = candidates.size - index
             val attemptTimeout =
@@ -305,30 +384,53 @@ private class GvisorProxyTransportSession(
                 }
             val af = if (remoteAddress is Inet6Address) 6 else 4
             val ipBytes = remoteAddress.address
+            val attemptOpenId =
+                synchronized(openStateLock) {
+                    if (closedFlag) {
+                        throw ProxyTransportException(
+                            ProxyTransportFailureReason.clientAborted,
+                            "gVisor TCP connect canceled because the client closed before establishment.",
+                        )
+                    }
+                    val allocated = if (index == 0) descriptor.sessionId.toLong() else nextSessionId.getAndIncrement().toLong()
+                    activeOpenId = allocated
+                    openInFlight = true
+                    allocated
+                }
             logger(
                 Log.DEBUG,
-                "proxy gvisor connect sid=${descriptor.sessionId} cand=${index + 1}/${candidates.size} target=${descriptor.request.host}:${descriptor.request.port} " +
+                "proxy gvisor connect sid=${descriptor.sessionId} gen=$stackGeneration openId=$attemptOpenId cand=${index + 1}/${candidates.size} target=${descriptor.request.host}:${descriptor.request.port} " +
                     "ip=${remoteAddress.hostAddress} timeoutMs=$attemptTimeout resolveMs=$resolveElapsedMs thread=${Thread.currentThread().name} " +
                     formatGvisorStats(backend.stats()),
             )
             val openStartMs = System.currentTimeMillis()
-            openStarted.set(true)
-            val id = backend.open(descriptor.sessionId, af, ipBytes, descriptor.request.port, attemptTimeout)
+            val id = backend.open(stackGeneration, attemptOpenId, af, ipBytes, descriptor.request.port, attemptTimeout)
             val openElapsedMs = System.currentTimeMillis() - openStartMs
-            if (id > 0) {
-                nativeSessionId.set(id)
-                if (closed.get()) {
-                    val toClose = nativeSessionId.getAndSet(0)
-                    if (toClose > 0) {
-                        backend.close(toClose)
+            val mustCloseReturned =
+                synchronized(openStateLock) {
+                    openInFlight = false
+                    if (id > 0L) {
+                        if (closedFlag) {
+                            true
+                        } else {
+                            nativeSessionId.set(id)
+                            connected.set(true)
+                            false
+                        }
+                    } else {
+                        false
                     }
+                }
+            if (id > 0L) {
+                if (mustCloseReturned) {
+                    backend.close(id)
                     throw ProxyTransportException(
                         ProxyTransportFailureReason.clientAborted,
                         "gVisor TCP connect canceled because the client closed before establishment.",
                     )
                 }
-                connected.set(true)
-                val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+                onActivity()
+                val diagnostics = backend.openDiagnostics(attemptOpenId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
                 logger(
                     Log.DEBUG,
                     "proxy gvisor connect ok sid=${descriptor.sessionId} native=$id target=${descriptor.request.host}:${descriptor.request.port} " +
@@ -337,7 +439,7 @@ private class GvisorProxyTransportSession(
                 return
             }
             val reason = failureReasonForOpenCode(id)
-            val diagnostics = backend.openDiagnostics(descriptor.sessionId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
+            val diagnostics = backend.openDiagnostics(attemptOpenId).takeIf { it.isNotBlank() }?.let { " $it" }.orEmpty()
             if (reason != ProxyTransportFailureReason.clientAborted) {
                 logger(
                     Log.WARN,
@@ -368,22 +470,22 @@ private class GvisorProxyTransportSession(
     override fun pumpBidirectional(client: ProxyClientConnection) {
         if (!connected.get()) throw IOException("TCP session is not connected.")
         val failure = AtomicReference<IOException?>(null)
-        /*
-         * The native bridge exposes blocking read/write operations, so each direction owns a
-         * daemon thread. Timeouts are polling points for shutdown, not user-visible failures.
-         */
         val remoteToClient =
             threadFactory(
                 "proxy-gvisor-remote-${descriptor.sessionId}",
                 Runnable {
                     try {
                         while (!tearingDown.get()) {
-                            val chunk = backend.read(nativeSessionId.get(), RELAY_BUFFER_BYTES, READ_TIMEOUT_MS)
+                            val id = nativeSessionId.get()
+                            if (id <= 0L) break
+                            val chunk = backend.read(id, RELAY_BUFFER_BYTES, READ_TIMEOUT_MS)
                             if (chunk == null) continue
                             if (chunk.isEmpty()) {
                                 logGvisorClose(GvisorTcpFailureCategory.cleanEof, "remote->client")
+                                shutdownSocketOutput(client.socket)
                                 break
                             }
+                            onActivity()
                             client.output.write(chunk)
                             client.output.flush()
                         }
@@ -396,25 +498,44 @@ private class GvisorProxyTransportSession(
                             ) {
                                 failure.compareAndSet(null, e)
                             }
+                            tearingDown.set(true)
+                            close()
                         }
                     } finally {
-                        shutdownSocketOutput(client.socket)
+                        if (tearingDown.get()) {
+                            closeQuietly(client.socket)
+                        }
                     }
                 },
             )
         remoteToClient.start()
         val buffer = ByteArray(RELAY_BUFFER_BYTES)
         try {
-            while (!tearingDown.get()) {
-                val read = client.input.read(buffer)
-                if (read < 0) break
-                if (read == 0) continue
-                var offset = 0
-                while (offset < read) {
-                    val chunk = buffer.copyOfRange(offset, read)
-                    val written = backend.write(nativeSessionId.get(), chunk, WRITE_TIMEOUT_MS)
-                    if (written <= 0) throw gvisorWriteFailure(written)
-                    offset += written
+            if (client.clientEofAlreadySeen) {
+                val id = nativeSessionId.get()
+                if (id > 0L) {
+                    backend.closeWrite(id)
+                }
+            } else {
+                while (!tearingDown.get()) {
+                    val read = client.input.read(buffer)
+                    if (read < 0) {
+                        val id = nativeSessionId.get()
+                        if (id > 0L) {
+                            backend.closeWrite(id)
+                        }
+                        break
+                    }
+                    if (read == 0) continue
+                    onActivity()
+                    var offset = 0
+                    while (offset < read) {
+                        val id = nativeSessionId.get()
+                        if (id <= 0L) throw IOException("gVisor TCP write failed: session closed locally.")
+                        val written = backend.write(id, buffer, offset, read - offset, WRITE_TIMEOUT_MS)
+                        if (written <= 0) throw gvisorWriteFailure(written)
+                        offset += written
+                    }
                 }
             }
         } catch (e: IOException) {
@@ -426,10 +547,9 @@ private class GvisorProxyTransportSession(
                 ) {
                     failure.compareAndSet(null, e)
                 }
+                tearingDown.set(true)
+                close()
             }
-        } finally {
-            tearingDown.set(true)
-            shutdownSocketOutput(client.socket)
         }
         try {
             remoteToClient.join()
@@ -437,6 +557,7 @@ private class GvisorProxyTransportSession(
             Thread.currentThread().interrupt()
             throw IOException("Interrupted while relaying proxy traffic.")
         } finally {
+            tearingDown.set(true)
             close()
         }
         failure.get()?.let { throw it }
@@ -445,10 +566,14 @@ private class GvisorProxyTransportSession(
     override fun readRemoteBytes(maxLen: Int, timeoutMs: Int): ByteArray? {
         if (!connected.get()) throw IOException("TCP session is not connected.")
         if (tearingDown.get()) return ByteArray(0)
-        val chunk = backend.read(nativeSessionId.get(), maxLen, timeoutMs)
+        val id = nativeSessionId.get()
+        if (id <= 0L) return ByteArray(0)
+        val chunk = backend.read(id, maxLen, timeoutMs)
         if (chunk == null) return null
         if (chunk.isEmpty()) {
             tearingDown.set(true)
+        } else {
+            onActivity()
         }
         return chunk
     }
@@ -458,118 +583,48 @@ private class GvisorProxyTransportSession(
         if (bytes.isEmpty()) return 0
         var offset = 0
         while (offset < bytes.size) {
-            val chunk = bytes.copyOfRange(offset, bytes.size)
-            val written = backend.write(nativeSessionId.get(), chunk, timeoutMs)
+            val id = nativeSessionId.get()
+            if (id <= 0L) throw IOException("gVisor TCP write failed: session closed locally.")
+            val written = backend.write(id, bytes, offset, bytes.size - offset, timeoutMs)
             if (written <= 0) throw gvisorWriteFailure(written)
             offset += written
         }
+        onActivity()
         return offset
     }
 
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        val handleToClose: Long
+        val shouldCancelOpen: Boolean
+        val cancelOpenId: Long
+        synchronized(openStateLock) {
+            if (closedFlag) return
+            closedFlag = true
+            handleToClose = nativeSessionId.getAndSet(0L)
+            shouldCancelOpen = handleToClose <= 0L && openInFlight
+            cancelOpenId = activeOpenId
+        }
         tearingDown.set(true)
-        val id = nativeSessionId.getAndSet(0)
-        if (id > 0) {
-            backend.close(id)
-        } else if (openStarted.get() && !connected.get()) {
-            backend.cancelOpen(descriptor.sessionId)
+        if (handleToClose > 0L) {
+            backend.close(handleToClose)
+        } else if (shouldCancelOpen) {
+            backend.cancelOpen(stackGeneration, cancelOpenId)
         }
     }
 
-    private fun resolveTargets(): List<InetAddress> {
-        val hint = descriptor.request.familyHint
-        val effectiveV4 = allowIpv4 && hint != ProxyIpFamily.IPV6
-        val effectiveV6 = allowIpv6 && hint != ProxyIpFamily.IPV4
-        descriptor.request.host.toIpAddressOrNull()?.let { literal ->
-            if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.networkUnreachable,
-                    "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
-                )
-            }
-            return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = false))
-        }
-        val tunneledListResolve = tunneledCandidatesResolver
-        if (tunneledListResolve != null) {
-            try {
-                val raw = tunneledListResolve(descriptor.request.host, hint)
-                return filterAndOrderProxyTargets(
-                    candidates = raw,
-                    host = descriptor.request.host,
-                    allowIpv4 = effectiveV4,
-                    allowIpv6 = effectiveV6,
-                    allowLoopbackTargets = false,
-                )
-            } catch (e: ProxyTransportException) {
-                throw e
-            } catch (e: IOException) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.dnsFailed,
-                    e.message ?: "Tunneled DNS lookup failed.",
-                    e,
-                )
-            } catch (e: RuntimeException) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.dnsFailed,
-                    e.message ?: "Tunneled DNS lookup failed.",
-                    e,
-                )
-            }
-        }
-        val tunneledResolve = tunneledResolver
-        if (tunneledResolve != null) {
-            try {
-                val resolvedIp = tunneledResolve(descriptor.request.host)
-                val addr = resolvedIp.toIpAddressOrNull() ?: InetAddress.getByName(resolvedIp)
-                if ((addr is Inet4Address && !effectiveV4) || (addr is Inet6Address && !effectiveV6)) {
-                    throw ProxyTransportException(
-                        ProxyTransportFailureReason.networkUnreachable,
-                        "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
-                    )
-                }
-                logger(
-                    Log.DEBUG,
-                    "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} mode=tunneled ip=$resolvedIp",
-                )
-                return listOf(validateProxyTargetAddress(addr, allowLoopbackTargets = false))
-            } catch (e: ProxyTransportException) {
-                throw e
-            } catch (e: IOException) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.dnsFailed,
-                    e.message ?: "Tunneled DNS lookup failed.",
-                    e,
-                )
-            } catch (e: RuntimeException) {
-                throw ProxyTransportException(
-                    ProxyTransportFailureReason.dnsFailed,
-                    e.message ?: "Tunneled DNS lookup failed.",
-                    e,
-                )
-            }
-        }
-        if (requireTunneledDns) {
-            throw ProxyTransportException(
-                ProxyTransportFailureReason.dnsFailed,
-                "Proxy-only mode requires tunneled DNS for hostname targets.",
-            )
-        }
-        val candidates = resolver(descriptor.request.host)
-        val ordered =
-            filterAndOrderProxyTargets(
-                candidates = candidates,
-                host = descriptor.request.host,
-                allowIpv4 = effectiveV4,
-                allowIpv6 = effectiveV6,
-                allowLoopbackTargets = false,
-            )
-        logger(
-            Log.DEBUG,
-            "proxy gvisor resolve sid=${descriptor.sessionId} host=${descriptor.request.host} count=${ordered.size} first=${ordered.first().hostAddress}",
+    private fun resolveTargets(): List<InetAddress> =
+        resolveProxyTargets(
+            host = descriptor.request.host,
+            familyHint = descriptor.request.familyHint,
+            allowIpv4 = allowIpv4,
+            allowIpv6 = allowIpv6,
+            resolver = resolver,
+            tunneledResolver = tunneledResolver,
+            tunneledCandidatesResolver = tunneledCandidatesResolver,
+            requireTunneledDns = requireTunneledDns,
+            logger = logger,
+            sessionId = descriptor.sessionId,
         )
-        return ordered
-    }
 
     private fun shutdownSocketOutput(socket: Socket) {
         try {
@@ -578,13 +633,20 @@ private class GvisorProxyTransportSession(
         }
     }
 
-    private fun failureReasonForOpenCode(code: Int): ProxyTransportFailureReason =
+    private fun closeQuietly(socket: Socket) {
+        try {
+            socket.close()
+        } catch (_: IOException) {
+        }
+    }
+
+    private fun failureReasonForOpenCode(code: Long): ProxyTransportFailureReason =
         when (code) {
-            -4 -> ProxyTransportFailureReason.upstreamTimeout
-            -7 -> ProxyTransportFailureReason.clientAborted
-            -6 -> ProxyTransportFailureReason.networkUnreachable
-            -2 -> ProxyTransportFailureReason.localServiceUnavailable
-            -1 -> ProxyTransportFailureReason.protocolError
+            -4L -> ProxyTransportFailureReason.upstreamTimeout
+            -7L -> ProxyTransportFailureReason.clientAborted
+            -6L -> ProxyTransportFailureReason.networkUnreachable
+            -2L -> ProxyTransportFailureReason.localServiceUnavailable
+            -1L -> ProxyTransportFailureReason.protocolError
             else -> ProxyTransportFailureReason.upstreamConnectFailed
         }
 
@@ -621,10 +683,268 @@ private class GvisorProxyTransportSession(
     }
 
     private companion object {
-        private const val RELAY_BUFFER_BYTES = 8192
+        private const val RELAY_BUFFER_BYTES = 16_384
         private const val READ_TIMEOUT_MS = 1000
         private const val WRITE_TIMEOUT_MS = 30000
     }
+}
+
+private class GvisorProxyUdpAssociation(
+    override val descriptor: ProxySessionDescriptor,
+    private val stackGeneration: Long,
+    private val resolver: (String) -> List<InetAddress>,
+    private val tunneledResolver: ((String) -> String)?,
+    private val tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)?,
+    private val requireTunneledDns: Boolean,
+    private val udpBackend: GvisorUdpBackend,
+    private val logger: (Int, String) -> Unit,
+    private val allowIpv4: Boolean,
+    private val allowIpv6: Boolean,
+    private val onActivity: () -> Unit,
+) : ProxyUdpAssociation {
+    private val closed = AtomicBoolean(false)
+    private val handleLock = Any()
+    private var v4Handle: Long = 0L
+    private var v6Handle: Long = 0L
+    private val remotes = ConcurrentHashMap.newKeySet<InetSocketAddress>()
+    private val recvOrder = AtomicInteger(0)
+
+    override fun send(datagram: ProxyUdpDatagram) {
+        if (closed.get()) throw IOException("UDP association is already closed.")
+        val remoteAddress =
+            resolveProxyTargets(
+                host = datagram.host,
+                familyHint = ProxyIpFamily.AUTO,
+                allowIpv4 = allowIpv4,
+                allowIpv6 = allowIpv6,
+                resolver = resolver,
+                tunneledResolver = tunneledResolver,
+                tunneledCandidatesResolver = tunneledCandidatesResolver,
+                requireTunneledDns = requireTunneledDns,
+                logger = logger,
+                sessionId = descriptor.sessionId,
+            ).first()
+        val af = if (remoteAddress is Inet6Address) 6 else 4
+        val handle = ensureHandle(af)
+        val canonicalIp =
+            (remoteAddress as? Inet6Address)?.address?.toRfc5952Ipv6Literal()
+                ?: remoteAddress.hostAddress
+                ?: throw IOException("UDP target IP missing.")
+        val remote = InetSocketAddress(remoteAddress, datagram.port)
+        val addedRemote = remotes.add(remote)
+        val rc =
+            udpBackend.sendTo(
+                handle = handle,
+                dstIp = canonicalIp,
+                dstPort = datagram.port,
+                data = datagram.payload,
+                offset = 0,
+                length = datagram.payload.size,
+                timeoutMs = WRITE_TIMEOUT_MS,
+            )
+        if (rc < 0) {
+            if (addedRemote) remotes.remove(remote)
+            throw IOException("gVisor UDP send failed code=$rc.")
+        }
+        onActivity()
+    }
+
+    override fun receive(timeoutMs: Long): ProxyUdpDatagram? {
+        if (closed.get()) return null
+        val deadlineNs = System.nanoTime() + timeoutMs.coerceAtLeast(1L) * NANOS_PER_MILLI
+        val buffer = ByteArray(MAX_UDP_PACKET_BYTES)
+        while (!closed.get()) {
+            val h4: Long
+            val h6: Long
+            synchronized(handleLock) {
+                h4 = v4Handle
+                h6 = v6Handle
+            }
+            val remainingMs = ((deadlineNs - System.nanoTime()) / NANOS_PER_MILLI).coerceAtLeast(1L)
+            if (h4 <= 0L && h6 <= 0L) {
+                try {
+                    Thread.sleep(minOf(remainingMs, IDLE_WAIT_MS))
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return null
+                }
+                if (System.nanoTime() >= deadlineNs) return null
+                continue
+            }
+            val handles =
+                if (h4 > 0L && h6 > 0L) {
+                    if ((recvOrder.getAndIncrement() and 1) == 0) longArrayOf(h4, h6) else longArrayOf(h6, h4)
+                } else if (h4 > 0L) {
+                    longArrayOf(h4)
+                } else {
+                    longArrayOf(h6)
+                }
+            val sliceMs =
+                if (handles.size > 1) {
+                    minOf(remainingMs, DUAL_FAMILY_POLL_MS).coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                } else {
+                    remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
+                }
+            for (handle in handles) {
+                if (closed.get()) return null
+                val recv = udpBackend.recvFrom(handle, buffer, sliceMs) ?: continue
+                val srcAddr = recv.sourceIp.toIpAddressOrNull()
+                if (srcAddr == null || !remotes.contains(InetSocketAddress(srcAddr, recv.sourcePort))) {
+                    logger(
+                        Log.DEBUG,
+                        "proxy gvisor udp drop sid=${descriptor.sessionId} reason=source-mismatch source=${recv.sourceIp}:${recv.sourcePort}",
+                    )
+                    continue
+                }
+                onActivity()
+                val canonicalHost =
+                    (srcAddr as? Inet6Address)?.address?.toRfc5952Ipv6Literal()
+                        ?: srcAddr.hostAddress
+                        ?: recv.sourceIp
+                return ProxyUdpDatagram(
+                    host = canonicalHost,
+                    port = recv.sourcePort,
+                    payload = buffer.copyOf(recv.length),
+                )
+            }
+            if (System.nanoTime() >= deadlineNs) return null
+        }
+        return null
+    }
+
+    private fun ensureHandle(af: Int): Long {
+        synchronized(handleLock) {
+            if (closed.get()) throw IOException("UDP association is already closed.")
+            val existing = if (af == 6) v6Handle else v4Handle
+            if (existing > 0L) return existing
+            val opened = udpBackend.open(stackGeneration, af)
+            if (opened <= 0L) {
+                throw ProxyTransportException(
+                    if (opened == -6L) ProxyTransportFailureReason.networkUnreachable else ProxyTransportFailureReason.localServiceUnavailable,
+                    "gVisor UDP open failed code=$opened for af=$af.",
+                )
+            }
+            if (af == 6) v6Handle = opened else v4Handle = opened
+            return opened
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val h4: Long
+        val h6: Long
+        synchronized(handleLock) {
+            h4 = v4Handle
+            h6 = v6Handle
+            v4Handle = 0L
+            v6Handle = 0L
+        }
+        if (h4 > 0L) runCatching { udpBackend.close(h4) }
+        if (h6 > 0L) runCatching { udpBackend.close(h6) }
+    }
+
+    private companion object {
+        private const val MAX_UDP_PACKET_BYTES = 4096
+        private const val WRITE_TIMEOUT_MS = 5_000
+        private const val IDLE_WAIT_MS = 50L
+        private const val DUAL_FAMILY_POLL_MS = 50L
+        private const val NANOS_PER_MILLI = 1_000_000L
+    }
+}
+
+private fun resolveProxyTargets(
+    host: String,
+    familyHint: ProxyIpFamily,
+    allowIpv4: Boolean,
+    allowIpv6: Boolean,
+    resolver: (String) -> List<InetAddress>,
+    tunneledResolver: ((String) -> String)?,
+    tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)?,
+    requireTunneledDns: Boolean,
+    logger: (Int, String) -> Unit,
+    sessionId: Int,
+): List<InetAddress> {
+    val effectiveV4 = allowIpv4 && familyHint != ProxyIpFamily.IPV6
+    val effectiveV6 = allowIpv6 && familyHint != ProxyIpFamily.IPV4
+    host.toIpAddressOrNull()?.let { literal ->
+        if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.networkUnreachable,
+                "Address family for $host is unavailable in active tunnel.",
+            )
+        }
+        return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = false))
+    }
+    if (tunneledCandidatesResolver != null) {
+        try {
+            val raw = tunneledCandidatesResolver(host, familyHint)
+            return filterAndOrderProxyTargets(
+                candidates = raw,
+                host = host,
+                allowIpv4 = effectiveV4,
+                allowIpv6 = effectiveV6,
+                allowLoopbackTargets = false,
+            )
+        } catch (e: ProxyTransportException) {
+            throw e
+        } catch (e: IOException) {
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.dnsFailed,
+                e.message ?: "Tunneled DNS lookup failed.",
+                e,
+            )
+        } catch (e: RuntimeException) {
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.dnsFailed,
+                e.message ?: "Tunneled DNS lookup failed.",
+                e,
+            )
+        }
+    }
+    if (tunneledResolver != null) {
+        try {
+            val resolvedIp = tunneledResolver(host)
+            val addr = resolvedIp.toIpAddressOrNull() ?: InetAddress.getByName(resolvedIp)
+            if ((addr is Inet4Address && !effectiveV4) || (addr is Inet6Address && !effectiveV6)) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.networkUnreachable,
+                    "Address family for $host is unavailable in active tunnel.",
+                )
+            }
+            logger(Log.DEBUG, "proxy gvisor resolve sid=$sessionId host=$host mode=tunneled ip=$resolvedIp")
+            return listOf(validateProxyTargetAddress(addr, allowLoopbackTargets = false))
+        } catch (e: ProxyTransportException) {
+            throw e
+        } catch (e: IOException) {
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.dnsFailed,
+                e.message ?: "Tunneled DNS lookup failed.",
+                e,
+            )
+        } catch (e: RuntimeException) {
+            throw ProxyTransportException(
+                ProxyTransportFailureReason.dnsFailed,
+                e.message ?: "Tunneled DNS lookup failed.",
+                e,
+            )
+        }
+    }
+    if (requireTunneledDns) {
+        throw ProxyTransportException(
+            ProxyTransportFailureReason.dnsFailed,
+            "Proxy-only mode requires tunneled DNS for hostname targets.",
+        )
+    }
+    val ordered =
+        filterAndOrderProxyTargets(
+            candidates = resolver(host),
+            host = host,
+            allowIpv4 = effectiveV4,
+            allowIpv6 = effectiveV6,
+            allowLoopbackTargets = false,
+        )
+    logger(Log.DEBUG, "proxy gvisor resolve sid=$sessionId host=$host count=${ordered.size} first=${ordered.first().hostAddress}")
+    return ordered
 }
 
 private class DirectSocketProxyUdpAssociation(
@@ -866,14 +1186,19 @@ private class DirectSocketProxyTransportSession(
                 },
             )
         remoteToClient.start()
-        relay(
-            input = client.input,
-            output = socket.getOutputStream(),
-            failure = failure,
-            inputEnded = clientInputEnded,
-            onInputClosed = { shutdownSocketOutput(socket) },
-            clientSocket = client.socket,
-        )
+        if (client.clientEofAlreadySeen) {
+            clientInputEnded.set(true)
+            shutdownSocketOutput(socket)
+        } else {
+            relay(
+                input = client.input,
+                output = socket.getOutputStream(),
+                failure = failure,
+                inputEnded = clientInputEnded,
+                onInputClosed = { shutdownSocketOutput(socket) },
+                clientSocket = client.socket,
+            )
+        }
         try {
             remoteToClient.join()
         } catch (_: InterruptedException) {
@@ -1029,6 +1354,7 @@ private fun validateProxyTargetAddress(
 internal fun openGvisorTunneledSocket(
     server: ResolvedDnsServerConfig,
     backend: GvisorTcpBackend,
+    stackGeneration: Long,
     openIdCounter: AtomicInteger,
     allowIpv4: Boolean,
     allowIpv6: Boolean,
@@ -1056,10 +1382,10 @@ internal fun openGvisorTunneledSocket(
             } else {
                 remainingMs.coerceIn(1L, Int.MAX_VALUE.toLong()).toInt()
             }
-        val openId = openIdCounter.getAndIncrement()
+        val openId = openIdCounter.getAndIncrement().toLong()
         val af = if (addr is Inet6Address) 6 else 4
-        val sessionId = backend.open(openId, af, addr.address, server.port, attemptTimeout)
-        if (sessionId > 0) {
+        val sessionId = backend.open(stackGeneration, openId, af, addr.address, server.port, attemptTimeout)
+        if (sessionId > 0L) {
             return GvisorTcpSocket(
                 backend = backend,
                 initialSessionId = sessionId,
@@ -1076,12 +1402,12 @@ internal fun openGvisorTunneledSocket(
 
 internal class GvisorTcpSocket(
     private val backend: GvisorTcpBackend,
-    initialSessionId: Int,
+    initialSessionId: Long,
     private val remoteAddress: InetAddress,
     private val remotePort: Int,
     initialSoTimeoutMs: Int = 5_000,
 ) : Socket() {
-    private val sessionId = AtomicInteger(initialSessionId)
+    private val sessionId = AtomicLong(initialSessionId)
     private val closed = AtomicBoolean(false)
     @Volatile
     private var soTimeoutMs: Int = initialSoTimeoutMs.coerceAtLeast(0)
@@ -1122,7 +1448,12 @@ internal class GvisorTcpSocket(
 
     override fun shutdownInput() {}
 
-    override fun shutdownOutput() {}
+    override fun shutdownOutput() {
+        val id = sessionId.get()
+        if (id > 0L && !closed.get()) {
+            runCatching { backend.closeWrite(id) }
+        }
+    }
 
     override fun getInputStream(): InputStream {
         if (closed.get()) throw IOException("Socket is closed")
@@ -1136,8 +1467,8 @@ internal class GvisorTcpSocket(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        val id = sessionId.getAndSet(0)
-        if (id > 0) {
+        val id = sessionId.getAndSet(0L)
+        if (id > 0L) {
             backend.close(id)
         }
     }
@@ -1167,7 +1498,7 @@ internal class GvisorTcpSocket(
             val startMs = System.currentTimeMillis()
             while (!closed.get()) {
                 val id = sessionId.get()
-                if (id <= 0) throw IOException("Socket is closed")
+                if (id <= 0L) throw IOException("Socket is closed")
                 val timeout = soTimeoutMs
                 val sliceMs =
                     if (timeout > 0) {
@@ -1213,9 +1544,8 @@ internal class GvisorTcpSocket(
             val end = off + len
             while (pos < end) {
                 val id = sessionId.get()
-                if (id <= 0 || closed.get()) throw IOException("Socket is closed")
-                val slice = b.copyOfRange(pos, end)
-                val written = backend.write(id, slice, WRITE_TIMEOUT_MS)
+                if (id <= 0L || closed.get()) throw IOException("Socket is closed")
+                val written = backend.write(id, b, pos, end - pos, WRITE_TIMEOUT_MS)
                 if (written <= 0) {
                     throw IOException("gVisor DNS socket write failed code=$written")
                 }
