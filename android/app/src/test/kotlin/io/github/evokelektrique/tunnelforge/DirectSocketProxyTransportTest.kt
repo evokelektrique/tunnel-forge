@@ -3,11 +3,13 @@ package io.github.evokelektrique.tunnelforge
 import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet6Address
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -378,6 +380,377 @@ class DirectSocketProxyTransportTest {
             session.close()
         }
     }
+
+    @Test
+    fun targetPolicyDefaultPreservesLegacyBehavior() {
+        val connectAttempts = AtomicInteger(0)
+        val transport =
+            DirectSocketProxyTransport(
+                resolver = { listOf(InetAddress.getByName("10.0.0.5")) },
+                socketFactory = {
+                    connectAttempts.incrementAndGet()
+                    failingConnectSocket()
+                },
+            )
+        // Loopback/link-local/unspecified/multicast still fail with networkUnreachable and legacy message.
+        for (target in listOf("127.0.0.1", "0.0.0.0", "169.254.169.254", "fe80::1", "ff02::1", "::1")) {
+            val session =
+                transport.openTcpSession(
+                    ProxyConnectRequest(
+                        host = target,
+                        port = 443,
+                        protocol = "http-connect",
+                        targetPolicy = ProxyTargetPolicy.DEFAULT,
+                    ),
+                )
+            try {
+                session.awaitConnected(500)
+                throw AssertionError("Expected DEFAULT rejection for $target")
+            } catch (e: ProxyTransportException) {
+                assertEquals(ProxyTransportFailureReason.networkUnreachable, e.failureReason)
+                assertEquals("Connections to local or unspecified addresses are not allowed.", e.message)
+            } finally {
+                session.close()
+            }
+        }
+        assertEquals(0, connectAttempts.get())
+
+        // Private IP is allowed under DEFAULT (reaches socket connect).
+        val privateSession =
+            transport.openTcpSession(
+                ProxyConnectRequest(
+                    host = "private.example",
+                    port = 443,
+                    protocol = "http-connect",
+                    targetPolicy = ProxyTargetPolicy.DEFAULT,
+                ),
+            )
+        try {
+            privateSession.awaitConnected(500)
+            throw AssertionError("Expected stub connect failure")
+        } catch (e: ProxyTransportException) {
+            assertEquals(ProxyTransportFailureReason.upstreamConnectFailed, e.failureReason)
+        } finally {
+            privateSession.close()
+        }
+        assertEquals(1, connectAttempts.get())
+    }
+
+    @Test
+    fun targetPolicyPublicOnlyBlocksPrivateRestrictedAndEmbeddedLiteralsAndHostnames() {
+        val connectAttempts = AtomicInteger(0)
+        val blockedLiterals =
+            listOf(
+                "10.0.0.1",
+                "172.16.0.1",
+                "192.168.1.1",
+                "100.64.0.1",
+                "198.18.0.1",
+                "127.0.0.1",
+                "0.0.0.0",
+                "169.254.169.254",
+                "192.0.0.1",
+                "192.0.2.1",
+                "198.51.100.1",
+                "203.0.113.1",
+                "224.0.0.1",
+                "240.0.0.1",
+                "::1",
+                "::",
+                "fc00::1",
+                "fd12:3456::1",
+                "fe80::1",
+                "fec0::1",
+                "ff02::1",
+                "2001:db8::1",
+                "::ffff:10.0.0.1",
+                "::ffff:127.0.0.1",
+                "::ffff:169.254.169.254",
+                "::0.0.0.0",
+                "::ffff:0:10.0.0.1",
+                "64:ff9b::10.0.0.1",
+                "64:ff9b:1::1",
+                "2002:0a00:0001::1",
+                "2002:7f00:0001::1",
+            )
+        val direct =
+            DirectSocketProxyTransport(
+                resolver = { emptyList() },
+                socketFactory = {
+                    connectAttempts.incrementAndGet()
+                    failingConnectSocket()
+                },
+                allowLoopbackTargets = true,
+            )
+        for (literal in blockedLiterals) {
+            val session =
+                direct.openTcpSession(
+                    ProxyConnectRequest(
+                        host = literal,
+                        port = 443,
+                        protocol = "http-connect",
+                        targetPolicy = ProxyTargetPolicy.PUBLIC_ONLY,
+                    ),
+                )
+            try {
+                session.awaitConnected(500)
+                throw AssertionError("Expected PUBLIC_ONLY to block literal $literal")
+            } catch (e: ProxyTransportException) {
+                assertEquals("Wrong reason for $literal", ProxyTransportFailureReason.targetBlocked, e.failureReason)
+                assertEquals("Target address blocked by proxy policy.", e.message)
+            } finally {
+                session.close()
+            }
+        }
+
+        // Also test raw 16-byte Inet6Address IPv4-mapped form returned by a resolver.
+        val rawMappedPrivate =
+            Inet6Address.getByAddress(
+                null,
+                byteArrayOf(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, -1, 10, 0, 0, 1),
+                -1,
+            )
+        val resolvedBlockedLists =
+            listOf(
+                listOf(InetAddress.getByName("10.0.0.1")),
+                listOf(InetAddress.getByName("100.64.0.10")),
+                listOf(InetAddress.getByName("fc00::1")),
+                listOf(InetAddress.getByName("169.254.169.254")),
+                listOf(InetAddress.getByName("2001:db8::1")),
+                listOf(rawMappedPrivate),
+                listOf(InetAddress.getByName("64:ff9b::10.0.0.1")),
+                listOf(InetAddress.getByName("2002:0a00:0001::1")),
+                // Mixed public + private candidate list must fail-closed before connecting.
+                listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("10.0.0.1")),
+                listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("fc00::1")),
+            )
+        for (candidates in resolvedBlockedLists) {
+            val resolvedTransport =
+                DirectSocketProxyTransport(
+                    resolver = { candidates },
+                    socketFactory = {
+                        connectAttempts.incrementAndGet()
+                        failingConnectSocket()
+                    },
+                    allowLoopbackTargets = true,
+                )
+            val session =
+                resolvedTransport.openTcpSession(
+                    ProxyConnectRequest(
+                        host = "mixed.example",
+                        port = 443,
+                        protocol = "http-connect",
+                        targetPolicy = ProxyTargetPolicy.PUBLIC_ONLY,
+                    ),
+                )
+            try {
+                session.awaitConnected(500)
+                throw AssertionError("Expected PUBLIC_ONLY to block candidates $candidates")
+            } catch (e: ProxyTransportException) {
+                assertEquals(ProxyTransportFailureReason.targetBlocked, e.failureReason)
+                assertEquals("Target address blocked by proxy policy.", e.message)
+            } finally {
+                session.close()
+            }
+        }
+        assertEquals("Blocked targets must never reach socketFactory", 0, connectAttempts.get())
+
+        // Public unicast IP reaches connect.
+        val publicTransport =
+            DirectSocketProxyTransport(
+                resolver = { listOf(InetAddress.getByName("93.184.216.34")) },
+                socketFactory = {
+                    connectAttempts.incrementAndGet()
+                    failingConnectSocket()
+                },
+            )
+        val publicSession =
+            publicTransport.openTcpSession(
+                ProxyConnectRequest(
+                    host = "public.example",
+                    port = 443,
+                    protocol = "http-connect",
+                    targetPolicy = ProxyTargetPolicy.PUBLIC_ONLY,
+                ),
+            )
+        try {
+            publicSession.awaitConnected(500)
+            throw AssertionError("Expected stub connect failure")
+        } catch (e: ProxyTransportException) {
+            assertEquals(ProxyTransportFailureReason.upstreamConnectFailed, e.failureReason)
+        } finally {
+            publicSession.close()
+        }
+        assertEquals(1, connectAttempts.get())
+    }
+
+    @Test
+    fun targetPolicyNoRestrictedAllowsPrivateAndBlocksRestricted() {
+        val connectAttempts = AtomicInteger(0)
+        val privateTargets =
+            listOf(
+                "10.0.0.1",
+                "172.16.0.1",
+                "192.168.1.1",
+                "100.64.0.1",
+                "fc00::1",
+                "64:ff9b:1::1",
+                "::ffff:10.0.0.1",
+                "64:ff9b::10.0.0.1",
+                "2002:0a00:0001::1",
+            )
+        val transport =
+            DirectSocketProxyTransport(
+                resolver = { emptyList() },
+                socketFactory = {
+                    connectAttempts.incrementAndGet()
+                    failingConnectSocket()
+                },
+                allowLoopbackTargets = true,
+            )
+        for (target in privateTargets) {
+            val session =
+                transport.openTcpSession(
+                    ProxyConnectRequest(
+                        host = target,
+                        port = 443,
+                        protocol = "http-connect",
+                        targetPolicy = ProxyTargetPolicy.NO_RESTRICTED,
+                    ),
+                )
+            try {
+                session.awaitConnected(500)
+                throw AssertionError("Expected stub connect failure for allowed private target $target")
+            } catch (e: ProxyTransportException) {
+                assertEquals("Private target $target should be allowed by NO_RESTRICTED", ProxyTransportFailureReason.upstreamConnectFailed, e.failureReason)
+            } finally {
+                session.close()
+            }
+        }
+        assertEquals(privateTargets.size, connectAttempts.get())
+
+        val restrictedTargets =
+            listOf(
+                "127.0.0.1",
+                "::1",
+                "0.0.0.0",
+                "::",
+                "169.254.169.254",
+                "fe80::1",
+                "fec0::1",
+                "224.0.0.1",
+                "ff02::1",
+                "192.0.2.1",
+                "2001:db8::1",
+                "::ffff:169.254.169.254",
+                "64:ff9b::127.0.0.1",
+                "2002:7f00:0001::1",
+            )
+        val beforeBlocked = connectAttempts.get()
+        for (target in restrictedTargets) {
+            val session =
+                transport.openTcpSession(
+                    ProxyConnectRequest(
+                        host = target,
+                        port = 443,
+                        protocol = "http-connect",
+                        targetPolicy = ProxyTargetPolicy.NO_RESTRICTED,
+                    ),
+                )
+            try {
+                session.awaitConnected(500)
+                throw AssertionError("Expected NO_RESTRICTED to block $target")
+            } catch (e: ProxyTransportException) {
+                assertEquals("Wrong reason for $target", ProxyTransportFailureReason.targetBlocked, e.failureReason)
+                assertEquals("Target address blocked by proxy policy.", e.message)
+            } finally {
+                session.close()
+            }
+        }
+        assertEquals(beforeBlocked, connectAttempts.get())
+    }
+
+    @Test
+    fun gvisorProxyTransportEnforcesTargetPolicyOnLiteralAndTunneledCandidates() {
+        val openCalls = AtomicInteger(0)
+        val backend =
+            object : GvisorTcpBackend {
+                override fun open(
+                    expectedGen: Long,
+                    openId: Long,
+                    af: Int,
+                    remoteIp: ByteArray,
+                    port: Int,
+                    timeoutMs: Int,
+                ): Long {
+                    openCalls.incrementAndGet()
+                    return 42L
+                }
+
+                override fun read(sessionId: Long, maxLen: Int, timeoutMs: Int): ByteArray? = null
+
+                override fun write(sessionId: Long, bytes: ByteArray, offset: Int, length: Int, timeoutMs: Int): Int = length
+
+                override fun close(sessionId: Long) = Unit
+            }
+
+        val candidatesTransport =
+            GvisorProxyTransport(
+                tunneledCandidatesResolver = { _, _ ->
+                    listOf(InetAddress.getByName("93.184.216.34"), InetAddress.getByName("10.0.0.2"))
+                },
+                backend = backend,
+            )
+        val blockedSession =
+            candidatesTransport.openTcpSession(
+                ProxyConnectRequest(
+                    host = "rebind.example",
+                    port = 443,
+                    protocol = "http-connect",
+                    targetPolicy = ProxyTargetPolicy.PUBLIC_ONLY,
+                ),
+            )
+        try {
+            blockedSession.awaitConnected(500)
+            throw AssertionError("Expected gVisor PUBLIC_ONLY to reject mixed public+private candidates")
+        } catch (e: ProxyTransportException) {
+            assertEquals(ProxyTransportFailureReason.targetBlocked, e.failureReason)
+        } finally {
+            blockedSession.close()
+        }
+        assertEquals(0, openCalls.get())
+
+        val singleResolverTransport =
+            GvisorProxyTransport(
+                tunneledResolver = { "169.254.169.254" },
+                backend = backend,
+            )
+        val restrictedSession =
+            singleResolverTransport.openTcpSession(
+                ProxyConnectRequest(
+                    host = "metadata.example",
+                    port = 80,
+                    protocol = "http-connect",
+                    targetPolicy = ProxyTargetPolicy.NO_RESTRICTED,
+                ),
+            )
+        try {
+            restrictedSession.awaitConnected(500)
+            throw AssertionError("Expected gVisor NO_RESTRICTED to reject link-local")
+        } catch (e: ProxyTransportException) {
+            assertEquals(ProxyTransportFailureReason.targetBlocked, e.failureReason)
+        } finally {
+            restrictedSession.close()
+        }
+        assertEquals(0, openCalls.get())
+    }
+
+    private fun failingConnectSocket(): Socket =
+        object : Socket() {
+            override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                throw IOException("stub connect failed")
+            }
+        }
 
     @Suppress("UNCHECKED_CAST")
     private fun recordedUdpRemotes(association: ProxyUdpAssociation): MutableSet<InetSocketAddress> {

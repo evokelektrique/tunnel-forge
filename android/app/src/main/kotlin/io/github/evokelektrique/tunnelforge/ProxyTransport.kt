@@ -26,6 +26,7 @@ enum class ProxyTransportFailureReason {
     upstreamTimeout,
     dnsFailed,
     networkUnreachable,
+    targetBlocked,
     protocolError,
     clientAborted,
 }
@@ -62,11 +63,18 @@ enum class ProxyIpFamily {
     IPV6,
 }
 
+enum class ProxyTargetPolicy {
+    DEFAULT,
+    NO_RESTRICTED,
+    PUBLIC_ONLY,
+}
+
 data class ProxyConnectRequest(
     val host: String,
     val port: Int,
     val protocol: String,
     val familyHint: ProxyIpFamily = ProxyIpFamily.AUTO,
+    val targetPolicy: ProxyTargetPolicy = ProxyTargetPolicy.DEFAULT,
 )
 
 data class ProxySessionDescriptor(
@@ -618,6 +626,7 @@ private class GvisorProxyTransportSession(
             familyHint = descriptor.request.familyHint,
             allowIpv4 = allowIpv4,
             allowIpv6 = allowIpv6,
+            targetPolicy = descriptor.request.targetPolicy,
             resolver = resolver,
             tunneledResolver = tunneledResolver,
             tunneledCandidatesResolver = tunneledCandidatesResolver,
@@ -717,6 +726,7 @@ private class GvisorProxyUdpAssociation(
                 familyHint = ProxyIpFamily.AUTO,
                 allowIpv4 = allowIpv4,
                 allowIpv6 = allowIpv6,
+                targetPolicy = descriptor.request.targetPolicy,
                 resolver = resolver,
                 tunneledResolver = tunneledResolver,
                 tunneledCandidatesResolver = tunneledCandidatesResolver,
@@ -857,6 +867,7 @@ private fun resolveProxyTargets(
     familyHint: ProxyIpFamily,
     allowIpv4: Boolean,
     allowIpv6: Boolean,
+    targetPolicy: ProxyTargetPolicy = ProxyTargetPolicy.DEFAULT,
     resolver: (String) -> List<InetAddress>,
     tunneledResolver: ((String) -> String)?,
     tunneledCandidatesResolver: ((String, ProxyIpFamily) -> List<InetAddress>)?,
@@ -867,13 +878,16 @@ private fun resolveProxyTargets(
     val effectiveV4 = allowIpv4 && familyHint != ProxyIpFamily.IPV6
     val effectiveV6 = allowIpv6 && familyHint != ProxyIpFamily.IPV4
     host.toIpAddressOrNull()?.let { literal ->
+        if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+            validateProxyTargetAddress(literal, allowLoopbackTargets = false, targetPolicy = targetPolicy)
+        }
         if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
             throw ProxyTransportException(
                 ProxyTransportFailureReason.networkUnreachable,
                 "Address family for $host is unavailable in active tunnel.",
             )
         }
-        return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = false))
+        return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = false, targetPolicy = targetPolicy))
     }
     if (tunneledCandidatesResolver != null) {
         try {
@@ -884,6 +898,7 @@ private fun resolveProxyTargets(
                 allowIpv4 = effectiveV4,
                 allowIpv6 = effectiveV6,
                 allowLoopbackTargets = false,
+                targetPolicy = targetPolicy,
             )
         } catch (e: ProxyTransportException) {
             throw e
@@ -905,6 +920,9 @@ private fun resolveProxyTargets(
         try {
             val resolvedIp = tunneledResolver(host)
             val addr = resolvedIp.toIpAddressOrNull() ?: InetAddress.getByName(resolvedIp)
+            if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+                validateProxyTargetAddress(addr, allowLoopbackTargets = false, targetPolicy = targetPolicy)
+            }
             if ((addr is Inet4Address && !effectiveV4) || (addr is Inet6Address && !effectiveV6)) {
                 throw ProxyTransportException(
                     ProxyTransportFailureReason.networkUnreachable,
@@ -912,7 +930,7 @@ private fun resolveProxyTargets(
                 )
             }
             logger(Log.DEBUG, "proxy gvisor resolve sid=$sessionId host=$host mode=tunneled ip=$resolvedIp")
-            return listOf(validateProxyTargetAddress(addr, allowLoopbackTargets = false))
+            return listOf(validateProxyTargetAddress(addr, allowLoopbackTargets = false, targetPolicy = targetPolicy))
         } catch (e: ProxyTransportException) {
             throw e
         } catch (e: IOException) {
@@ -942,6 +960,7 @@ private fun resolveProxyTargets(
             allowIpv4 = effectiveV4,
             allowIpv6 = effectiveV6,
             allowLoopbackTargets = false,
+            targetPolicy = targetPolicy,
         )
     logger(Log.DEBUG, "proxy gvisor resolve sid=$sessionId host=$host count=${ordered.size} first=${ordered.first().hostAddress}")
     return ordered
@@ -1012,10 +1031,24 @@ private class DirectSocketProxyUdpAssociation(
     }
 
     private fun resolveTarget(host: String): InetAddress {
+        val targetPolicy = descriptor.request.targetPolicy
         host.toIpAddressOrNull()?.let { literal ->
-            return validateProxyTargetAddress(literal, allowLoopbackTargets = allowLoopbackTargets)
+            return validateProxyTargetAddress(
+                literal,
+                allowLoopbackTargets = allowLoopbackTargets,
+                targetPolicy = targetPolicy,
+            )
         }
         val candidates = resolver(host)
+        if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+            for (candidate in candidates) {
+                validateProxyTargetAddress(
+                    candidate,
+                    allowLoopbackTargets = allowLoopbackTargets,
+                    targetPolicy = targetPolicy,
+                )
+            }
+        }
         val resolved =
             candidates.firstOrNull { it is Inet4Address }
                 ?: candidates.firstOrNull { it is Inet6Address }
@@ -1027,7 +1060,11 @@ private class DirectSocketProxyUdpAssociation(
             Log.DEBUG,
             "proxy direct udp resolve sid=${descriptor.sessionId} host=$host ip=${resolved.hostAddress}",
         )
-        return validateProxyTargetAddress(resolved, allowLoopbackTargets = allowLoopbackTargets)
+        return validateProxyTargetAddress(
+            resolved,
+            allowLoopbackTargets = allowLoopbackTargets,
+            targetPolicy = targetPolicy,
+        )
     }
 
     private companion object {
@@ -1219,16 +1256,30 @@ private class DirectSocketProxyTransportSession(
 
     private fun resolveTargets(): List<InetAddress> {
         val hint = descriptor.request.familyHint
+        val targetPolicy = descriptor.request.targetPolicy
         val effectiveV4 = allowIpv4 && hint != ProxyIpFamily.IPV6
         val effectiveV6 = allowIpv6 && hint != ProxyIpFamily.IPV4
         descriptor.request.host.toIpAddressOrNull()?.let { literal ->
+            if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+                validateProxyTargetAddress(
+                    literal,
+                    allowLoopbackTargets = allowLoopbackTargets,
+                    targetPolicy = targetPolicy,
+                )
+            }
             if ((literal is Inet4Address && !effectiveV4) || (literal is Inet6Address && !effectiveV6)) {
                 throw ProxyTransportException(
                     ProxyTransportFailureReason.networkUnreachable,
                     "Address family for ${descriptor.request.host} is unavailable in active tunnel.",
                 )
             }
-            return listOf(validateProxyTargetAddress(literal, allowLoopbackTargets = allowLoopbackTargets))
+            return listOf(
+                validateProxyTargetAddress(
+                    literal,
+                    allowLoopbackTargets = allowLoopbackTargets,
+                    targetPolicy = targetPolicy,
+                ),
+            )
         }
         val candidates = resolver(descriptor.request.host)
         val ordered =
@@ -1238,6 +1289,7 @@ private class DirectSocketProxyTransportSession(
                 allowIpv4 = effectiveV4,
                 allowIpv6 = effectiveV6,
                 allowLoopbackTargets = allowLoopbackTargets,
+                targetPolicy = targetPolicy,
             )
         logger(
             Log.DEBUG,
@@ -1301,13 +1353,148 @@ private class DirectSocketProxyTransportSession(
     }
 }
 
+private enum class ProxySsrfAddressClass {
+    PUBLIC_UNICAST,
+    LOOPBACK,
+    PRIVATE_NETWORK,
+    ALWAYS_BLOCKED,
+}
+
+private fun classifyProxySsrfIpv4Bytes(bytes: ByteArray, offset: Int): ProxySsrfAddressClass {
+    if (offset < 0 || offset + 4 > bytes.size) return ProxySsrfAddressClass.ALWAYS_BLOCKED
+    val a = bytes[offset].toInt() and 0xff
+    val b = bytes[offset + 1].toInt() and 0xff
+    val c = bytes[offset + 2].toInt() and 0xff
+    if (a == 127) return ProxySsrfAddressClass.LOOPBACK
+    if (a == 0 ||
+        (a == 169 && b == 254) ||
+        (a == 192 && b == 0 && c == 0) ||
+        (a == 192 && b == 0 && c == 2) ||
+        (a == 198 && b == 51 && c == 100) ||
+        (a == 203 && b == 0 && c == 113) ||
+        a >= 224
+    ) {
+        return ProxySsrfAddressClass.ALWAYS_BLOCKED
+    }
+    if (a == 10 ||
+        (a == 100 && b in 64..127) ||
+        (a == 172 && b in 16..31) ||
+        (a == 192 && b == 168) ||
+        (a == 198 && (b == 18 || b == 19))
+    ) {
+        return ProxySsrfAddressClass.PRIVATE_NETWORK
+    }
+    return ProxySsrfAddressClass.PUBLIC_UNICAST
+}
+
+private fun classifyProxySsrfAddress(address: InetAddress): ProxySsrfAddressClass {
+    val bytes = address.address
+    if (address is Inet4Address) {
+        return classifyProxySsrfIpv4Bytes(bytes, 0)
+    }
+    if (address is Inet6Address) {
+        if (bytes.size != 16) return ProxySsrfAddressClass.ALWAYS_BLOCKED
+        val b0 = bytes[0].toInt() and 0xff
+        val b1 = bytes[1].toInt() and 0xff
+        val b2 = bytes[2].toInt() and 0xff
+        val b3 = bytes[3].toInt() and 0xff
+        val b4 = bytes[4].toInt() and 0xff
+        val b5 = bytes[5].toInt() and 0xff
+        val b8 = bytes[8].toInt() and 0xff
+        val b9 = bytes[9].toInt() and 0xff
+        val b10 = bytes[10].toInt() and 0xff
+        val b11 = bytes[11].toInt() and 0xff
+        val b15 = bytes[15].toInt() and 0xff
+
+        // Unspecified :: and loopback ::1
+        var top120Zero = true
+        for (i in 0 until 15) {
+            if (bytes[i] != 0.toByte()) {
+                top120Zero = false
+                break
+            }
+        }
+        if (top120Zero) {
+            if (b15 == 0) return ProxySsrfAddressClass.ALWAYS_BLOCKED
+            if (b15 == 1) return ProxySsrfAddressClass.LOOPBACK
+        }
+
+        // Link-local fe80::/10 and deprecated site-local fec0::/10
+        if (b0 == 0xfe && (b1 and 0x80) == 0x80) {
+            return ProxySsrfAddressClass.ALWAYS_BLOCKED
+        }
+        // Multicast ff00::/8
+        if (b0 == 0xff) return ProxySsrfAddressClass.ALWAYS_BLOCKED
+        // Unique local fc00::/7
+        if ((b0 and 0xfe) == 0xfc) return ProxySsrfAddressClass.PRIVATE_NETWORK
+
+        // 1) IPv4-mapped ::ffff:0:0/96 and IPv4-compatible ::0.0.0.0/96
+        var top80Zero = true
+        for (i in 0 until 10) {
+            if (bytes[i] != 0.toByte()) {
+                top80Zero = false
+                break
+            }
+        }
+        if (top80Zero && ((b10 == 0xff && b11 == 0xff) || (b10 == 0 && b11 == 0))) {
+            return classifyProxySsrfIpv4Bytes(bytes, 12)
+        }
+
+        // 2) IPv4-translated ::ffff:0:0:0/96 (RFC 2765)
+        var top64Zero = true
+        for (i in 0 until 8) {
+            if (bytes[i] != 0.toByte()) {
+                top64Zero = false
+                break
+            }
+        }
+        if (top64Zero && b8 == 0xff && b9 == 0xff && b10 == 0 && b11 == 0) {
+            return classifyProxySsrfIpv4Bytes(bytes, 12)
+        }
+
+        // 3) Well-known NAT64 prefix 64:ff9b::/96 (RFC 6052) and local-use 64:ff9b:1::/48
+        if (b0 == 0x00 && b1 == 0x64 && b2 == 0xff && b3 == 0x9b) {
+            val wellKnownZero = (4 until 12).all { bytes[it] == 0.toByte() }
+            if (wellKnownZero) {
+                return classifyProxySsrfIpv4Bytes(bytes, 12)
+            }
+            if (b4 == 0x00 && b5 == 0x01) {
+                return ProxySsrfAddressClass.PRIVATE_NETWORK
+            }
+        }
+
+        // 4) 6to4 2002::/16 (RFC 3056) embeds IPv4 in bytes[2..5]
+        if (b0 == 0x20 && b1 == 0x02) {
+            return classifyProxySsrfIpv4Bytes(bytes, 2)
+        }
+
+        // 5) Documentation 2001:db8::/32
+        if (b0 == 0x20 && b1 == 0x01 && b2 == 0x0d && b3 == 0xb8) {
+            return ProxySsrfAddressClass.ALWAYS_BLOCKED
+        }
+
+        return ProxySsrfAddressClass.PUBLIC_UNICAST
+    }
+    return ProxySsrfAddressClass.ALWAYS_BLOCKED
+}
+
 private fun filterAndOrderProxyTargets(
     candidates: List<InetAddress>,
     host: String,
     allowIpv4: Boolean,
     allowIpv6: Boolean,
     allowLoopbackTargets: Boolean,
+    targetPolicy: ProxyTargetPolicy = ProxyTargetPolicy.DEFAULT,
 ): List<InetAddress> {
+    if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+        for (candidate in candidates) {
+            validateProxyTargetAddress(
+                candidate,
+                allowLoopbackTargets = allowLoopbackTargets,
+                targetPolicy = targetPolicy,
+            )
+        }
+    }
     val v4 = if (allowIpv4) candidates.filterIsInstance<Inet4Address>() else emptyList()
     val v6 = if (allowIpv6) candidates.filterIsInstance<Inet6Address>() else emptyList()
     val ordered = (v4 + v6).distinctBy { it.address.contentHashCode() to it.address.size }
@@ -1317,37 +1504,74 @@ private fun filterAndOrderProxyTargets(
             "No compatible IP address available for $host.",
         )
     }
-    return ordered.map { validateProxyTargetAddress(it, allowLoopbackTargets = allowLoopbackTargets) }
+    return ordered.map {
+        validateProxyTargetAddress(
+            it,
+            allowLoopbackTargets = allowLoopbackTargets,
+            targetPolicy = targetPolicy,
+        )
+    }
 }
 
 private fun validateProxyTargetAddress(
     address: InetAddress,
     allowLoopbackTargets: Boolean,
+    targetPolicy: ProxyTargetPolicy = ProxyTargetPolicy.DEFAULT,
 ): InetAddress {
-    if ((!allowLoopbackTargets && address.isLoopbackAddress) ||
-        address.isAnyLocalAddress ||
-        address.isLinkLocalAddress ||
-        address.isMulticastAddress
-    ) {
-        throw ProxyTransportException(
-            ProxyTransportFailureReason.networkUnreachable,
-            "Connections to local or unspecified addresses are not allowed.",
-        )
-    }
-    if (address is Inet6Address) {
-        val bytes = address.address
-        // Check IPv4-mapped IPv6 (::ffff:0:0/96) embedded IPv4 target.
-        val isIpv4Mapped =
-            bytes.size == 16 &&
-                (0..9).all { bytes[it] == 0.toByte() } &&
-                bytes[10] == 0xff.toByte() &&
-                bytes[11] == 0xff.toByte()
-        if (isIpv4Mapped) {
-            val embedded = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
-            validateProxyTargetAddress(embedded, allowLoopbackTargets = allowLoopbackTargets)
+    when (targetPolicy) {
+        ProxyTargetPolicy.DEFAULT -> {
+            if ((!allowLoopbackTargets && address.isLoopbackAddress) ||
+                address.isAnyLocalAddress ||
+                address.isLinkLocalAddress ||
+                address.isMulticastAddress
+            ) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.networkUnreachable,
+                    "Connections to local or unspecified addresses are not allowed.",
+                )
+            }
+            if (address is Inet6Address) {
+                val bytes = address.address
+                // Check IPv4-mapped IPv6 (::ffff:0:0/96) embedded IPv4 target.
+                val isIpv4Mapped =
+                    bytes.size == 16 &&
+                        (0..9).all { bytes[it] == 0.toByte() } &&
+                        bytes[10] == 0xff.toByte() &&
+                        bytes[11] == 0xff.toByte()
+                if (isIpv4Mapped) {
+                    val embedded = InetAddress.getByAddress(bytes.copyOfRange(12, 16))
+                    validateProxyTargetAddress(
+                        embedded,
+                        allowLoopbackTargets = allowLoopbackTargets,
+                        targetPolicy = ProxyTargetPolicy.DEFAULT,
+                    )
+                }
+            }
+            return address
+        }
+        ProxyTargetPolicy.NO_RESTRICTED -> {
+            val classification = classifyProxySsrfAddress(address)
+            if (classification == ProxySsrfAddressClass.LOOPBACK ||
+                classification == ProxySsrfAddressClass.ALWAYS_BLOCKED
+            ) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.targetBlocked,
+                    "Target address blocked by proxy policy.",
+                )
+            }
+            return address
+        }
+        ProxyTargetPolicy.PUBLIC_ONLY -> {
+            val classification = classifyProxySsrfAddress(address)
+            if (classification != ProxySsrfAddressClass.PUBLIC_UNICAST) {
+                throw ProxyTransportException(
+                    ProxyTransportFailureReason.targetBlocked,
+                    "Target address blocked by proxy policy.",
+                )
+            }
+            return address
         }
     }
-    return address
 }
 
 /** Opens a [Socket] backed by [GvisorTcpBackend] for tunneled TCP/DoT/DoH DNS queries in Proxy-Only mode. */

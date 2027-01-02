@@ -3279,6 +3279,408 @@ class ProxyServerRuntimeTest {
             runtime.stop()
         }
     }
+
+    @Test
+    fun targetPolicyPublicOnlyBlocksPrivateAndRestrictedWith403EvenWhenSuppressed() {
+        val port = findFreePort()
+        val transport =
+            DirectSocketProxyTransport(
+                resolver = { host ->
+                    when (host) {
+                        "internal.example" -> listOf(java.net.InetAddress.getByName("10.0.0.5"))
+                        "meta.example" -> listOf(java.net.InetAddress.getByName("169.254.169.254"))
+                        else -> listOf(java.net.InetAddress.getByName("93.184.216.34"))
+                    }
+                },
+                allowLoopbackTargets = true,
+            )
+        val runtime =
+            ProxyServerRuntime(
+                config =
+                    ProxyRuntimeConfig(
+                        httpEnabled = true,
+                        httpPort = port,
+                        socksEnabled = false,
+                        socksPort = 1080,
+                        suppressUpstreamHttpErrors = true,
+                    ),
+                transport = transport,
+            )
+        runtime.start()
+        try {
+            val requests =
+                listOf(
+                    "CONNECT internal.example:443 HTTP/1.1\r\nHost: internal.example:443\r\nX-TF-Target-Policy: public-only\r\n\r\n",
+                    "CONNECT meta.example:80 HTTP/1.1\r\nHost: meta.example:80\r\nX-TF-Target-Policy: public-only\r\n\r\n",
+                    "GET http://internal.example/sub HTTP/1.1\r\nHost: internal.example\r\nX-TF-Target-Policy: public-only\r\n\r\n",
+                    "GET http://meta.example/latest HTTP/1.1\r\nHost: meta.example\r\nX-TF-Target-Policy: public-only\r\n\r\n",
+                )
+            for (rawReq in requests) {
+                Socket("127.0.0.1", port).use { socket ->
+                    socket.soTimeout = 2_000
+                    val out = BufferedOutputStream(socket.getOutputStream())
+                    val inp = BufferedInputStream(socket.getInputStream())
+                    out.write(rawReq.toByteArray(StandardCharsets.US_ASCII))
+                    out.flush()
+                    val resp = readResponseWithBody(inp)
+                    assertTrue("Expected 403 Forbidden for $rawReq, got: $resp", resp.startsWith("HTTP/1.1 403 Forbidden"))
+                }
+            }
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun targetPolicyNoRestrictedAllowsPrivateAndBlocksRestrictedWith403() {
+        val port = findFreePort()
+        val observedRequests = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val realResolver: (String) -> List<java.net.InetAddress> = { host ->
+            when (host) {
+                "lan.example" -> listOf(java.net.InetAddress.getByName("192.168.1.50"))
+                "meta.example" -> listOf(java.net.InetAddress.getByName("169.254.169.254"))
+                "doc.example" -> listOf(java.net.InetAddress.getByName("2001:db8::1"))
+                else -> listOf(java.net.InetAddress.getByName("127.0.0.1"))
+            }
+        }
+        val direct =
+            DirectSocketProxyTransport(
+                resolver = realResolver,
+                socketFactory = {
+                    object : Socket() {
+                        override fun connect(endpoint: java.net.SocketAddress?, timeout: Int) {
+                            throw java.io.IOException("stub refused")
+                        }
+                    }
+                },
+                allowLoopbackTargets = true,
+            )
+        val recordingTransport =
+            object : ProxyTransport {
+                override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                    observedRequests.add(request)
+                    return direct.openTcpSession(request)
+                }
+            }
+        val runtime =
+            ProxyServerRuntime(
+                config =
+                    ProxyRuntimeConfig(
+                        httpEnabled = true,
+                        httpPort = port,
+                        socksEnabled = false,
+                        socksPort = 1080,
+                        suppressUpstreamHttpErrors = false,
+                    ),
+                transport = recordingTransport,
+            )
+        runtime.start()
+        try {
+            // Private target passes policy (fails with 502 from stub refused, NOT 403).
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 2_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+                out.write(
+                    "CONNECT lan.example:443 HTTP/1.1\r\nHost: lan.example:443\r\nX-TF-Target-Policy: no-restricted\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                out.flush()
+                val resp = readResponseWithBody(inp)
+                assertTrue("Expected 502 (not 403) for allowed private target, got: $resp", resp.startsWith("HTTP/1.1 502 Bad Gateway"))
+            }
+            assertEquals(ProxyTargetPolicy.NO_RESTRICTED, observedRequests.last().targetPolicy)
+
+            // Restricted targets return 403.
+            for (target in listOf("169.254.169.254:80", "127.0.0.1:8080", "[2001:db8::1]:443", "0.0.0.0:80", "meta.example:80", "doc.example:443")) {
+                Socket("127.0.0.1", port).use { socket ->
+                    socket.soTimeout = 2_000
+                    val out = BufferedOutputStream(socket.getOutputStream())
+                    val inp = BufferedInputStream(socket.getInputStream())
+                    out.write(
+                        "CONNECT $target HTTP/1.1\r\nHost: $target\r\nX-TF-Target-Policy: no-restricted\r\n\r\n"
+                            .toByteArray(StandardCharsets.US_ASCII),
+                    )
+                    out.flush()
+                    val resp = readResponseWithBody(inp)
+                    assertTrue("Expected 403 Forbidden for $target, got: $resp", resp.startsWith("HTTP/1.1 403 Forbidden"))
+                }
+            }
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun targetPolicyMalformedEmptyAndDuplicateHeadersReturn400FromLoopback() {
+        val port = findFreePort()
+        val transportCalls = AtomicInteger(0)
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport =
+                    object : ProxyTransport {
+                        override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                            transportCalls.incrementAndGet()
+                            return successfulSession(request)
+                        }
+                    },
+            )
+        runtime.start()
+        try {
+            val badHeaderBlocks =
+                listOf(
+                    "X-TF-Target-Policy: public_only\r\n",
+                    "X-TF-Target-Policy: \r\n",
+                    "X-TF-Target-Policy: public-only\r\nX-TF-Target-Policy: no-restricted\r\n",
+                    "x-tf-target-policy: public-only\r\nX-TF-Target-Policy: public-only\r\n",
+                )
+            for (hdr in badHeaderBlocks) {
+                for (prefix in listOf("CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n", "GET http://example.com/sub HTTP/1.1\r\nHost: example.com\r\n")) {
+                    Socket("127.0.0.1", port).use { socket ->
+                        socket.soTimeout = 2_000
+                        val out = BufferedOutputStream(socket.getOutputStream())
+                        val inp = BufferedInputStream(socket.getInputStream())
+                        out.write((prefix + hdr + "\r\n").toByteArray(StandardCharsets.US_ASCII))
+                        out.flush()
+                        val resp = readResponseWithBody(inp)
+                        assertTrue("Expected 400 Bad Request for $prefix$hdr, got: $resp", resp.startsWith("HTTP/1.1 400 Bad Request"))
+                    }
+                }
+            }
+            assertEquals("Malformed target policy must fail-closed before opening transport", 0, transportCalls.get())
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun targetPolicyIgnoredFromNonLoopbackAndStrippedFromForwardedUpstreamHttp() {
+        val observedRequests = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val forwardedPayloads = CopyOnWriteArrayList<String>()
+        val transport =
+            object : ProxyTransport {
+                override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                    observedRequests.add(request)
+                    return object : StubProxyTransportSession() {
+                        override val descriptor = ProxySessionDescriptor(observedRequests.size, request, 0)
+
+                        override fun awaitConnected(timeoutMs: Long) = Unit
+
+                        override fun pumpBidirectional(client: ProxyClientConnection) {
+                            forwardedPayloads.add(readForwardedRequest(client.input))
+                            client.output.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".toByteArray(StandardCharsets.US_ASCII))
+                            client.output.flush()
+                        }
+
+                        override fun close() = Unit
+                    }
+                }
+            }
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport = transport,
+            )
+        runtime.start()
+        try {
+            // 1. Loopback forward request strips X-TF-Target-Policy and X-TF-IP-Family from upstream HTTP.
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 2_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+                out.write(
+                    (
+                        "GET http://example.com/sub HTTP/1.1\r\n" +
+                            "Host: example.com\r\n" +
+                            "X-TF-Target-Policy: public-only\r\n" +
+                            "X-TF-IP-Family: ipv4\r\n" +
+                            "Connection: close\r\n\r\n"
+                    ).toByteArray(StandardCharsets.US_ASCII),
+                )
+                out.flush()
+                val resp = readResponseWithBody(inp)
+                assertTrue(resp.startsWith("HTTP/1.1 200 OK"))
+            }
+            assertEquals(1, observedRequests.size)
+            assertEquals(ProxyTargetPolicy.PUBLIC_ONLY, observedRequests[0].targetPolicy)
+            assertFalse("X-TF-Target-Policy must be stripped", forwardedPayloads[0].lowercase().contains("x-tf-target-policy"))
+            assertFalse("X-TF-IP-Family must be stripped", forwardedPayloads[0].lowercase().contains("x-tf-ip-family"))
+
+            // 2. Non-loopback client: even malformed or public-only X-TF-Target-Policy is ignored (DEFAULT) and still stripped.
+            val handleHttpClient = ProxyServerRuntime::class.java.getDeclaredMethod("handleHttpClient", Socket::class.java)
+            handleHttpClient.isAccessible = true
+            val nonLoopbackRaw =
+                (
+                    "GET http://example.com/lan HTTP/1.1\r\n" +
+                        "Host: example.com\r\n" +
+                        "X-TF-Target-Policy: malformed_from_lan\r\n" +
+                        "X-TF-IP-Family: ipv6\r\n" +
+                        "Connection: close\r\n\r\n"
+                ).toByteArray(StandardCharsets.US_ASCII)
+            val responseOut = java.io.ByteArrayOutputStream()
+            val fakeNonLoopbackSocket =
+                object : Socket() {
+                    private val inStream = java.io.ByteArrayInputStream(nonLoopbackRaw)
+
+                    override fun getInetAddress(): java.net.InetAddress = java.net.InetAddress.getByName("192.168.1.99")
+
+                    override fun getInputStream(): InputStream = inStream
+
+                    override fun getOutputStream(): java.io.OutputStream = responseOut
+
+                    override fun isClosed(): Boolean = false
+
+                    override fun setSoTimeout(timeout: Int) = Unit
+                }
+            handleHttpClient.invoke(runtime, fakeNonLoopbackSocket)
+            val lanResponse = responseOut.toString(StandardCharsets.US_ASCII.name())
+            assertTrue("Expected 200 OK from non-loopback peer, got: $lanResponse", lanResponse.startsWith("HTTP/1.1 200 OK"))
+            assertEquals(2, observedRequests.size)
+            assertEquals(ProxyTargetPolicy.DEFAULT, observedRequests[1].targetPolicy)
+            assertFalse(forwardedPayloads[1].lowercase().contains("x-tf-target-policy"))
+            assertFalse(forwardedPayloads[1].lowercase().contains("x-tf-ip-family"))
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun httpForwardDisablesUpstreamKeepAliveReuseWhenTargetPolicyIsNonDefault() {
+        val openedSessions = CopyOnWriteArrayList<ProxyConnectRequest>()
+        val closedSessionIds = CopyOnWriteArrayList<Int>()
+        val transport =
+            object : ProxyTransport {
+                override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession {
+                    val id = openedSessions.size + 1
+                    openedSessions.add(request)
+                    if (request.targetPolicy == ProxyTargetPolicy.PUBLIC_ONLY && id >= 2) {
+                        return object : StubProxyTransportSession() {
+                            override val descriptor = ProxySessionDescriptor(id, request, 0)
+
+                            override fun awaitConnected(timeoutMs: Long) {
+                                throw ProxyTransportException(
+                                    ProxyTransportFailureReason.targetBlocked,
+                                    "Target address blocked by proxy policy.",
+                                )
+                            }
+
+                            override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+
+                            override fun close() {
+                                closedSessionIds.add(id)
+                            }
+                        }
+                    }
+                    return object : StubProxyTransportSession() {
+                        override val descriptor = ProxySessionDescriptor(id, request, 0)
+
+                        override fun awaitConnected(timeoutMs: Long) = Unit
+
+                        override fun pumpBidirectional(client: ProxyClientConnection) {
+                            readForwardedRequest(client.input)
+                            client.output.write(
+                                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok"
+                                    .toByteArray(StandardCharsets.US_ASCII),
+                            )
+                            client.output.flush()
+                            // Hold open until proxy closes upstream.
+                            while (client.input.read() >= 0) {
+                            }
+                        }
+
+                        override fun close() {
+                            closedSessionIds.add(id)
+                        }
+                    }
+                }
+            }
+        val port = findFreePort()
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = true, httpPort = port, socksEnabled = false, socksPort = 1080),
+                transport = transport,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", port).use { socket ->
+                socket.soTimeout = 3_000
+                val out = BufferedOutputStream(socket.getOutputStream())
+                val inp = BufferedInputStream(socket.getInputStream())
+
+                // Request 1: DEFAULT policy establishes a keep-alive upstream session #1.
+                out.write(
+                    "GET http://example.com/one HTTP/1.1\r\nHost: example.com\r\nConnection: keep-alive\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                out.flush()
+                val resp1Headers = readResponse(inp)
+                assertTrue(resp1Headers.startsWith("HTTP/1.1 200 OK"))
+                assertEquals("ok", String(inp.readNBytes(2), StandardCharsets.US_ASCII))
+
+                // Request 2 on SAME client socket to SAME host with public-only must NOT reuse session #1.
+                out.write(
+                    "GET http://example.com/two HTTP/1.1\r\nHost: example.com\r\nX-TF-Target-Policy: public-only\r\nConnection: close\r\n\r\n"
+                        .toByteArray(StandardCharsets.US_ASCII),
+                )
+                out.flush()
+                val resp2 = readResponseWithBody(inp)
+                assertTrue("Expected 403 Forbidden from fresh policy-checked upstream, got: $resp2", resp2.startsWith("HTTP/1.1 403 Forbidden"))
+            }
+            assertEquals(2, openedSessions.size)
+            assertEquals(ProxyTargetPolicy.DEFAULT, openedSessions[0].targetPolicy)
+            assertEquals(ProxyTargetPolicy.PUBLIC_ONLY, openedSessions[1].targetPolicy)
+            assertTrue("Expected prior keep-alive upstream session 1 to be closed", closedSessionIds.contains(1))
+        } finally {
+            runtime.stop()
+        }
+    }
+
+    @Test
+    fun socks5MapsTargetBlockedToConnectionNotAllowed() {
+        val socksPort = findFreePort()
+        val transport =
+            object : ProxyTransport {
+                override fun openTcpSession(request: ProxyConnectRequest): ProxyTransportSession =
+                    object : StubProxyTransportSession() {
+                        override val descriptor = ProxySessionDescriptor(1, request, 0)
+
+                        override fun awaitConnected(timeoutMs: Long) {
+                            throw ProxyTransportException(
+                                ProxyTransportFailureReason.targetBlocked,
+                                "Target address blocked by proxy policy.",
+                            )
+                        }
+
+                        override fun pumpBidirectional(client: ProxyClientConnection) = Unit
+
+                        override fun close() = Unit
+                    }
+            }
+        val runtime =
+            ProxyServerRuntime(
+                config = ProxyRuntimeConfig(httpEnabled = false, httpPort = 8080, socksEnabled = true, socksPort = socksPort),
+                transport = transport,
+            )
+        runtime.start()
+        try {
+            Socket("127.0.0.1", socksPort).use { socket ->
+                socket.soTimeout = 2_000
+                val out = socket.getOutputStream()
+                val inp = socket.getInputStream()
+                out.write(byteArrayOf(0x05, 0x01, 0x00))
+                out.flush()
+                assertEquals(2, inp.readNBytes(2).size)
+                out.write(byteArrayOf(0x05, 0x01, 0x00, 0x01, 10, 0, 0, 1, 0x01, 0xbb.toByte()))
+                out.flush()
+                val reply = inp.readNBytes(10)
+                assertEquals(0x02, reply[1].toInt() and 0xff)
+            }
+        } finally {
+            runtime.stop()
+        }
+    }
 }
 
 internal abstract class StubProxyTransportSession : ProxyTransportSession {

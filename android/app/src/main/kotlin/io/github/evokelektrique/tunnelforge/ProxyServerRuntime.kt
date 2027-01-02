@@ -652,6 +652,43 @@ class ProxyServerRuntime(
         return ok
     }
 
+    private fun parseLoopbackTargetPolicy(
+        client: Socket,
+        request: ParsedHttpRequest,
+        protocol: String,
+    ): ProxyTargetPolicy {
+        if (client.inetAddress?.isLoopbackAddress != true) {
+            return ProxyTargetPolicy.DEFAULT
+        }
+        val policyHeaders = request.headers.filter { it.hasName("X-TF-Target-Policy") }
+        if (policyHeaders.isEmpty()) {
+            return ProxyTargetPolicy.DEFAULT
+        }
+        if (policyHeaders.size > 1) {
+            throw HttpProxyRequestException(
+                protocol = protocol,
+                reason = "invalid-target-policy",
+                statusCode = 400,
+                statusText = "Bad Request",
+                publicMessage = "Invalid target policy header.",
+                logDetail = "count=${policyHeaders.size}",
+            )
+        }
+        return when (policyHeaders.single().value.trim().lowercase()) {
+            "public-only" -> ProxyTargetPolicy.PUBLIC_ONLY
+            "no-restricted" -> ProxyTargetPolicy.NO_RESTRICTED
+            else ->
+                throw HttpProxyRequestException(
+                    protocol = protocol,
+                    reason = "invalid-target-policy",
+                    statusCode = 400,
+                    statusText = "Bad Request",
+                    publicMessage = "Invalid target policy header.",
+                    logDetail = "value=${policyHeaders.single().value.sanitizeForLog()}",
+                )
+        }
+    }
+
     private fun handleHttpConnect(
         client: Socket,
         pushbackInput: PushbackInputStream,
@@ -680,12 +717,14 @@ class ProxyServerRuntime(
             } else {
                 ProxyIpFamily.AUTO
             }
+        val targetPolicy = parseLoopbackTargetPolicy(client, request, "http-connect")
         val connectRequest =
             ProxyConnectRequest(
                 host = target.first,
                 port = target.second,
                 protocol = "http-connect",
                 familyHint = familyHint,
+                targetPolicy = targetPolicy,
             )
         debug(
             "proxy request proto=http-connect method=${request.method} version=${request.version} target=${connectRequest.host}:${connectRequest.port} headers=${request.headers.namesForLog()} ${runtimeDiagnostics()}",
@@ -765,15 +804,23 @@ class ProxyServerRuntime(
         existingUpstream: PlainHttpUpstream?,
     ): PlainHttpForwardResult? {
         val target = parseHttpForwardTarget(request)
+        val protocol = if (target.secureUpstream) "https-proxy" else "http-proxy"
+        val targetPolicy = parseLoopbackTargetPolicy(client, request, protocol)
         val connectRequest =
             ProxyConnectRequest(
                 host = target.host,
                 port = target.port,
-                protocol = if (target.secureUpstream) "https-proxy" else "http-proxy",
+                protocol = protocol,
+                targetPolicy = targetPolicy,
             )
         val forwardedBytes = buildHttpForwardPrefix(request, target)
         var sessionId: Int? = null
-        var upstream = existingUpstream?.takeIf { it.matches(target) && !it.closed.get() }
+        var upstream =
+            if (targetPolicy != ProxyTargetPolicy.DEFAULT) {
+                null
+            } else {
+                existingUpstream?.takeIf { it.matches(target) && !it.closed.get() }
+            }
         if (upstream == null) {
             existingUpstream?.close()
         }
@@ -1300,6 +1347,7 @@ class ProxyServerRuntime(
             ProxyTransportFailureReason.dnsFailed,
             ProxyTransportFailureReason.networkUnreachable,
             -> true
+            ProxyTransportFailureReason.targetBlocked,
             ProxyTransportFailureReason.localServiceUnavailable,
             ProxyTransportFailureReason.protocolError,
             ProxyTransportFailureReason.clientAborted,
@@ -1309,6 +1357,8 @@ class ProxyServerRuntime(
 
     private fun httpTransportFailureFor(failure: ProxyEndpointFailure): HttpFailureResponse {
         return when (failure.reason) {
+            ProxyTransportFailureReason.targetBlocked ->
+                HttpFailureResponse(403, "Forbidden", failure.message)
             ProxyTransportFailureReason.upstreamTimeout ->
                 HttpFailureResponse(504, "Gateway Timeout", failure.message)
             ProxyTransportFailureReason.localServiceUnavailable ->
@@ -1325,6 +1375,7 @@ class ProxyServerRuntime(
 
     private fun socksReplyForTransportFailure(failure: IOException): Int {
         return when (categorizeTransportFailure(failure).reason) {
+            ProxyTransportFailureReason.targetBlocked -> SOCKS_REPLY_CONNECTION_NOT_ALLOWED
             ProxyTransportFailureReason.upstreamTimeout -> SOCKS_REPLY_TTL_EXPIRED
             ProxyTransportFailureReason.dnsFailed -> SOCKS_REPLY_HOST_UNREACHABLE
             ProxyTransportFailureReason.networkUnreachable -> SOCKS_REPLY_NETWORK_UNREACHABLE
@@ -1720,7 +1771,9 @@ class ProxyServerRuntime(
         for (header in request.headers) {
             if (header.hasName("Proxy-Connection") ||
                 header.hasName("Proxy-Authorization") ||
-                header.hasName("Connection")
+                header.hasName("Connection") ||
+                header.hasName("X-TF-Target-Policy") ||
+                header.hasName("X-TF-IP-Family")
             ) {
                 continue
             }
@@ -2294,6 +2347,7 @@ class ProxyServerRuntime(
         private const val SOCKS_CMD_UDP_ASSOCIATE = 0x03
         private const val SOCKS_REPLY_SUCCEEDED = 0x00
         private const val SOCKS_REPLY_GENERAL_FAILURE = 0x01
+        private const val SOCKS_REPLY_CONNECTION_NOT_ALLOWED = 0x02
         private const val SOCKS_REPLY_NETWORK_UNREACHABLE = 0x03
         private const val SOCKS_REPLY_HOST_UNREACHABLE = 0x04
         private const val SOCKS_REPLY_TTL_EXPIRED = 0x06
