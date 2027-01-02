@@ -81,7 +81,7 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
         final isRedirect = redirects > 0;
         final hopClient = _clientFactory();
         try {
-          hopClient.connectionTimeout = connectTimeout;
+          // Omit hopClient.connectionTimeout: dart:_http throws SocketException instead of TimeoutException.
           hopClient.findProxy = (_) => 'DIRECT';
           if (route.kind == SubscriptionRouteKind.direct) {
             hopClient.connectionFactory =
