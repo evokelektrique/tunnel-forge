@@ -299,20 +299,30 @@ jobs:
             echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Check Android API 37 availability
+        id: android-platform
+        run: |
+          if [[ -f "${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}/android.jar" ]]; then
+            echo "installed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "installed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Restore Android SDK platform cache
         id: cache-android-platform
+        if: steps.android-platform.outputs.installed != 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
           key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
 
       - name: Install Android API 37
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
           "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;${{ env.ANDROID_PLATFORM }}"
 
       - name: Save Android SDK platform cache
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
@@ -396,20 +406,30 @@ jobs:
             echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Check Android API 37 availability
+        id: android-platform
+        run: |
+          if [[ -f "${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}/android.jar" ]]; then
+            echo "installed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "installed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Restore Android SDK platform cache
         id: cache-android-platform
+        if: steps.android-platform.outputs.installed != 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}
           key: android-sdk-platform-${{ env.ANDROID_PLATFORM }}
 
       - name: Install Android API 37
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
           "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install "platforms;${{ env.ANDROID_PLATFORM }}"
 
       - name: Save Android SDK platform cache
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/${{ env.ANDROID_PLATFORM }}

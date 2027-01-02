@@ -181,20 +181,30 @@ jobs:
             echo "sdk.dir=${{ steps.sdk.outputs.root }}"
           } > local.properties
 
+      - name: Check Android SDK platform availability
+        id: android-platform
+        run: |
+          if [[ -f "${{ steps.sdk.outputs.root }}/platforms/android-37.0/android.jar" ]]; then
+            echo "installed=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "installed=false" >> "${GITHUB_OUTPUT}"
+          fi
+
       - name: Restore Android SDK platform cache
         id: cache-android-platform
+        if: steps.android-platform.outputs.installed != 'true'
         uses: actions/cache/restore@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/android-37.0
           key: android-sdk-platform-android-37.0
 
       - name: Install Android SDK platform
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         run: |
           "${{ steps.sdk.outputs.root }}/cmdline-tools/latest/bin/sdkmanager" --install 'platforms;android-37.0'
 
       - name: Save Android SDK platform cache
-        if: steps.cache-android-platform.outputs.cache-hit != 'true'
+        if: steps.android-platform.outputs.installed != 'true' && steps.cache-android-platform.outputs.cache-hit != 'true'
         uses: actions/cache/save@v6
         with:
           path: ${{ steps.sdk.outputs.root }}/platforms/android-37.0
@@ -231,6 +241,9 @@ jobs:
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@v4
+        env:
+          # Manual builds cannot use overlay-base databases; disable to avoid fallback warning.
+          CODEQL_OVERLAY_DATABASE_MODE: none
         with:
           languages: c-cpp
           build-mode: manual
