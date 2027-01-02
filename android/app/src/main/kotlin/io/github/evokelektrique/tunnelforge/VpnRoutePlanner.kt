@@ -23,8 +23,7 @@ internal data class VpnRoutePlan(
  * Pure JVM route planner for Android VpnService TUN configuration.
  *
  * Computes full-tunnel or direct-LAN-bypass route plans across API 33+ (`excludeRoute`)
- * and API 28-32 (exact complement CIDRs) while preserving active VPN DNS reachability
- * and VPN server peer exclusions.
+ * and API 28-32 (exact complement CIDRs) while preserving active VPN DNS reachability.
  */
 internal object VpnRoutePlanner {
     val LAN_BYPASS_IPV4_CIDRS: List<IpCidr> =
@@ -64,41 +63,15 @@ internal object VpnRoutePlanner {
         allowDirectLan: Boolean,
         supportsExcludeRoute: Boolean,
         vpnDnsServers: List<InetAddress>,
-        excludedServerPeers: List<InetAddress>,
     ): VpnRoutePlan {
-        val excludedV4 =
-            if (hasIpv4) {
-                excludedServerPeers.filterIsInstance<Inet4Address>().distinctBy { ipv4ToLong(it) }
-            } else {
-                emptyList()
-            }
-        val excludedV6 =
-            if (hasIpv6) {
-                excludedServerPeers.filterIsInstance<Inet6Address>().distinctBy { ipv6ToBigInt(it) }
-            } else {
-                emptyList()
-            }
-
         if (!allowDirectLan) {
             val included =
                 buildList {
                     if (hasIpv4) add(DEFAULT_IPV4)
                     if (hasIpv6) add(DEFAULT_IPV6)
                 }
-            val excluded =
-                if (supportsExcludeRoute) {
-                    buildList {
-                        excludedV4.forEach { add(IpCidr(it, 32)) }
-                        excludedV6.forEach { add(IpCidr(it, 128)) }
-                    }
-                } else {
-                    emptyList()
-                }
-            return VpnRoutePlan(includedRoutes = included, excludedRoutes = excluded)
+            return VpnRoutePlan(includedRoutes = included, excludedRoutes = emptyList())
         }
-
-        val excludedV4Set = excludedV4.mapTo(HashSet()) { ipv4ToLong(it) }
-        val excludedV6Set = excludedV6.mapTo(HashSet()) { ipv6ToBigInt(it) }
 
         val retainedDnsRoutes =
             buildList {
@@ -110,7 +83,6 @@ internal object VpnRoutePlanner {
                         is Inet4Address -> {
                             if (!hasIpv4) continue
                             val v4 = ipv4ToLong(dns)
-                            if (v4 in excludedV4Set) continue
                             if (isExactHostBypassV4(v4)) continue
                             if (isInIpv4Cidrs(v4, LAN_BYPASS_IPV4_CIDRS) && seenV4.add(v4)) {
                                 add(IpCidr(dns, 32))
@@ -120,7 +92,6 @@ internal object VpnRoutePlanner {
                         is Inet6Address -> {
                             if (!hasIpv6) continue
                             val v6 = ipv6ToBigInt(dns)
-                            if (v6 in excludedV6Set) continue
                             if (isExactHostBypassV6(v6)) continue
                             if (isInIpv6Cidrs(v6, LAN_BYPASS_IPV6_CIDRS) && seenV6.add(v6)) {
                                 add(IpCidr(dns, 128))
@@ -139,22 +110,8 @@ internal object VpnRoutePlanner {
                 }
             val excluded =
                 buildList {
-                    if (hasIpv4) {
-                        addAll(LAN_BYPASS_IPV4_CIDRS)
-                        for (peer in excludedV4) {
-                            if (!isInIpv4Cidrs(ipv4ToLong(peer), LAN_BYPASS_IPV4_CIDRS)) {
-                                add(IpCidr(peer, 32))
-                            }
-                        }
-                    }
-                    if (hasIpv6) {
-                        addAll(LAN_BYPASS_IPV6_CIDRS)
-                        for (peer in excludedV6) {
-                            if (!isInIpv6Cidrs(ipv6ToBigInt(peer), LAN_BYPASS_IPV6_CIDRS)) {
-                                add(IpCidr(peer, 128))
-                            }
-                        }
-                    }
+                    if (hasIpv4) addAll(LAN_BYPASS_IPV4_CIDRS)
+                    if (hasIpv6) addAll(LAN_BYPASS_IPV6_CIDRS)
                 }
             return VpnRoutePlan(includedRoutes = included, excludedRoutes = excluded)
         }

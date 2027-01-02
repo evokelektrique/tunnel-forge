@@ -11,10 +11,7 @@ import java.net.InetAddress
 
 class VpnRoutePlannerTest {
     @Test
-    fun `full tunnel mode routes all active families without LAN bypass`() {
-        val v4Peer = InetAddress.getByName("198.51.100.10")
-        val v6Peer = InetAddress.getByName("2001:db8::10")
-
+    fun `full tunnel mode routes all active families without exclusions on all API levels`() {
         val api33Plan =
             VpnRoutePlanner.planRoutes(
                 hasIpv4 = true,
@@ -22,16 +19,12 @@ class VpnRoutePlannerTest {
                 allowDirectLan = false,
                 supportsExcludeRoute = true,
                 vpnDnsServers = listOf(InetAddress.getByName("10.0.0.1"), InetAddress.getByName("fd00:7466::53")),
-                excludedServerPeers = listOf(v4Peer, v6Peer),
             )
         assertEquals(
             listOf(cidr("0.0.0.0", 0), cidr("::", 0)),
             api33Plan.includedRoutes,
         )
-        assertEquals(
-            listOf(IpCidr(v4Peer, 32), IpCidr(v6Peer, 128)),
-            api33Plan.excludedRoutes,
-        )
+        assertTrue(api33Plan.excludedRoutes.isEmpty())
 
         val api28Plan =
             VpnRoutePlanner.planRoutes(
@@ -40,16 +33,13 @@ class VpnRoutePlannerTest {
                 allowDirectLan = false,
                 supportsExcludeRoute = false,
                 vpnDnsServers = listOf(InetAddress.getByName("10.0.0.1")),
-                excludedServerPeers = listOf(v4Peer, v6Peer),
             )
         assertEquals(listOf(cidr("0.0.0.0", 0)), api28Plan.includedRoutes)
         assertTrue(api28Plan.excludedRoutes.isEmpty())
     }
 
     @Test
-    fun `API 33+ direct LAN bypass excludes RFC ranges, retains private DNS, and honors server exclusion`() {
-        val publicPeer = InetAddress.getByName("198.51.100.20")
-        val privatePeer = InetAddress.getByName("192.168.1.1")
+    fun `API 33+ direct LAN bypass excludes only RFC ranges and retains all private DNS host routes`() {
         val plan =
             VpnRoutePlanner.planRoutes(
                 hasIpv4 = true,
@@ -60,7 +50,7 @@ class VpnRoutePlannerTest {
                     listOf(
                         InetAddress.getByName("10.0.0.1"),
                         InetAddress.getByName("192.168.1.53"),
-                        InetAddress.getByName("192.168.1.1"), // matches excluded peer: must stay excluded
+                        InetAddress.getByName("192.168.1.1"), // private LAN address must still be retained
                         InetAddress.getByName("1.1.1.1"), // public: already covered by 0.0.0.0/0
                         InetAddress.getByName("127.0.0.1"), // loopback: never retained
                         InetAddress.getByName("255.255.255.255"), // exact broadcast: never retained
@@ -68,7 +58,6 @@ class VpnRoutePlannerTest {
                         InetAddress.getByName("2606:4700:4700::1111"), // public v6
                         InetAddress.getByName("::1"), // loopback v6
                     ),
-                excludedServerPeers = listOf(publicPeer, privatePeer),
             )
 
         assertEquals(
@@ -77,14 +66,13 @@ class VpnRoutePlannerTest {
                 cidr("::", 0),
                 cidr("10.0.0.1", 32),
                 cidr("192.168.1.53", 32),
+                cidr("192.168.1.1", 32),
                 cidr("fd00:7466::53", 128),
             ),
             plan.includedRoutes,
         )
         assertEquals(
-            VpnRoutePlanner.LAN_BYPASS_IPV4_CIDRS +
-                listOf(IpCidr(publicPeer, 32)) +
-                VpnRoutePlanner.LAN_BYPASS_IPV6_CIDRS,
+            VpnRoutePlanner.LAN_BYPASS_IPV4_CIDRS + VpnRoutePlanner.LAN_BYPASS_IPV6_CIDRS,
             plan.excludedRoutes,
         )
     }
@@ -98,7 +86,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = true,
                 vpnDnsServers = listOf(InetAddress.getByName("fd00:7466::53"), InetAddress.getByName("10.0.0.1")),
-                excludedServerPeers = listOf(InetAddress.getByName("2001:db8::1")),
             )
         assertEquals(listOf(cidr("0.0.0.0", 0), cidr("10.0.0.1", 32)), v4Only.includedRoutes)
         assertEquals(VpnRoutePlanner.LAN_BYPASS_IPV4_CIDRS, v4Only.excludedRoutes)
@@ -110,7 +97,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = true,
                 vpnDnsServers = listOf(InetAddress.getByName("fd00:7466::53"), InetAddress.getByName("10.0.0.1")),
-                excludedServerPeers = listOf(InetAddress.getByName("198.51.100.1")),
             )
         assertEquals(listOf(cidr("::", 0), cidr("fd00:7466::53", 128)), v6Only.includedRoutes)
         assertEquals(VpnRoutePlanner.LAN_BYPASS_IPV6_CIDRS, v6Only.excludedRoutes)
@@ -125,7 +111,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = false,
                 vpnDnsServers = emptyList(),
-                excludedServerPeers = emptyList(),
             )
         assertTrue(plan.excludedRoutes.isEmpty())
 
@@ -197,7 +182,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = false,
                 vpnDnsServers = emptyList(),
-                excludedServerPeers = emptyList(),
             )
         assertTrue(plan.excludedRoutes.isEmpty())
 
@@ -243,7 +227,7 @@ class VpnRoutePlannerTest {
     }
 
     @Test
-    fun `API 28-32 retains private DNS host routes and respects server peer exclusion`() {
+    fun `API 28-32 retains all private DNS host routes inside LAN bypass`() {
         val plan =
             VpnRoutePlanner.planRoutes(
                 hasIpv4 = true,
@@ -256,12 +240,11 @@ class VpnRoutePlannerTest {
                         InetAddress.getByName("192.168.1.1"),
                         InetAddress.getByName("fd00:7466::53"),
                     ),
-                excludedServerPeers = listOf(InetAddress.getByName("192.168.1.1")),
             )
 
         assertTrue(plan.includedRoutes.contains(cidr("10.0.0.1", 32)))
+        assertTrue(plan.includedRoutes.contains(cidr("192.168.1.1", 32)))
         assertTrue(plan.includedRoutes.contains(cidr("fd00:7466::53", 128)))
-        assertFalse(plan.includedRoutes.contains(cidr("192.168.1.1", 32)))
     }
 
     @Test
@@ -273,7 +256,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = false,
                 supportsExcludeRoute = true,
                 vpnDnsServers = emptyList(),
-                excludedServerPeers = emptyList(),
             )
         assertEquals(listOf(cidr("0.0.0.0", 0), cidr("::", 0)), blockingOff.includedRoutes)
         assertTrue(blockingOff.excludedRoutes.isEmpty())
@@ -285,7 +267,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = true,
                 vpnDnsServers = emptyList(),
-                excludedServerPeers = emptyList(),
             )
         assertEquals(listOf(cidr("0.0.0.0", 0), cidr("::", 0)), blockingOnApi33.includedRoutes)
         assertEquals(
@@ -300,7 +281,6 @@ class VpnRoutePlannerTest {
                 allowDirectLan = true,
                 supportsExcludeRoute = false,
                 vpnDnsServers = emptyList(),
-                excludedServerPeers = emptyList(),
             )
         assertFalse(blockingOnApi28.includedRoutes.contains(cidr("10.0.0.1", 32)))
         assertFalse(blockingOnApi28.includedRoutes.contains(cidr("fd00:7466::53", 128)))

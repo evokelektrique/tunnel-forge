@@ -444,7 +444,6 @@ class TunnelVpnService : VpnService() {
                     allowDirectLan = config.allowDirectLan,
                     supportsExcludeRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
                     vpnDnsServers = parsedDnsServers,
-                    excludedServerPeers = resolveVpnServerPeers(config.server, negotiated.peerAddress),
                 )
             applyRoutePlan(builder, routePlan)
             if (config.splitTunnelEnabled && config.splitTunnelMode == VpnContract.SPLIT_TUNNEL_MODE_INCLUSIVE) {
@@ -630,7 +629,6 @@ class TunnelVpnService : VpnService() {
                         allowDirectLan = allowDirectLan,
                         supportsExcludeRoute = Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU,
                         vpnDnsServers = emptyList(),
-                        excludedServerPeers = emptyList(),
                     )
                 applyRoutePlan(builder, blockingPlan)
                 val pfd = builder.establish()
@@ -668,15 +666,6 @@ class TunnelVpnService : VpnService() {
             closePfdQuietly(oldBlocking)
         }
     }
-
-    private fun resolveVpnServerPeers(server: String, connectedPeer: InetAddress? = null): List<InetAddress> =
-        try {
-            connectedPeer?.let { listOf(it) }
-                ?: InetAddress.getAllByName(server.trim().removePrefix("[").removeSuffix("]")).toList()
-        } catch (e: Exception) {
-            AppLog.w(TAG, "Could not resolve VPN server for route exclusion: ${e.message}")
-            emptyList()
-        }
 
     private fun applyRoutePlan(builder: Builder, plan: VpnRoutePlan) {
         for (route in plan.includedRoutes) {
