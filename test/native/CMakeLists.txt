@@ -113,11 +113,13 @@ if(TUNNEL_FORGE_NATIVE_PROTOCOL_TESTS OR TUNNEL_FORGE_MBEDTLS_INCLUDE_DIR)
     endif()
     add_test(NAME ${protocol}_production COMMAND test_${protocol}_production)
   endforeach()
-  target_sources(test_ike_production PRIVATE ../../android/app/src/main/cpp/ike_cert.c)
-  target_link_libraries(test_ike_production PRIVATE mbedx509 mbedcrypto)
-  if(WIN32)
-    target_sources(test_ike_production PRIVATE ../../android/app/src/main/cpp/modp2048_data.c)
-  endif()
+  target_sources(
+    test_ike_production
+    PRIVATE
+      ../../android/app/src/main/cpp/ike_cert.c
+      ../../android/app/src/main/cpp/modp2048_data.c
+  )
+  target_link_libraries(test_ike_production PRIVATE mbedx509 mbedcrypto Threads::Threads)
 
   add_executable(test_ike_cert test_ike_cert.c ../../android/app/src/main/cpp/ike_cert.c)
   target_include_directories(test_ike_cert PRIVATE stubs ../../android/app/src/main/cpp ${mbedtls_SOURCE_DIR}/include)

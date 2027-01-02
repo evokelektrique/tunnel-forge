@@ -1,5 +1,14 @@
 #include "../../android/app/src/main/cpp/ikev1.c"
 #include <assert.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <process.h>
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
 void l2tp_root_init(l2tp_root_t *r) {
   if (r != NULL)
     memset(r, 0, sizeof(*r));
@@ -184,26 +193,337 @@ static size_t build_test_qm4_packet(uint8_t *out, size_t cap, const uint8_t icoo
   memcpy(hdr + 28u, ct, ct_len);
   return 4u + isakmp_len;
 }
+
+static size_t build_test_mm2_packet(uint8_t *out, size_t cap, const uint8_t icookie[8], const uint8_t rcookie[8],
+                                    uint16_t cipher, int include_bits, uint16_t bits, uint16_t hash, uint16_t auth,
+                                    uint16_t group, uint16_t dup_type, uint16_t dup_val) {
+  uint8_t attrs[32];
+  size_t al = 0u;
+  util_write_be16(attrs + al, 0x8001u);
+  util_write_be16(attrs + al + 2u, cipher);
+  al += 4u;
+  if (include_bits) {
+    util_write_be16(attrs + al, 0x800eu);
+    util_write_be16(attrs + al + 2u, bits);
+    al += 4u;
+  }
+  util_write_be16(attrs + al, 0x8002u);
+  util_write_be16(attrs + al + 2u, hash);
+  al += 4u;
+  util_write_be16(attrs + al, 0x8003u);
+  util_write_be16(attrs + al + 2u, auth);
+  al += 4u;
+  util_write_be16(attrs + al, 0x8004u);
+  util_write_be16(attrs + al + 2u, group);
+  al += 4u;
+  if (dup_type != 0u) {
+    util_write_be16(attrs + al, (uint16_t)(0x8000u | dup_type));
+    util_write_be16(attrs + al + 2u, dup_val);
+    al += 4u;
+  }
+  size_t t_len = 8u + al;
+  size_t prop_len = 8u + t_len;
+  size_t sa_len = 12u + prop_len;
+  size_t total = 28u + sa_len;
+  assert(cap >= total);
+  memset(out, 0, total);
+  memcpy(out, icookie, 8u);
+  memcpy(out + 8u, rcookie, 8u);
+  out[16] = IKE_PT_SA;
+  out[17] = 0x10u;
+  out[18] = IKE_EXCH_MAIN;
+  out[19] = 0u;
+  util_write_be32(out + 24u, (uint32_t)total);
+
+  size_t o = 28u;
+  out[o] = IKE_PT_NONE;
+  util_write_be16(out + o + 2u, (uint16_t)sa_len);
+  util_write_be32(out + o + 4u, 1u);
+  util_write_be32(out + o + 8u, 1u);
+  o += 12u;
+  out[o] = IKE_PT_NONE;
+  util_write_be16(out + o + 2u, (uint16_t)prop_len);
+  out[o + 4u] = 1u;
+  out[o + 5u] = 1u;
+  out[o + 6u] = 0u;
+  out[o + 7u] = 1u;
+  o += 8u;
+  out[o] = IKE_PT_NONE;
+  util_write_be16(out + o + 2u, (uint16_t)t_len);
+  out[o + 4u] = 1u;
+  out[o + 5u] = 1u;
+  o += 8u;
+  memcpy(out + o, attrs, al);
+  return total;
+}
+
+static void init_test_neg_rng(ike_neg_state_t *s) {
+  memset(s, 0, sizeof(*s));
+  s->fd = -1;
+  mbedtls_dhm_init(&s->dhm);
+  mbedtls_mpi_init(&s->P);
+  mbedtls_mpi_init(&s->G);
+  mbedtls_ecp_group_init(&s->ecp_grp);
+  mbedtls_mpi_init(&s->ecdh_d);
+  mbedtls_ecp_point_init(&s->ecdh_Q);
+  mbedtls_ecp_point_init(&s->ecdh_Qp);
+  mbedtls_mpi_init(&s->ecdh_z);
+  s->ecdh_init = 1;
+  mbedtls_entropy_init(&s->entropy);
+  mbedtls_ctr_drbg_init(&s->ctr);
+  s->rng_init = 1;
+  const char *pers = "test_ike_dh";
+  assert(mbedtls_ctr_drbg_seed(&s->ctr, mbedtls_entropy_func, &s->entropy, (const uint8_t *)pers, strlen(pers)) == 0);
+}
+
+static void free_test_neg_rng(ike_neg_state_t *s) { ike_neg_cleanup(s, 1); }
+
+#ifdef _WIN32
+typedef SOCKET mock_udp_sock_t;
+#pragma push_macro("socket")
+#pragma push_macro("bind")
+#pragma push_macro("getsockname")
+#pragma push_macro("sendto")
+#pragma push_macro("poll")
+#pragma push_macro("close")
+#undef socket
+#undef bind
+#undef getsockname
+#undef sendto
+#undef poll
+#undef close
+static mock_udp_sock_t mock_udp_open_loopback(struct sockaddr_storage *addr_out, socklen_t *len_out) {
+  WSADATA wsa;
+  assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+  SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert(s != INVALID_SOCKET);
+  struct sockaddr_in baddr;
+  memset(&baddr, 0, sizeof(baddr));
+  baddr.sin_family = AF_INET;
+  baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  baddr.sin_port = htons(0);
+  assert(bind(s, (const struct sockaddr *)&baddr, (int)sizeof(baddr)) == 0);
+  int sl = (int)sizeof(*addr_out);
+  assert(getsockname(s, (struct sockaddr *)addr_out, &sl) == 0);
+  *len_out = (socklen_t)sl;
+  return s;
+}
+static int mock_udp_recvfrom_wait(mock_udp_sock_t s, uint8_t *buf, size_t cap, int timeout_ms,
+                                  struct sockaddr_storage *from, socklen_t *from_len) {
+  WSAPOLLFD pfd;
+  pfd.fd = s;
+  pfd.events = POLLIN;
+  pfd.revents = 0;
+  int pr = WSAPoll(&pfd, 1, timeout_ms);
+  if (pr <= 0)
+    return pr;
+  int fl = (int)sizeof(*from);
+  int n = recvfrom(s, (char *)buf, (int)cap, 0, (struct sockaddr *)from, &fl);
+  if (n > 0)
+    *from_len = (socklen_t)fl;
+  return n;
+}
+static void mock_udp_sendto(mock_udp_sock_t s, const uint8_t *buf, size_t len, const struct sockaddr *to,
+                            socklen_t to_len) {
+  (void)sendto(s, (const char *)buf, (int)len, 0, to, (int)to_len);
+}
+static void mock_udp_close(mock_udp_sock_t s) {
+  closesocket(s);
+  WSACleanup();
+}
+#pragma pop_macro("close")
+#pragma pop_macro("poll")
+#pragma pop_macro("sendto")
+#pragma pop_macro("getsockname")
+#pragma pop_macro("bind")
+#pragma pop_macro("socket")
+#else
+typedef int mock_udp_sock_t;
+static mock_udp_sock_t mock_udp_open_loopback(struct sockaddr_storage *addr_out, socklen_t *len_out) {
+  int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+  assert(s >= 0);
+  struct sockaddr_in baddr;
+  memset(&baddr, 0, sizeof(baddr));
+  baddr.sin_family = AF_INET;
+  baddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  baddr.sin_port = htons(0);
+  assert(bind(s, (const struct sockaddr *)&baddr, (socklen_t)sizeof(baddr)) == 0);
+  *len_out = (socklen_t)sizeof(*addr_out);
+  assert(getsockname(s, (struct sockaddr *)addr_out, len_out) == 0);
+  return s;
+}
+static int mock_udp_recvfrom_wait(mock_udp_sock_t s, uint8_t *buf, size_t cap, int timeout_ms,
+                                  struct sockaddr_storage *from, socklen_t *from_len) {
+  struct pollfd pfd = {.fd = s, .events = POLLIN};
+  int pr = poll(&pfd, 1, timeout_ms);
+  if (pr <= 0)
+    return pr;
+  *from_len = (socklen_t)sizeof(*from);
+  return (int)recvfrom(s, buf, cap, 0, (struct sockaddr *)from, from_len);
+}
+static void mock_udp_sendto(mock_udp_sock_t s, const uint8_t *buf, size_t len, const struct sockaddr *to,
+                            socklen_t to_len) {
+  (void)sendto(s, buf, len, 0, to, to_len);
+}
+static void mock_udp_close(mock_udp_sock_t s) { close(s); }
+#endif
+
+typedef struct {
+  mock_udp_sock_t fd;
+  int mode; /* 0 = send NO_PROPOSAL_CHOSEN to expanded MM1, 1 = drop oversized (>300B) MM1 */
+  int rogue_group20;
+  uint16_t reply_cipher;
+  int reply_include_bits;
+  uint16_t reply_bits;
+  uint16_t reply_hash;
+  uint16_t reply_group;
+  size_t recv_count;
+  size_t recv_lens[4];
+  uint8_t recv_tcount[4];
+} mock_legacy_peer_t;
+
+static void mock_legacy_peer_run(mock_legacy_peer_t *m) {
+  const uint8_t rcookie[8] = {0xa1, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8};
+  for (int iter = 0; iter < 4; iter++) {
+    uint8_t buf[2048];
+    struct sockaddr_storage from;
+    socklen_t from_len = (socklen_t)sizeof(from);
+    int n = mock_udp_recvfrom_wait(m->fd, buf, sizeof(buf), 2000, &from, &from_len);
+    if (n < 48)
+      break;
+    uint8_t tcount = buf[28 + 4 + 15];
+    if (m->recv_count < 4u) {
+      m->recv_lens[m->recv_count] = (size_t)n;
+      m->recv_tcount[m->recv_count] = tcount;
+      m->recv_count++;
+    }
+    if (tcount == 13u) {
+      if (m->mode == 1)
+        continue; /* Silently drop oversized 13-transform MM1. */
+      uint8_t info[40];
+      memset(info, 0, sizeof(info));
+      memcpy(info, buf, 8u);
+      memcpy(info + 8u, rcookie, 8u);
+      info[16] = IKE_PT_NOTIFY;
+      info[17] = 0x10u;
+      info[18] = IKE_EXCH_INFO;
+      info[19] = 0u;
+      util_write_be32(info + 24u, (uint32_t)sizeof(info));
+      info[28] = IKE_PT_NONE;
+      util_write_be16(info + 30u, 12u);
+      util_write_be32(info + 32u, 1u);
+      info[36] = 1u;
+      info[37] = 0u;
+      util_write_be16(info + 38u, 14u); /* NO_PROPOSAL_CHOSEN */
+      mock_udp_sendto(m->fd, info, sizeof(info), (struct sockaddr *)&from, from_len);
+      continue;
+    }
+    if (tcount == 7u) {
+      uint8_t mm2[128];
+      uint16_t grp = m->rogue_group20 ? 20u : m->reply_group;
+      size_t ml = build_test_mm2_packet(mm2, sizeof(mm2), buf, rcookie, m->reply_cipher, m->reply_include_bits,
+                                        m->reply_bits, m->reply_hash, IKE_AUTH_PSK, grp, 0u, 0u);
+      mock_udp_sendto(m->fd, mm2, ml, (struct sockaddr *)&from, from_len);
+      break;
+    }
+  }
+}
+
+#ifdef _WIN32
+static unsigned __stdcall mock_legacy_peer_thread(void *arg) {
+  mock_legacy_peer_run((mock_legacy_peer_t *)arg);
+  return 0u;
+}
+#else
+static void *mock_legacy_peer_thread(void *arg) {
+  mock_legacy_peer_run((mock_legacy_peer_t *)arg);
+  return NULL;
+}
+#endif
+
+static void run_mock_legacy_probe_test(int mode, int rogue_group20, uint16_t cipher, int include_bits, uint16_t bits,
+                                       uint16_t hash, uint16_t group, int expect_parse_rc) {
+  struct sockaddr_storage peer_ss;
+  socklen_t peer_sl = 0;
+  mock_udp_sock_t peer_fd = mock_udp_open_loopback(&peer_ss, &peer_sl);
+  uint16_t peer_port = ntohs(((const struct sockaddr_in *)&peer_ss)->sin_port);
+
+  mock_legacy_peer_t mock;
+  memset(&mock, 0, sizeof(mock));
+  mock.fd = peer_fd;
+  mock.mode = mode;
+  mock.rogue_group20 = rogue_group20;
+  mock.reply_cipher = cipher;
+  mock.reply_include_bits = include_bits;
+  mock.reply_bits = bits;
+  mock.reply_hash = hash;
+  mock.reply_group = group;
+
+#ifdef _WIN32
+  uintptr_t th = _beginthreadex(NULL, 0u, mock_legacy_peer_thread, &mock, 0u, NULL);
+  assert(th != 0u);
+#else
+  pthread_t th;
+  assert(pthread_create(&th, NULL, mock_legacy_peer_thread, &mock) == 0);
+#endif
+
+  ike_session_t ike;
+  esp_keys_t esp;
+  memset(&ike, 0, sizeof(ike));
+  memset(&esp, 0, sizeof(esp));
+  ike_neg_state_t neg;
+  init_test_neg_rng(&neg);
+  neg.ike = &ike;
+  neg.esp = &esp;
+  neg.auth_method = IKE_AUTH_PSK;
+  neg.in = (uint8_t *)malloc(IKE_MAX_MSG_BYTES);
+  assert(neg.in != NULL);
+
+  const ike_mm1_stage_t test_stages[2] = {
+      {"loopback-primary", peer_port, 0u, 0, IKE_MM1_PRIMARY, 0, 250},
+      {"loopback-primary-legacy", peer_port, 0u, 0, IKE_MM1_PRIMARY, 1, 500},
+  };
+  int mm2_len = ike_neg_probe_mm1_stages(&neg, &peer_ss, &peer_sl, 1u, test_stages, 2u);
+
+#ifdef _WIN32
+  assert(WaitForSingleObject((HANDLE)th, 5000) == WAIT_OBJECT_0);
+  CloseHandle((HANDLE)th);
+#else
+  assert(pthread_join(th, NULL) == 0);
+#endif
+  mock_udp_close(peer_fd);
+
+  assert(mm2_len >= 28);
+  assert(neg.p1_offered_offset == IKE_P1_LEGACY_OFFSET);
+  assert(neg.p1_offered_count == IKE_P1_LEGACY_COUNT);
+  assert(mock.recv_count == 2u);
+  assert(mock.recv_tcount[0] == 13u && mock.recv_lens[0] == 448u);
+  assert(mock.recv_tcount[1] == 7u && mock.recv_lens[1] == 280u);
+  assert(ike_neg_parse_mm2(&neg, mm2_len) == expect_parse_rc);
+  if (expect_parse_rc == 0)
+    assert(neg.dh_group == group);
+  free_test_neg_rng(&neg);
+}
+
 int main(void) {
-  uint8_t sa[512];
+  uint8_t sa[1024];
   size_t n = build_p1_sa_for_auth(sa, sizeof(sa), 0, IKE_AUTH_PSK);
-  assert(n == 204u && sa[15] == 7);
+  assert(n == 372u && sa[15] == 13);
   size_t off = 16;
-  const unsigned groups[] = {14, 14, 14, 14, 14, 2, 2};
-  for (unsigned i = 0; i < 7; i++) {
+  for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
     size_t len = util_read_be16(sa + off + 2);
     assert(len >= 8 && off + len <= n);
-    assert(util_read_be16(sa + off + len - 2) == groups[i]);
-    assert(sa[off] == (i == 6 ? IKE_PT_NONE : IKE_PT_T));
+    assert(util_read_be16(sa + off + len - 2) == k_p1_transform_specs[i].dh_group);
+    assert(sa[off] == (i == IKE_P1_TRANSFORM_COUNT - 1u ? IKE_PT_NONE : IKE_PT_T));
     off += len;
   }
   assert(off == n);
 
-  uint8_t sa_rsa[512];
+  uint8_t sa_rsa[1024];
   size_t n_rsa = build_p1_sa_for_auth(sa_rsa, sizeof(sa_rsa), 0, IKE_AUTH_RSA_SIG);
-  assert(n_rsa == 204u && sa_rsa[15] == 7);
+  assert(n_rsa == 372u && sa_rsa[15] == 13);
   off = 16u;
-  for (unsigned i = 0; i < 7; i++) {
+  for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
     size_t len = util_read_be16(sa_rsa + off + 2);
     assert(util_read_be16(sa_rsa + off + len - 8) == 0x8003u);
     assert(util_read_be16(sa_rsa + off + len - 6) == IKE_AUTH_RSA_SIG);
@@ -211,19 +531,19 @@ int main(void) {
   }
   assert(off == n_rsa);
 
-  uint8_t sa_compat[512];
+  uint8_t sa_compat[1024];
   size_t n_compat = build_p1_sa_for_auth(sa_compat, sizeof(sa_compat), 1, IKE_AUTH_PSK);
-  assert(n_compat == 288u && sa_compat[15] == 7);
+  assert(n_compat == 528u && sa_compat[15] == 13);
   off = 16u;
-  for (unsigned i = 0; i < 7; i++) {
+  for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
     size_t len = util_read_be16(sa_compat + off + 2);
     assert(len >= 20u && off + len <= n_compat);
-    assert(sa_compat[off] == (i == 6 ? IKE_PT_NONE : IKE_PT_T));
+    assert(sa_compat[off] == (i == IKE_P1_TRANSFORM_COUNT - 1u ? IKE_PT_NONE : IKE_PT_T));
     assert(util_read_be16(sa_compat + off + len - 12u) == 0x800bu);
     assert(util_read_be16(sa_compat + off + len - 10u) == 0x0001u);
     assert(util_read_be16(sa_compat + off + len - 8u) == 0x000cu);
     assert(util_read_be32(sa_compat + off + len - 4u) == 28800u);
-    assert(util_read_be16(sa_compat + off + len - 14u) == groups[i]);
+    assert(util_read_be16(sa_compat + off + len - 14u) == k_p1_transform_specs[i].dh_group);
     off += len;
   }
   assert(off == n_compat);
@@ -231,11 +551,11 @@ int main(void) {
   uint8_t icookie[8] = {1, 2, 3, 4, 5, 6, 7, 8};
   uint8_t mm1_pkt[1024];
   size_t mm1_primary_len = ike_build_mm1_packet(mm1_pkt, sizeof(mm1_pkt), icookie, sa, n, IKE_MM1_PRIMARY);
-  assert(mm1_primary_len == 280u);
-  assert(util_read_be32(mm1_pkt + 24) == 280u);
+  assert(mm1_primary_len == 448u);
+  assert(util_read_be32(mm1_pkt + 24) == 448u);
   size_t mm1_compat_len = ike_build_mm1_packet(mm1_pkt, sizeof(mm1_pkt), icookie, sa_compat, n_compat, IKE_MM1_COMPAT);
-  assert(mm1_compat_len == 444u);
-  assert(util_read_be32(mm1_pkt + 24) == 444u);
+  assert(mm1_compat_len == 684u);
+  assert(util_read_be32(mm1_pkt + 24) == 684u);
   size_t walk = 28u;
   uint8_t np = mm1_pkt[16];
   int vid_count = 0;
@@ -248,6 +568,27 @@ int main(void) {
     walk += pl;
   }
   assert(walk == mm1_compat_len && np == IKE_PT_NONE && vid_count == 6);
+
+  /* Legacy 7-transform SA wire layout preserves byte-exact compatibility sizes (204B/288B SA, 280B/444B MM1). */
+  {
+    uint8_t sa_leg[512], sa_leg_compat[512], mm1_leg[1024];
+    const unsigned leg_groups[7] = {14, 14, 14, 14, 14, 2, 2};
+    size_t n_leg = build_p1_sa_for_auth_ex(sa_leg, sizeof(sa_leg), 0, IKE_AUTH_PSK, 1);
+    assert(n_leg == 204u && sa_leg[15] == 7);
+    off = 16u;
+    for (unsigned i = 0; i < 7u; i++) {
+      size_t len = util_read_be16(sa_leg + off + 2u);
+      assert(util_read_be16(sa_leg + off + len - 2u) == leg_groups[i]);
+      assert(sa_leg[off] == (i == 6u ? IKE_PT_NONE : IKE_PT_T));
+      off += len;
+    }
+    assert(off == n_leg);
+    size_t n_leg_compat = build_p1_sa_for_auth_ex(sa_leg_compat, sizeof(sa_leg_compat), 1, IKE_AUTH_PSK, 1);
+    assert(n_leg_compat == 288u && sa_leg_compat[15] == 7);
+    assert(ike_build_mm1_packet(mm1_leg, sizeof(mm1_leg), icookie, sa_leg, n_leg, IKE_MM1_PRIMARY) == 280u);
+    assert(ike_build_mm1_packet(mm1_leg, sizeof(mm1_leg), icookie, sa_leg_compat, n_leg_compat, IKE_MM1_COMPAT) ==
+           444u);
+  }
   uint8_t dh[256] = {1};
   size_t size = 1;
   assert(normalize_dh_value(dh, &size, sizeof(dh), 128) == 0);
@@ -777,6 +1118,180 @@ int main(void) {
     memcpy(h1_in + 4u, qm1 + 36u, qm1_len - 36u);
     assert(ike_prf(1, sk_a256, sizeof(sk_a256), h1_in, 4u + qm1_len - 36u, h1_exp) == 0);
     assert(memcmp(qm1 + 4u, h1_exp, 32u) == 0);
+  }
+
+  /* RFC 2408 §4.2 MM2 validation across all 13 offered tuples, legacy slice, and negative cases. */
+  {
+    const uint8_t rc[8] = {0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18};
+    uint8_t mm2[128], sa_out[256];
+    size_t sa_out_len = 0u;
+    int aes_b = 0, s256 = 0;
+    unsigned grp = 0u;
+    for (size_t i = 0u; i < IKE_P1_TRANSFORM_COUNT; i++) {
+      const p1_transform_spec_t *sp = &k_p1_transform_specs[i];
+      size_t ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, sp->cipher, sp->key_bits != 0u, sp->key_bits,
+                                        sp->hash, IKE_AUTH_PSK, sp->dh_group, 0u, 0u);
+      assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256,
+                                         &grp, NULL) == 0);
+      assert(aes_b == (int)sp->key_bits && s256 == (sp->hash == IKE_HASH_SHA2_256 ? 1 : 0) && grp == sp->dh_group);
+      /* Legacy 7-transform slice accepts indices [6..12] and rejects groups 20/16/15 ([0..5]). */
+      int leg_rc = extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, IKE_P1_LEGACY_OFFSET, IKE_P1_LEGACY_COUNT,
+                                                  sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp, NULL);
+      assert(leg_rc == (i >= IKE_P1_LEGACY_OFFSET ? 0 : -1));
+    }
+    /* Unoffered cross-products. */
+    size_t ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 5u, 0, 0u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u,
+                                      0u, 0u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA1, IKE_AUTH_PSK, 20u, 0u, 0u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 2u, 0u,
+                               0u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    /* 3DES with KEY_LENGTH=128 and AES without KEY_LENGTH. */
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 5u, 1, 128u, IKE_HASH_SHA1, IKE_AUTH_PSK, 14u, 0u, 0u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 0, 0u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 0u, 0u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    /* Duplicate attributes (group, key length, cipher). */
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 4u,
+                               20u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 14u,
+                               128u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 1u,
+                               7u);
+    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
+                                       NULL) == -1);
+    /* Unsupported DH groups 1, 5, 19. */
+    const uint16_t bad_groups[3] = {1u, 5u, 19u};
+    for (size_t i = 0u; i < 3u; i++) {
+      ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK,
+                                 bad_groups[i], 0u, 0u);
+      assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256,
+                                         &grp, NULL) == -1);
+    }
+  }
+
+  /* Mock legacy responders: NO_PROPOSAL_CHOSEN inline retry, rogue group-20 rejection, and oversized MM1 drop fallback. */
+  run_mock_legacy_probe_test(0, 0, 7u, 1, 128u, IKE_HASH_SHA1, 14u, 0);
+  run_mock_legacy_probe_test(0, 1, 7u, 1, 256u, IKE_HASH_SHA2_256, 20u, -1);
+  run_mock_legacy_probe_test(1, 0, 5u, 0, 0u, IKE_HASH_SHA1, 2u, 0);
+
+  /* RFC 3526 prime framing/length checks. */
+  {
+    const uint8_t ff8[8] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    assert(sizeof(rfc3526_modp2048_p) == 256u && sizeof(rfc3526_modp3072_p) == 384u &&
+           sizeof(rfc3526_modp4096_p) == 512u);
+    assert(memcmp(rfc3526_modp2048_p, ff8, 8u) == 0 && memcmp(rfc3526_modp2048_p + 248u, ff8, 8u) == 0);
+    assert(memcmp(rfc3526_modp3072_p, ff8, 8u) == 0 && memcmp(rfc3526_modp3072_p + 376u, ff8, 8u) == 0);
+    assert(memcmp(rfc3526_modp4096_p, ff8, 8u) == 0 && memcmp(rfc3526_modp4096_p + 504u, ff8, 8u) == 0);
+  }
+
+  /* RFC 5903 §8.2 Group 20 (ECP-384) KAT vectors and negative KE checks. */
+  {
+    static const uint8_t d_i[48] = {0x09, 0x9f, 0x3c, 0x70, 0x34, 0xd4, 0xa2, 0xc6, 0x99, 0x88, 0x4d, 0x73,
+                                    0xa3, 0x75, 0xa6, 0x7f, 0x76, 0x24, 0xef, 0x7c, 0x6b, 0x3c, 0x0f, 0x16,
+                                    0x06, 0x47, 0xb6, 0x74, 0x14, 0xdc, 0xe6, 0x55, 0xe3, 0x5b, 0x53, 0x80,
+                                    0x41, 0xe6, 0x49, 0xee, 0x3f, 0xae, 0xf8, 0x96, 0x78, 0x3a, 0xb1, 0x94};
+    static const uint8_t g_i[96] = {
+        0x66, 0x78, 0x42, 0xd7, 0xd1, 0x80, 0xac, 0x2c, 0xde, 0x6f, 0x74, 0xf3, 0x75, 0x51, 0xf5, 0x57,
+        0x55, 0xc7, 0x64, 0x5c, 0x20, 0xef, 0x73, 0xe3, 0x16, 0x34, 0xfe, 0x72, 0xb4, 0xc5, 0x5e, 0xe6,
+        0xde, 0x3a, 0xc8, 0x08, 0xac, 0xb4, 0xbd, 0xb4, 0xc8, 0x87, 0x32, 0xae, 0xe9, 0x5f, 0x41, 0xaa,
+        0x94, 0x82, 0xed, 0x1f, 0xc0, 0xee, 0xb9, 0xca, 0xfc, 0x49, 0x84, 0x62, 0x5c, 0xcf, 0xc2, 0x3f,
+        0x65, 0x03, 0x21, 0x49, 0xe0, 0xe1, 0x44, 0xad, 0xa0, 0x24, 0x18, 0x15, 0x35, 0xa0, 0xf3, 0x8e,
+        0xeb, 0x9f, 0xcf, 0xf3, 0xc2, 0xc9, 0x47, 0xda, 0xe6, 0x9b, 0x4c, 0x63, 0x45, 0x73, 0xa8, 0x1c};
+    static const uint8_t d_r[48] = {0x41, 0xcb, 0x07, 0x79, 0xb4, 0xbd, 0xb8, 0x5d, 0x47, 0x84, 0x67, 0x25,
+                                    0xfb, 0xec, 0x3c, 0x94, 0x30, 0xfa, 0xb4, 0x6c, 0xc8, 0xdc, 0x50, 0x60,
+                                    0x85, 0x5c, 0xc9, 0xbd, 0xa0, 0xaa, 0x29, 0x42, 0xe0, 0x30, 0x83, 0x12,
+                                    0x91, 0x6b, 0x8e, 0xd2, 0x96, 0x0e, 0x4b, 0xd5, 0x5a, 0x74, 0x48, 0xfc};
+    static const uint8_t g_r[96] = {
+        0xe5, 0x58, 0xdb, 0xef, 0x53, 0xee, 0xcd, 0xe3, 0xd3, 0xfc, 0xcf, 0xc1, 0xae, 0xa0, 0x8a, 0x89,
+        0xa9, 0x87, 0x47, 0x5d, 0x12, 0xfd, 0x95, 0x0d, 0x83, 0xcf, 0xa4, 0x17, 0x32, 0xbc, 0x50, 0x9d,
+        0x0d, 0x1a, 0xc4, 0x3a, 0x03, 0x36, 0xde, 0xf9, 0x6f, 0xda, 0x41, 0xd0, 0x77, 0x4a, 0x35, 0x71,
+        0xdc, 0xfb, 0xec, 0x7a, 0xac, 0xf3, 0x19, 0x64, 0x72, 0x16, 0x9e, 0x83, 0x84, 0x30, 0x36, 0x7f,
+        0x66, 0xee, 0xbe, 0x3c, 0x6e, 0x70, 0xc4, 0x16, 0xdd, 0x5f, 0x0c, 0x68, 0x75, 0x9d, 0xd1, 0xff,
+        0xf8, 0x3f, 0xa4, 0x01, 0x42, 0x20, 0x9d, 0xff, 0x5e, 0xaa, 0xd9, 0x6d, 0xb9, 0xe6, 0x38, 0x6c};
+    static const uint8_t g_ir_x[48] = {0x11, 0x18, 0x73, 0x31, 0xc2, 0x79, 0x96, 0x2d, 0x93, 0xd6, 0x04, 0x24,
+                                       0x3f, 0xd5, 0x92, 0xcb, 0x9d, 0x0a, 0x92, 0x6f, 0x42, 0x2e, 0x47, 0x18,
+                                       0x75, 0x21, 0x28, 0x7e, 0x71, 0x56, 0xc5, 0xc4, 0xd6, 0x03, 0x13, 0x55,
+                                       0x69, 0xb9, 0xe9, 0xd0, 0x9c, 0xf5, 0xd4, 0xa2, 0x70, 0xf5, 0x97, 0x46};
+
+    ike_neg_state_t cli, srv;
+    init_test_neg_rng(&cli);
+    init_test_neg_rng(&srv);
+    cli.dh_group = srv.dh_group = 20u;
+    cli.pubkey_len = srv.pubkey_len = 96u;
+    cli.shared_secret_len = srv.shared_secret_len = 48u;
+    assert(mbedtls_ecp_group_load(&cli.ecp_grp, MBEDTLS_ECP_DP_SECP384R1) == 0);
+    assert(mbedtls_ecp_group_load(&srv.ecp_grp, MBEDTLS_ECP_DP_SECP384R1) == 0);
+    assert(mbedtls_mpi_read_binary(&cli.ecdh_d, d_i, sizeof(d_i)) == 0);
+    assert(mbedtls_mpi_read_binary(&srv.ecdh_d, d_r, sizeof(d_r)) == 0);
+    assert(mbedtls_ecp_mul(&cli.ecp_grp, &cli.ecdh_Q, &cli.ecdh_d, &cli.ecp_grp.G, mbedtls_ctr_drbg_random,
+                           &cli.ctr) == 0);
+    assert(mbedtls_ecp_mul(&srv.ecp_grp, &srv.ecdh_Q, &srv.ecdh_d, &srv.ecp_grp.G, mbedtls_ctr_drbg_random,
+                           &srv.ctr) == 0);
+    assert(mbedtls_mpi_write_binary(&cli.ecdh_Q.X, cli.pubkey, 48u) == 0 &&
+           mbedtls_mpi_write_binary(&cli.ecdh_Q.Y, cli.pubkey + 48u, 48u) == 0);
+    assert(mbedtls_mpi_write_binary(&srv.ecdh_Q.X, srv.pubkey, 48u) == 0 &&
+           mbedtls_mpi_write_binary(&srv.ecdh_Q.Y, srv.pubkey + 48u, 48u) == 0);
+    assert(memcmp(cli.pubkey, g_i, 96u) == 0 && memcmp(srv.pubkey, g_r, 96u) == 0);
+    assert(ike_neg_compute_shared_secret(&cli, g_r, 96u) == 0);
+    assert(ike_neg_compute_shared_secret(&srv, g_i, 96u) == 0);
+    assert(cli.gxy_len == 48u && srv.gxy_len == 48u);
+    assert(memcmp(cli.gxy, g_ir_x, 48u) == 0 && memcmp(srv.gxy, g_ir_x, 48u) == 0);
+    assert(cli.ecdh_init == 0 && srv.ecdh_init == 0);
+    free_test_neg_rng(&cli);
+    free_test_neg_rng(&srv);
+
+    /* Negative KE checks: 95B short, 97B with 0x04 prefix, all-zero/infinity, off-curve. */
+    ike_neg_state_t bad;
+    init_test_neg_rng(&bad);
+    bad.dh_group = 20u;
+    assert(ike_neg_setup_dh(&bad) == 0 && bad.pubkey_len == 96u && bad.shared_secret_len == 48u);
+    assert(ike_neg_compute_shared_secret(&bad, g_r, 95u) == -1);
+    uint8_t ke97[97];
+    ke97[0] = 0x04u;
+    memcpy(ke97 + 1u, g_r, 96u);
+    assert(ike_neg_compute_shared_secret(&bad, ke97, sizeof(ke97)) == -1);
+    uint8_t ke_zero[96];
+    memset(ke_zero, 0, sizeof(ke_zero));
+    assert(ike_neg_compute_shared_secret(&bad, ke_zero, sizeof(ke_zero)) == -1);
+    uint8_t ke_off[96];
+    memcpy(ke_off, g_r, 96u);
+    ke_off[95] ^= 0x01u;
+    assert(ike_neg_compute_shared_secret(&bad, ke_off, sizeof(ke_off)) == -1);
+    free_test_neg_rng(&bad);
+  }
+
+  /* Client-to-peer DH round-trips verifying matching shared secrets for groups 20, 16, 15, 14, and 2. */
+  {
+    const unsigned groups[5] = {20u, 16u, 15u, 14u, 2u};
+    const size_t pub_lens[5] = {96u, 512u, 384u, 256u, 128u};
+    const size_t sec_lens[5] = {48u, 512u, 384u, 256u, 128u};
+    for (size_t i = 0u; i < 5u; i++) {
+      ike_neg_state_t a, b;
+      init_test_neg_rng(&a);
+      init_test_neg_rng(&b);
+      a.dh_group = b.dh_group = groups[i];
+      assert(ike_neg_setup_dh(&a) == 0 && ike_neg_setup_dh(&b) == 0);
+      assert(a.pubkey_len == pub_lens[i] && b.pubkey_len == pub_lens[i]);
+      assert(a.shared_secret_len == sec_lens[i] && b.shared_secret_len == sec_lens[i]);
+      assert(ike_neg_compute_shared_secret(&a, b.pubkey, b.pubkey_len) == 0);
+      assert(ike_neg_compute_shared_secret(&b, a.pubkey, a.pubkey_len) == 0);
+      assert(a.gxy_len == sec_lens[i] && b.gxy_len == sec_lens[i]);
+      assert(memcmp(a.gxy, b.gxy, sec_lens[i]) == 0);
+      free_test_neg_rng(&a);
+      free_test_neg_rng(&b);
+    }
   }
   return 0;
 }
