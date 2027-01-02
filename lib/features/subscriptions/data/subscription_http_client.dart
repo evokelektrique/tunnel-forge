@@ -401,7 +401,10 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
         }
         final remaining = deadline.difference(DateTime.now());
         if (remaining <= Duration.zero) {
-          throw TimeoutException('Subscription connection timed out');
+          throw const SubscriptionException(
+            'Subscription request timed out',
+            code: SubscriptionErrorCode.timeout,
+          );
         }
         Socket? openedSocket;
         try {
@@ -420,7 +423,10 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
             final tlsRemaining = deadline.difference(DateTime.now());
             if (tlsRemaining <= Duration.zero) {
               rawSocket.destroy();
-              throw TimeoutException('Subscription TLS handshake timed out');
+              throw const SubscriptionException(
+                'Subscription request timed out',
+                code: SubscriptionErrorCode.timeout,
+              );
             }
             final secure = await SecureSocket.secure(
               rawSocket,
@@ -442,6 +448,13 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
             activeSocket = null;
           }
           lastError = error;
+          // dart:_http asserts connectionTimeout != null if connectionFactory throws TimeoutException.
+          if (error is TimeoutException) {
+            throw const SubscriptionException(
+              'Subscription request timed out',
+              code: SubscriptionErrorCode.timeout,
+            );
+          }
           if (error is SubscriptionException) rethrow;
         }
       }
@@ -526,7 +539,10 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
       Duration remaining() {
         final left = deadline.difference(DateTime.now());
         if (left <= Duration.zero) {
-          throw TimeoutException('Subscription proxy connection timed out');
+          throw const SubscriptionException(
+            'Subscription request timed out',
+            code: SubscriptionErrorCode.timeout,
+          );
         }
         return left;
       }
@@ -625,6 +641,13 @@ class DartSubscriptionHttpClient implements SubscriptionHttpClient {
         openedSocket?.destroy();
         if (identical(activeSocket, openedSocket)) {
           activeSocket = null;
+        }
+        // dart:_http asserts connectionTimeout != null if connectionFactory throws TimeoutException.
+        if (error is TimeoutException) {
+          throw const SubscriptionException(
+            'Subscription request timed out',
+            code: SubscriptionErrorCode.timeout,
+          );
         }
         rethrow;
       }
