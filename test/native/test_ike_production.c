@@ -507,7 +507,7 @@ static void run_mock_legacy_probe_test(int mode, int rogue_group20, uint16_t cip
 
 int main(void) {
   uint8_t sa[1024];
-  size_t n = build_p1_sa_for_auth(sa, sizeof(sa), 0, IKE_AUTH_PSK);
+  size_t n = build_p1_sa_for_auth_ex(sa, sizeof(sa), 0, IKE_AUTH_PSK, 0);
   assert(n == 372u && sa[15] == 13);
   size_t off = 16;
   for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
@@ -520,7 +520,7 @@ int main(void) {
   assert(off == n);
 
   uint8_t sa_rsa[1024];
-  size_t n_rsa = build_p1_sa_for_auth(sa_rsa, sizeof(sa_rsa), 0, IKE_AUTH_RSA_SIG);
+  size_t n_rsa = build_p1_sa_for_auth_ex(sa_rsa, sizeof(sa_rsa), 0, IKE_AUTH_RSA_SIG, 0);
   assert(n_rsa == 372u && sa_rsa[15] == 13);
   off = 16u;
   for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
@@ -532,7 +532,7 @@ int main(void) {
   assert(off == n_rsa);
 
   uint8_t sa_compat[1024];
-  size_t n_compat = build_p1_sa_for_auth(sa_compat, sizeof(sa_compat), 1, IKE_AUTH_PSK);
+  size_t n_compat = build_p1_sa_for_auth_ex(sa_compat, sizeof(sa_compat), 1, IKE_AUTH_PSK, 0);
   assert(n_compat == 528u && sa_compat[15] == 13);
   off = 16u;
   for (unsigned i = 0; i < IKE_P1_TRANSFORM_COUNT; i++) {
@@ -620,8 +620,8 @@ int main(void) {
   int p1_aes_bits = 0;
   int p1_sha256 = 0;
   unsigned dh_group = 0;
-  assert(extract_mm2_p1_selection_ex(yamaha_mm2, sizeof(yamaha_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
-                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
+  assert(extract_mm2_p1_selection_slice(yamaha_mm2, sizeof(yamaha_mm2), IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa2,
+                                        sizeof(sa2), &sa2_len, &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
   assert(sa2_len == 44 && p1_aes_bits == 128 && p1_sha256 == 0 && dh_group == 14);
 
   uint8_t std_mm2[72] = {0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17,
@@ -629,13 +629,13 @@ int main(void) {
                          0x00, 0x2c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x20, 0x01,
                          0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x18, 0x04, 0x01, 0x00, 0x00, 0x80, 0x01, 0x00, 0x05,
                          0x80, 0x02, 0x00, 0x02, 0x80, 0x03, 0x00, 0x01, 0x80, 0x04, 0x00, 0x02};
-  assert(extract_mm2_p1_selection_ex(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
-                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
+  assert(extract_mm2_p1_selection_slice(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa2,
+                                        sizeof(sa2), &sa2_len, &p1_aes_bits, &p1_sha256, &dh_group, NULL) == 0);
   assert(sa2_len == 40 && p1_aes_bits == 0 && p1_sha256 == 0 && dh_group == 2);
 
   std_mm2[48] = 0x99;
-  assert(extract_mm2_p1_selection_ex(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len,
-                                     &p1_aes_bits, &p1_sha256, &dh_group, NULL) == -1);
+  assert(extract_mm2_p1_selection_slice(std_mm2, sizeof(std_mm2), IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa2,
+                                        sizeof(sa2), &sa2_len, &p1_aes_bits, &p1_sha256, &dh_group, NULL) == -1);
 
   /* MM2 with AES-256 + SHA-256 + RSA_SIG + MODP2048 + Cisco/MS fragmentation VID. */
   {
@@ -650,12 +650,12 @@ int main(void) {
                             0x00, 0x00, 0x00, 0x18, 0x40, 0x48, 0xb7, 0xd5, 0x6e, 0xbc, 0xe8, 0x85, 0x25, 0xe7, 0xde,
                             0x7f, 0x00, 0xd6, 0xc2, 0xd3, 0x80, 0x00, 0x00, 0x00};
     int aes_bits = 0, sha256 = 0, frag = 0;
-    assert(extract_mm2_p1_selection_ex(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_RSA_SIG, sa2, sizeof(sa2), &sa2_len,
-                                       &aes_bits, &sha256, &dh_group, &frag) == 0);
+    assert(extract_mm2_p1_selection_slice(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_RSA_SIG, 0u, IKE_P1_TRANSFORM_COUNT, sa2,
+                                          sizeof(sa2), &sa2_len, &aes_bits, &sha256, &dh_group, &frag) == 0);
     assert(aes_bits == 256 && sha256 == 1 && dh_group == 14 && frag == 1);
     /* Must reject when PSK auth was expected. */
-    assert(extract_mm2_p1_selection_ex(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_PSK, sa2, sizeof(sa2), &sa2_len, &aes_bits,
-                                       &sha256, &dh_group, &frag) == -1);
+    assert(extract_mm2_p1_selection_slice(rsa_mm2, sizeof(rsa_mm2), IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa2,
+                                          sizeof(sa2), &sa2_len, &aes_bits, &sha256, &dh_group, &frag) == -1);
   }
 
   /* AES-256 large (>2000B) encrypt/decrypt + RFC 2409 App B key expansion with SHA-1 SKEYID_e (20B -> 32B). */
@@ -1131,8 +1131,8 @@ int main(void) {
       const p1_transform_spec_t *sp = &k_p1_transform_specs[i];
       size_t ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, sp->cipher, sp->key_bits != 0u, sp->key_bits,
                                         sp->hash, IKE_AUTH_PSK, sp->dh_group, 0u, 0u);
-      assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256,
-                                         &grp, NULL) == 0);
+      assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                            &sa_out_len, &aes_b, &s256, &grp, NULL) == 0);
       assert(aes_b == (int)sp->key_bits && s256 == (sp->hash == IKE_HASH_SHA2_256 ? 1 : 0) && grp == sp->dh_group);
       /* Legacy 7-transform slice accepts indices [6..12] and rejects groups 20/16/15 ([0..5]). */
       int leg_rc = extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, IKE_P1_LEGACY_OFFSET, IKE_P1_LEGACY_COUNT,
@@ -1142,42 +1142,42 @@ int main(void) {
     /* Unoffered cross-products. */
     size_t ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 5u, 0, 0u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u,
                                       0u, 0u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA1, IKE_AUTH_PSK, 20u, 0u, 0u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 2u, 0u,
                                0u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     /* 3DES with KEY_LENGTH=128 and AES without KEY_LENGTH. */
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 5u, 1, 128u, IKE_HASH_SHA1, IKE_AUTH_PSK, 14u, 0u, 0u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 0, 0u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 0u, 0u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     /* Duplicate attributes (group, key length, cipher). */
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 4u,
                                20u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 14u,
                                128u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK, 20u, 1u,
                                7u);
-    assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256, &grp,
-                                       NULL) == -1);
+    assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                          &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     /* Unsupported DH groups 1, 5, 19. */
     const uint16_t bad_groups[3] = {1u, 5u, 19u};
     for (size_t i = 0u; i < 3u; i++) {
       ml = build_test_mm2_packet(mm2, sizeof(mm2), icookie, rc, 7u, 1, 256u, IKE_HASH_SHA2_256, IKE_AUTH_PSK,
                                  bad_groups[i], 0u, 0u);
-      assert(extract_mm2_p1_selection_ex(mm2, ml, IKE_AUTH_PSK, sa_out, sizeof(sa_out), &sa_out_len, &aes_b, &s256,
-                                         &grp, NULL) == -1);
+      assert(extract_mm2_p1_selection_slice(mm2, ml, IKE_AUTH_PSK, 0u, IKE_P1_TRANSFORM_COUNT, sa_out, sizeof(sa_out),
+                                            &sa_out_len, &aes_b, &s256, &grp, NULL) == -1);
     }
   }
 

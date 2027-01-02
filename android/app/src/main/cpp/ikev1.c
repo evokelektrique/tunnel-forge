@@ -1939,10 +1939,6 @@ static size_t build_p1_sa_for_auth_ex(uint8_t *b, size_t cap, int include_lifeti
   return o;
 }
 
-static size_t build_p1_sa_for_auth(uint8_t *b, size_t cap, int include_lifetimes, uint16_t auth_method) {
-  return build_p1_sa_for_auth_ex(b, cap, include_lifetimes, auth_method, 0);
-}
-
 static size_t ike_build_mm1_packet(uint8_t *pkt, size_t pkt_cap, const uint8_t icookie[8], const uint8_t *sa_inner,
                                    size_t sa_len, ike_mm1_profile_t profile) {
   typedef struct {
@@ -2164,11 +2160,13 @@ static int extract_mm2_p1_selection_slice(const uint8_t *in, size_t inlen, uint1
   const uint8_t *mp = in + 28;
   size_t left = inlen - 28;
   uint8_t np = in[16];
+  /* Walk chained ISAKMP payloads after the 28-byte header until Next Payload is NONE. */
   while (np && left >= 4) {
     size_t pl = util_read_be16(mp + 2);
     if (pl < 4 || pl > left)
       return -1;
     if (np == IKE_PT_SA) {
+      /* Preserve the raw SA body for HASH_I/HASH_R, then require a single ISAKMP proposal and transform. */
       if (pl < 28 || pl - 4 > sa2_cap)
         return -1;
       memcpy(sa2_body, mp + 4, pl - 4);
@@ -2185,6 +2183,7 @@ static int extract_mm2_p1_selection_slice(const uint8_t *in, size_t inlen, uint1
       /* Some peers (e.g. Yamaha RTX) leave Next Payload = Transform (3) on a single MM2 transform. */
       if (tl != proposal_len - 8u - spi_size || (tr[0] != IKE_PT_NONE && tr[0] != IKE_PT_T) || tr[5] != 1)
         return -1;
+      /* Collect unique basic (TV) transform attributes; skip unknown TLV attributes after bounds checks. */
       unsigned cipher = 0, hash = 0, auth = 0, group = 0, bits = 0;
       int has_cipher = 0, has_hash = 0, has_auth = 0, has_group = 0, has_bits = 0;
       for (size_t off = 8; off < tl;) {
@@ -2244,6 +2243,7 @@ static int extract_mm2_p1_selection_slice(const uint8_t *in, size_t inlen, uint1
       if (cipher == 7u && !has_bits)
         return -1;
       const unsigned eff_bits = has_bits ? bits : 0u;
+      /* Accept only exact (cipher, key_bits, hash, dh_group) tuples offered in this MM1 stage. */
       int matched = 0;
       for (size_t i = offered_offset; i < offered_offset + offered_count; i++) {
         const p1_transform_spec_t *sp = &k_p1_transform_specs[i];
@@ -2258,6 +2258,7 @@ static int extract_mm2_p1_selection_slice(const uint8_t *in, size_t inlen, uint1
       *p1_sha256 = (hash == IKE_HASH_SHA2_256) ? 1 : 0;
       *dh_group = group;
     } else if (np == IKE_PT_VID && peer_supports_frag != NULL) {
+      /* Detect draft-ietf-ipsec-isakmp-frag vendor ID by its fixed prefix. */
       size_t blen = pl - 4u;
       if (blen >= IKE_VID_FRAG_PREFIX_LEN && memcmp(mp + 4, k_vid_frag, IKE_VID_FRAG_PREFIX_LEN) == 0) {
         *peer_supports_frag = 1;
@@ -2268,13 +2269,6 @@ static int extract_mm2_p1_selection_slice(const uint8_t *in, size_t inlen, uint1
     left -= pl;
   }
   return *dh_group ? 0 : -1;
-}
-
-static int extract_mm2_p1_selection_ex(const uint8_t *in, size_t inlen, uint16_t expected_auth, uint8_t *sa2_body,
-                                       size_t sa2_cap, size_t *sa2_body_len, int *p1_aes_bits, int *p1_sha256,
-                                       unsigned *dh_group, int *peer_supports_frag) {
-  return extract_mm2_p1_selection_slice(in, inlen, expected_auth, 0u, IKE_P1_TRANSFORM_COUNT, sa2_body, sa2_cap,
-                                        sa2_body_len, p1_aes_bits, p1_sha256, dh_group, peer_supports_frag);
 }
 
 /* QM2 SA may contain multiple Proposal substructures; some servers echo the initiator SPI
@@ -3001,10 +2995,9 @@ static int ike_neg_probe_mm1_stages(ike_neg_state_t *s, const struct sockaddr_st
                                     size_t n_stages) {
   int stage_err[6] = {0, 0, 0, 0, 0, 0};
   int stages_tried = 0;
-  int inlen = -1;
   uint8_t pkt[2048];
 
-  for (size_t sidx = 0u; sidx < n_stages && inlen < 28; sidx++) {
+  for (size_t sidx = 0u; sidx < n_stages; sidx++) {
     if (tunnel_should_stop())
       break;
     stages_tried++;
@@ -3060,10 +3053,8 @@ static int ike_neg_probe_mm1_stages(ike_neg_state_t *s, const struct sockaddr_st
       int try_legacy = st->legacy_only;
       int io_err = 0;
       for (;;) {
-        if (tunnel_should_stop()) {
-          inlen = -1;
+        if (tunnel_should_stop())
           break;
-        }
         mbedtls_ctr_drbg_random(&s->ctr, s->icookie, sizeof(s->icookie));
         memcpy(s->ike->icookie, s->icookie, 8);
         s->p1_offered_offset = try_legacy ? IKE_P1_LEGACY_OFFSET : 0u;
@@ -3089,8 +3080,8 @@ static int ike_neg_probe_mm1_stages(ike_neg_state_t *s, const struct sockaddr_st
         }
         tunnel_log("IKE Main Mode msg1 (%s legacy=%d) -> %zu bytes (transport=%s root=%d)", st->label, try_legacy, o,
                    s->p1_prefix ? "UDP4500+marker" : "UDP500", s->root != NULL ? 1 : 0);
-        inlen = ike_send_recv_ex(s->fd, s->root, (struct sockaddr *)&s->peer_active, s->peer_active_len, pkt, o,
-                                 s->in, IKE_MAX_MSG_BYTES, st->timeout_ms, s->p1_prefix, &io_err);
+        int inlen = ike_send_recv_ex(s->fd, s->root, (struct sockaddr *)&s->peer_active, s->peer_active_len, pkt, o,
+                                     s->in, IKE_MAX_MSG_BYTES, st->timeout_ms, s->p1_prefix, &io_err);
         if (inlen >= 28 && s->in[18] == IKE_EXCH_MAIN && memcmp(s->in, s->icookie, 8u) == 0)
           return inlen;
         /* Legacy gateways may reject the 13-transform proposal with Informational/Notify; retry immediately. */
@@ -3102,7 +3093,6 @@ static int ike_neg_probe_mm1_stages(ike_neg_state_t *s, const struct sockaddr_st
           try_legacy = 1;
           continue;
         }
-        inlen = -1;
         break;
       }
       /* Close the userspace socket before probing the next candidate or port stage. */
