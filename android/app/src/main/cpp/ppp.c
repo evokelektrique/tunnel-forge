@@ -1217,11 +1217,19 @@ static int ppp_handle_lcp_terminate_in_auth(ppp_transport_t *transport, const ui
   return 0;
 }
 
+static void mschapv2_wipe(uint8_t val49[49], uint8_t hash_hash[16], uint8_t peer_chal[16], uint8_t auth_chal[16]) {
+  mbedtls_platform_zeroize(val49, 49);
+  mbedtls_platform_zeroize(hash_hash, 16);
+  mbedtls_platform_zeroize(peer_chal, 16);
+  mbedtls_platform_zeroize(auth_chal, 16);
+}
+
 /**
  * Complete MS-CHAPv2 authentication after LCP (CHAP challenge/response/success or failure).
  *
  * Waits for CHAP Challenge (code 1), builds Response (code 2) with MS-CHAPv2 response blob, then polls for
- * Success (3) or Failure (4). Failure parses optional peer text for diagnostics.
+ * Success (3) or Failure (4) carrying our CHAP identifier. Success must carry a valid RFC 2759 S= authenticator
+ * response (mutual authentication). Failure parses optional peer text for diagnostics.
  *
  * @return 0 on Success; -1 on I/O error, timeout, or Failure.
  */
@@ -1256,22 +1264,28 @@ static int ppp_auth_mschapv2_transport(ppp_transport_t *transport, const char *u
      * The old check (7 + vs) silently dropped challenges without a Name field, which mpd5 (pfSense) sends. */
     if (!chap_challenge_valid(p, len, 1))
       continue;
-    const uint8_t *auth_chal = p + 7;
+    /* Later recv calls overwrite `in`, so keep the challenge for RFC 2759 authenticator response checks. */
+    uint8_t auth_chal_copy[16];
+    memcpy(auth_chal_copy, p + 7, sizeof(auth_chal_copy));
     uint8_t peer_chal[16];
-    if (urandom_bytes(peer_chal, sizeof(peer_chal)) != 0)
-      return -1;
     uint8_t val49[49];
-    if (ppp_mschapv2_response_value(user, password, auth_chal, peer_chal, val49) != 0) {
-      mbedtls_platform_zeroize(val49, sizeof(val49));
+    uint8_t hash_hash[16];
+    if (urandom_bytes(peer_chal, sizeof(peer_chal)) != 0) {
+      mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
+      return -1;
+    }
+    if (ppp_mschapv2_response_value(user, password, auth_chal_copy, peer_chal, val49) != 0) {
+      mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
                         "ppp: MS-CHAPv2 rejected password (exceeds RFC 2759 256 UTF-16LE char limit or invalid)");
       return -1;
     }
-
-    /* Derive MPPE key seed before zeroizing password materials, only when MPPE is enabled. */
-    uint8_t hash_hash[16];
-    int have_hash_hash = (transport->enable_mppe && transport->mppe_mode != TUNNEL_MPPE_OFF && ppp != NULL &&
-                          ppp_mschapv2_nt_password_hash_hash(password, hash_hash) == 0);
+    /* PasswordHashHash is needed for S= mutual authentication and, when enabled, MPPE keys. */
+    if (ppp_mschapv2_nt_password_hash_hash(password, hash_hash) != 0) {
+      mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
+      tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp: MS-CHAPv2 password hash derivation failed");
+      return -1;
+    }
 
     uint8_t out[512];
     size_t o = 0;
@@ -1289,8 +1303,7 @@ static int ppp_auth_mschapv2_transport(ppp_transport_t *transport, const char *u
     o += 49;
     size_t ulen = user != NULL ? strlen(user) : 0u;
     if (user == NULL || o + ulen > sizeof(out)) {
-      mbedtls_platform_zeroize(val49, sizeof(val49));
-      mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+      mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
       tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG, "ppp: MS-CHAPv2 username exceeds response packet limit (%zu bytes)",
                         ulen);
       return -1;
@@ -1299,25 +1312,25 @@ static int ppp_auth_mschapv2_transport(ppp_transport_t *transport, const char *u
     o += ulen;
     util_write_be16(out + lenpos, (uint16_t)(o - chap_start));
     if (ppp_transport_send(transport, out, o) < 0) {
-      mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+      mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
       return -1;
     }
 
     /* Wait for CHAP Success (3) or Failure (4) after MS-CHAPv2 Response. */
     for (int j = 0; j < 16; j++) {
       if (ppp_now_ms() >= deadline) {
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         return -1;
       }
       n = ppp_transport_recv(transport, in, sizeof(in), 3000);
       if (n == -2 || tunnel_should_stop()) {
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         return -1;
       }
       /* Retransmit the current Response on recv timeout because the peer may have dropped it. */
       if (n < 0) {
         if (ppp_transport_send(transport, out, o) < 0) {
-          mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+          mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
           return -1;
         }
         continue;
@@ -1327,35 +1340,45 @@ static int ppp_auth_mschapv2_transport(ppp_transport_t *transport, const char *u
       ppp_strip(in, (size_t)n, &p, &len);
       ppp_log_rx_summary(p, len, "auth-result");
       if (ppp_handle_lcp_terminate_in_auth(transport, p, len)) {
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         return -1;
       }
-      /* Peer issued a fresh Challenge ID; discard old MPPE seed and restart from handle_challenge. */
+      /* Peer issued a fresh Challenge ID; discard old secrets and restart from handle_challenge. */
       if (len >= 7 && util_read_be16(p) == PROTO_CHAP && p[2] == 1 && chap_challenge_valid(p, len, 0) &&
           p[3] != chap_id) {
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         goto handle_challenge;
       }
       if (chap_repeated_challenge(p, len, chap_id)) {
         if (ppp_transport_send(transport, out, o) < 0) {
-          mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+          mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
           return -1;
         }
         continue;
       }
-      /* Zeroize MPPE hash_hash on every exit path once response/key derivation completes. */
-      if (chap_result_code(p, len) == 3) {
+      /* RFC 1994 section 4.3 / RFC 2759 section 5: results must echo our Response identifier. */
+      if (chap_result_code(p, len) == 3 && p[3] == chap_id) {
         ppp_log_rx_summary(p, len, "auth-mschapv2-success");
-        if (have_hash_hash && ppp != NULL) {
+        /* chap_result_code() guarantees 4 <= Length and Length + 2 <= len. */
+        size_t msg_len = (size_t)util_read_be16(p + 4) - 4u;
+        if (ppp_mschapv2_verify_authenticator_response(hash_hash, val49 + 24u, peer_chal, auth_chal_copy, user, p + 6,
+                                                       msg_len) != 0) {
+          tunnel_engine_log(ANDROID_LOG_ERROR, LOG_TAG,
+                            "ppp: MS-CHAPv2 authenticator response missing or invalid; rejecting peer");
+          tunnel_set_failure(4, 4, 0);
+          mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
+          return -1;
+        }
+        if (transport->enable_mppe && transport->mppe_mode != TUNNEL_MPPE_OFF && ppp != NULL) {
           memcpy(ppp->mschapv2_hash_hash, hash_hash, 16u);
           memcpy(ppp->mschapv2_nt_response, val49 + 24u, 24u);
           ppp->mppe_keys_ready = 1;
         }
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         return 0;
       }
-      if (chap_result_code(p, len) == 4) {
-        mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+      if (chap_result_code(p, len) == 4 && p[3] == chap_id) {
+        mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
         tunnel_set_failure(4, 4, 0);
         uint16_t chap_len = len >= 6 ? util_read_be16(p + 4) : 0u;
         ppp_mschapv2_failure_info_t failure;
@@ -1377,7 +1400,7 @@ static int ppp_auth_mschapv2_transport(ppp_transport_t *transport, const char *u
         return -1;
       }
     }
-    mbedtls_platform_zeroize(hash_hash, sizeof(hash_hash));
+    mschapv2_wipe(val49, hash_hash, peer_chal, auth_chal_copy);
     return -1;
   }
   return -1;
@@ -1475,11 +1498,12 @@ static int ppp_auth_chap_md5_transport(ppp_transport_t *transport, const char *u
           return -1;
         continue;
       }
-      if (chap_result_code(p, len) == 3) {
+      /* RFC 1994 section 4.3: ignore results that do not echo the current Response identifier. */
+      if (chap_result_code(p, len) == 3 && p[3] == chap_id) {
         ppp_log_rx_summary(p, len, "auth-chap-md5-success");
         return 0;
       }
-      if (chap_result_code(p, len) == 4) {
+      if (chap_result_code(p, len) == 4 && p[3] == chap_id) {
         ppp_log_rx_summary(p, len, "auth-chap-md5-failure");
         tunnel_set_failure(4, 4, 0);
         return -1;

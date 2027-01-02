@@ -204,3 +204,66 @@ int ppp_mschapv2_nt_password_hash_hash(const char *password, uint8_t hash_hash_o
   mbedtls_platform_zeroize(phash, sizeof(phash));
   return rc;
 }
+
+static int hex_nibble(uint8_t c) {
+  if (c >= (uint8_t)'0' && c <= (uint8_t)'9')
+    return c - (uint8_t)'0';
+  if (c >= (uint8_t)'A' && c <= (uint8_t)'F')
+    return c - (uint8_t)'A' + 10;
+  if (c >= (uint8_t)'a' && c <= (uint8_t)'f')
+    return c - (uint8_t)'a' + 10;
+  return -1;
+}
+
+int ppp_mschapv2_verify_authenticator_response(const uint8_t hash_hash[16], const uint8_t nt_response[24],
+                                               const uint8_t peer_challenge[16], const uint8_t auth_challenge[16],
+                                               const char *username, const uint8_t *success_msg,
+                                               size_t success_msg_len) {
+  static const char magic1[] = "Magic server to client signing constant";
+  static const char magic2[] = "Pad to make it do more than one iteration";
+  if (hash_hash == NULL || nt_response == NULL || peer_challenge == NULL || auth_challenge == NULL ||
+      success_msg == NULL || success_msg_len < 42u || success_msg[0] != (uint8_t)'S' || success_msg[1] != (uint8_t)'=')
+    return -1;
+  /* The 40-hex token must end the payload or be followed by a separator (e.g. " M=..."). */
+  if (success_msg_len > 42u && success_msg[42] != (uint8_t)' ' && success_msg[42] != (uint8_t)'\t' &&
+      success_msg[42] != (uint8_t)'\0')
+    return -1;
+
+  uint8_t received[20];
+  uint8_t digest[20];
+  uint8_t chal8[8];
+  uint8_t expected[20];
+  int rc = -1;
+  mbedtls_sha1_context sha;
+  mbedtls_sha1_init(&sha);
+  for (size_t i = 0; i < 20u; i++) {
+    int hi = hex_nibble(success_msg[2u + 2u * i]);
+    int lo = hex_nibble(success_msg[3u + 2u * i]);
+    if (hi < 0 || lo < 0)
+      goto out;
+    received[i] = (uint8_t)((hi << 4) | lo);
+  }
+
+  int ok = mbedtls_sha1_starts_ret(&sha) == 0 && mbedtls_sha1_update_ret(&sha, hash_hash, 16) == 0 &&
+           mbedtls_sha1_update_ret(&sha, nt_response, 24) == 0 &&
+           mbedtls_sha1_update_ret(&sha, (const uint8_t *)magic1, sizeof(magic1) - 1u) == 0 &&
+           mbedtls_sha1_finish_ret(&sha, digest) == 0 &&
+           challenge_hash(peer_challenge, auth_challenge, username, chal8) == 0 &&
+           mbedtls_sha1_starts_ret(&sha) == 0 && mbedtls_sha1_update_ret(&sha, digest, sizeof(digest)) == 0 &&
+           mbedtls_sha1_update_ret(&sha, chal8, sizeof(chal8)) == 0 &&
+           mbedtls_sha1_update_ret(&sha, (const uint8_t *)magic2, sizeof(magic2) - 1u) == 0 &&
+           mbedtls_sha1_finish_ret(&sha, expected) == 0;
+  if (ok) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < 20u; i++)
+      diff |= (uint8_t)(received[i] ^ expected[i]);
+    rc = diff == 0 ? 0 : -1;
+  }
+out:
+  mbedtls_sha1_free(&sha);
+  mbedtls_platform_zeroize(received, sizeof(received));
+  mbedtls_platform_zeroize(digest, sizeof(digest));
+  mbedtls_platform_zeroize(chal8, sizeof(chal8));
+  mbedtls_platform_zeroize(expected, sizeof(expected));
+  return rc;
+}

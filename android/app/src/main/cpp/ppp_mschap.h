@@ -23,6 +23,16 @@ int ppp_mschapv2_response_value(const char *username, const char *password, cons
 /** RFC 2759 NtPasswordHashHash = MD4(MD4(UTF16LE(password))) for RFC 3079 MPPE key derivation. */
 int ppp_mschapv2_nt_password_hash_hash(const char *password, uint8_t hash_hash_out[16]);
 
+/**
+ * RFC 2759 section 8.7 CheckAuthenticatorResponse: verify the "S=<40 hex>" token at the start of a CHAP Success
+ * payload against the authenticator response derived from our password hash hash and NT-Response.
+ * @return 0 when the peer proved knowledge of the password; -1 on missing, malformed, or mismatched token.
+ */
+int ppp_mschapv2_verify_authenticator_response(const uint8_t hash_hash[16], const uint8_t nt_response[24],
+                                               const uint8_t peer_challenge[16], const uint8_t auth_challenge[16],
+                                               const char *username, const uint8_t *success_msg,
+                                               size_t success_msg_len);
+
 /** Consume ASCII digits at *idx; @return 0 and set *out when at least one digit read. */
 static inline int ppp_mschapv2_parse_uint_token(const uint8_t *p, size_t len, size_t *idx, int *out) {
   int value = 0;

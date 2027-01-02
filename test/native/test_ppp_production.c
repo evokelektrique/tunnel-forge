@@ -1,6 +1,7 @@
 #include "../../android/app/src/main/cpp/ppp.c"
 #include <assert.h>
 #include <mbedtls/md4.h>
+#include <mbedtls/sha1.h>
 /* Script the transport, keeping the real CHAP parser, MD5 and authentication loop. */
 static unsigned received, sent;
 static int test_mode;
@@ -679,7 +680,208 @@ static void test_ppp_policies_and_dataplane(void) {
   }
 }
 
+/* RFC 2759 section 9.2 known-answer vectors. */
+static const uint8_t kat_auth_chal[16] = {0x5B, 0x5D, 0x7C, 0x7D, 0x7B, 0x3F, 0x2F, 0x3E,
+                                          0x3C, 0x2C, 0x60, 0x21, 0x32, 0x26, 0x26, 0x28};
+static const uint8_t kat_peer_chal[16] = {0x21, 0x40, 0x23, 0x24, 0x25, 0x5E, 0x26, 0x2A,
+                                          0x28, 0x29, 0x5F, 0x2B, 0x3A, 0x33, 0x7C, 0x7E};
+static const uint8_t kat_nt_response[24] = {0x82, 0x30, 0x9E, 0xCD, 0x8D, 0x70, 0x8B, 0x5E, 0xA0, 0x8F, 0xAA, 0x39,
+                                            0x81, 0xCD, 0x83, 0x54, 0x42, 0x33, 0x11, 0x4A, 0x3D, 0x85, 0xD6, 0xDF};
+static const uint8_t kat_hash_hash[16] = {0x41, 0xC0, 0x0C, 0x58, 0x4B, 0xD2, 0xD9, 0x1C,
+                                          0x40, 0x17, 0xA2, 0xA1, 0x2F, 0xA5, 0x9F, 0x3F};
+
+static int kat_verify_len(const char *msg, size_t len, const char *user) {
+  return ppp_mschapv2_verify_authenticator_response(kat_hash_hash, kat_nt_response, kat_peer_chal, kat_auth_chal, user,
+                                                    (const uint8_t *)msg, len);
+}
+
+static int kat_verify(const char *msg, const char *user) { return kat_verify_len(msg, strlen(msg), user); }
+
+static void test_mschapv2_authenticator_response_kat(void) {
+  uint8_t peer[16];
+  uint8_t val49[49];
+  uint8_t hh[16];
+  memcpy(peer, kat_peer_chal, sizeof(peer));
+  assert(ppp_mschapv2_response_value("User", "clientPass", kat_auth_chal, peer, val49) == 0);
+  assert(memcmp(val49 + 24, kat_nt_response, 24) == 0);
+  assert(ppp_mschapv2_nt_password_hash_hash("clientPass", hh) == 0 && memcmp(hh, kat_hash_hash, 16) == 0);
+
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56", "User") == 0);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56 M=Welcome", "User") == 0);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56\tM=Welcome", "User") == 0);
+  assert(kat_verify_len("S=407A5589115FD0D6209F510FE9C04566932CDA56\0", 43u, "User") == 0);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56", "DOMAIN\\User") == 0);
+  assert(kat_verify("S=407a5589115fd0d6209f510fe9c04566932cda56", "User") == 0);
+
+  assert(kat_verify("407A5589115FD0D6209F510FE9C04566932CDA56xx", "User") == -1);
+  assert(kat_verify("M=Welcome", "User") == -1);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA5", "User") == -1);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA57", "User") == -1);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDAG6", "User") == -1);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56AB", "User") == -1);
+  assert(kat_verify("s=407A5589115FD0D6209F510FE9C04566932CDA56", "User") == -1);
+  assert(kat_verify("S=407A5589115FD0D6209F510FE9C04566932CDA56", "Other") == -1);
+  assert(ppp_mschapv2_verify_authenticator_response(kat_hash_hash, kat_nt_response, kat_peer_chal, kat_auth_chal,
+                                                    "User", NULL, 42u) == -1);
+}
+
+/* Scripted MS-CHAPv2 peer that derives S= from the Response we actually sent (random PeerChallenge). */
+enum { MS_CHAL, MS_OK_VALID, MS_OK_VALID_M, MS_OK_FORGED, MS_OK_MISSING, MS_FAIL };
+static const uint8_t ms_auth_chal[16] = {0xa1, 0xb2, 0xc3, 0xd4, 0xe5, 0xf6, 0x07, 0x18,
+                                         0x29, 0x3a, 0x4b, 0x5c, 0x6d, 0x7e, 0x8f, 0x90};
+static const char ms_user[] = "CORP\\alice";
+static const char ms_pass[] = "s3cretPass";
+
+typedef struct {
+  int kind[8];
+  uint8_t id[8];
+  size_t count;
+  size_t idx;
+  uint8_t tx[512];
+  size_t tx_len;
+  size_t tx_count;
+} ms_mock_t;
+
+static int ms_mock_send(void *ctx, const uint8_t *ppp, size_t len) {
+  ms_mock_t *m = (ms_mock_t *)ctx;
+  if (len <= sizeof(m->tx)) {
+    memcpy(m->tx, ppp, len);
+    m->tx_len = len;
+  }
+  m->tx_count++;
+  return 0;
+}
+
+/* Independent RFC 2759 section 8.7 GenerateAuthenticatorResponse for the test peer. */
+static void ms_expected_auth_resp(const uint8_t val49[49], uint8_t out[20]) {
+  uint8_t buf[128];
+  uint8_t digest[20];
+  uint8_t chal[20];
+  assert(ppp_mschapv2_nt_password_hash_hash(ms_pass, buf) == 0);
+  memcpy(buf + 16, val49 + 24, 24);
+  memcpy(buf + 40, "Magic server to client signing constant", 39);
+  assert(mbedtls_sha1_ret(buf, 79, digest) == 0);
+  memcpy(buf, val49, 16);
+  memcpy(buf + 16, ms_auth_chal, 16);
+  memcpy(buf + 32, "alice", 5);
+  assert(mbedtls_sha1_ret(buf, 37, chal) == 0);
+  memcpy(buf, digest, 20);
+  memcpy(buf + 20, chal, 8);
+  memcpy(buf + 28, "Pad to make it do more than one iteration", 41);
+  assert(mbedtls_sha1_ret(buf, 69, out) == 0);
+}
+
+static int ms_mock_recv(void *ctx, uint8_t *out, size_t cap, int timeout_ms) {
+  (void)timeout_ms;
+  ms_mock_t *m = (ms_mock_t *)ctx;
+  if (m->idx >= m->count)
+    return -1;
+  int kind = m->kind[m->idx];
+  uint8_t id = m->id[m->idx++];
+  uint8_t f[128];
+  size_t o = 0;
+  f[o++] = 0xff;
+  f[o++] = 0x03;
+  f[o++] = 0xc2;
+  f[o++] = 0x23;
+  f[o++] = kind == MS_CHAL ? 1 : (kind == MS_FAIL ? 4 : 3);
+  f[o++] = id;
+  o += 2;
+  if (kind == MS_CHAL) {
+    f[o++] = 16;
+    memcpy(f + o, ms_auth_chal, 16);
+    o += 16;
+    memcpy(f + o, "srv", 3);
+    o += 3;
+  } else if (kind == MS_FAIL) {
+    memcpy(f + o, "E=691 R=0 V=3", 13);
+    o += 13;
+  } else if (kind == MS_OK_MISSING) {
+    memcpy(f + o, "M=Welcome", 9);
+    o += 9;
+  } else {
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t ar[20];
+    assert(m->tx_len >= 9u + 49u && m->tx[4] == 2u);
+    ms_expected_auth_resp(m->tx + 9, ar);
+    if (kind == MS_OK_FORGED)
+      ar[7] ^= 0x01u;
+    f[o++] = 'S';
+    f[o++] = '=';
+    for (size_t i = 0; i < 20u; i++) {
+      f[o++] = (uint8_t)hex[ar[i] >> 4];
+      f[o++] = (uint8_t)hex[ar[i] & 0x0fu];
+    }
+    if (kind == MS_OK_VALID_M) {
+      memcpy(f + o, " M=Welcome", 10);
+      o += 10;
+    }
+  }
+  util_write_be16(f + 6, (uint16_t)(o - 4u));
+  assert(o <= cap);
+  memcpy(out, f, o);
+  return (int)o;
+}
+
+static int ms_run(ms_mock_t *m, int mppe, ppp_session_t *sess) {
+  memset(sess, 0, sizeof(*sess));
+  ppp_transport_t t = {.ctx = m, .send_frame = ms_mock_send, .recv_frame = ms_mock_recv};
+  t.enable_mppe = mppe;
+  t.mppe_mode = mppe ? 1 : TUNNEL_MPPE_OFF;
+  failure[0] = failure[1] = failure[2] = 0;
+  return ppp_auth_mschapv2_transport(&t, ms_user, ms_pass, sess);
+}
+
+static int all_zero(const uint8_t *p, size_t n) {
+  uint8_t acc = 0;
+  for (size_t i = 0; i < n; i++)
+    acc |= p[i];
+  return acc == 0;
+}
+
+static void test_mschapv2_mutual_auth_transport(void) {
+  static ppp_session_t sess;
+  uint8_t hh[16];
+  /* shortcut: PeerChallenge comes from /dev/urandom, absent on native Windows hosts; skip there, runs on Linux CI. */
+  uint8_t probe[1];
+  if (urandom_bytes(probe, sizeof(probe)) != 0) {
+    fprintf(stderr, "skip: MS-CHAPv2 transport tests need /dev/urandom\n");
+    return;
+  }
+  assert(ppp_mschapv2_nt_password_hash_hash(ms_pass, hh) == 0);
+
+  /* MPPE off: Success/Failure with a stale CHAP id are ignored; matching id with valid S= wins. */
+  ms_mock_t ok = {.kind = {MS_CHAL, MS_OK_VALID, MS_FAIL, MS_OK_VALID_M}, .id = {9, 10, 10, 9}, .count = 4};
+  assert(ms_run(&ok, 0, &sess) == 0);
+  assert(ok.idx == 4u && ok.tx_count == 1u && ok.tx[5] == 9u && failure[0] == 0);
+  assert(sess.mppe_keys_ready == 0 && all_zero(sess.mschapv2_hash_hash, 16) && all_zero(sess.mschapv2_nt_response, 24));
+
+  /* Only a mismatched-id Success: keep polling and never authenticate. */
+  ms_mock_t stale = {.kind = {MS_CHAL, MS_OK_VALID}, .id = {9, 8}, .count = 2};
+  assert(ms_run(&stale, 0, &sess) == -1);
+
+  static const int bad_kinds[2] = {MS_OK_FORGED, MS_OK_MISSING};
+  for (int mppe = 0; mppe <= 1; mppe++) {
+    for (size_t k = 0; k < 2u; k++) {
+      ms_mock_t bad = {.kind = {MS_CHAL, bad_kinds[k], MS_OK_VALID}, .id = {9, 9, 9}, .count = 3};
+      assert(ms_run(&bad, mppe, &sess) == -1);
+      assert(bad.idx == 2u && failure[0] == 4 && failure[1] == 4);
+      assert(sess.mppe_keys_ready == 0);
+      assert(all_zero(sess.mschapv2_hash_hash, 16) && all_zero(sess.mschapv2_nt_response, 24));
+    }
+  }
+
+  /* MPPE on: key material is published only after S= verifies. */
+  ms_mock_t mppe_ok = {.kind = {MS_CHAL, MS_OK_VALID}, .id = {9, 9}, .count = 2};
+  assert(ms_run(&mppe_ok, 1, &sess) == 0);
+  assert(sess.mppe_keys_ready == 1);
+  assert(memcmp(sess.mschapv2_hash_hash, hh, 16) == 0);
+  assert(memcmp(sess.mschapv2_nt_response, mppe_ok.tx + 9 + 24, 24) == 0);
+}
+
 int main(void) {
+  test_mschapv2_authenticator_response_kat();
+  test_mschapv2_mutual_auth_transport();
   uint8_t packet[256];
   int mru = 1, accm = 1, auth = 0, removed_accm, removed_auth;
   const uint8_t reject[] = {4, 1, 0, 8, 1, 4, 5, 120};
@@ -1078,6 +1280,25 @@ int main(void) {
     assert(util_read_be16(mock.tx[0] + 2u) == PROTO_LCP && mock.tx[0][4] == 2u && mock.tx[0][5] == 2u);
     assert(util_read_be16(mock.tx[1] + 2u) == PROTO_LCP && mock.tx[1][4] == 1u && mock.tx[1][5] == 3u);
     assert(util_read_be16(mock.tx[2] + 2u) == PROTO_CHAP && mock.tx[2][4] == 2u && mock.tx[2][5] == 7u);
+  }
+
+  /* RFC 1994 section 4.3: CHAP-MD5 ignores Success/Failure whose identifier does not match the Response. */
+  {
+    static const uint8_t chal7[] = {0xff, 0x03, 0xc2, 0x23, 1, 7,  0,  21, 16, 1,  2,  3, 4,
+                                    5,    6,    7,    8,    9, 10, 11, 12, 13, 14, 15, 16};
+    static const uint8_t fail6[] = {0xff, 0x03, 0xc2, 0x23, 4, 6, 0, 4};
+    static const uint8_t ok6[] = {0xff, 0x03, 0xc2, 0x23, 3, 6, 0, 4};
+    static const uint8_t ok7[] = {0xff, 0x03, 0xc2, 0x23, 3, 7, 0, 4};
+    mru_mock_t mock = {.frames = {chal7, fail6, ok6, ok7},
+                       .lens = {sizeof(chal7), sizeof(fail6), sizeof(ok6), sizeof(ok7)},
+                       .count = 4};
+    ppp_transport_t t = {.ctx = &mock, .send_frame = mru_mock_send, .recv_frame = mru_mock_recv};
+    failure[0] = 0;
+    assert(ppp_auth_chap_md5_transport(&t, "user", "pass") == 0);
+    assert(mock.idx == 4u && mock.tx_count == 1u && failure[0] == 0);
+    mru_mock_t stale = {.frames = {chal7, ok6}, .lens = {sizeof(chal7), sizeof(ok6)}, .count = 2};
+    t.ctx = &stale;
+    assert(ppp_auth_chap_md5_transport(&t, "user", "pass") == -1);
   }
 
   /* IPCP must wait for peer Configure-Request even after our Configure-Request is ACKed first. */
